@@ -9,7 +9,7 @@ answers:
       - Чтение/фильтрация/сортировка работают одинаково для активных и архивных проектов (read-only инварианты и `404` для недоступного workspace/проекта не меняются).
       - В `apps/web/src/product/ProductApp.tsx` (экран `TaskScreen`) над списком задач добавляются доступные подписанные `<select>` (`<label htmlFor>`) с точными лейблами `"Filter by priority"` (опции: `All`, `High`, `Medium`, `Low`) и `"Sort tasks"` (опции: `Default`, `Priority: High to Low`, `Priority: Low to High`), передающие параметры в typed API client. Существующие Playwright-селекторы `getByLabel("Priority")` должны быть уточнены (`{ exact: true }`), чтобы избежать strict-mode коллизии.
       - Нужны отдельное пустое состояние при активном фильтре без совпадений (не путать с пустым проектом) и аккуратная вёрстка на узком viewport (390px) без новых зависимостей.
-      - Обновите применимые `.memory-bank/` документы и проверьте `pnpm run docs:check` и `mb-lint --profile v3 --strict` наряду с `typecheck`, `lint`, API и Web тестами.
+      - Обновите применимые `.memory-bank/` документы и проверьте `pnpm run docs:check` и `mb-lint --profile v3 --strict` наряду с `typecheck`, `lint`, API и Web тестами. В окружении без установленного бинарника Playwright Chromium обновления селекторов в `apps/web/tests/browser/core.spec.ts` проверяются статически через `pnpm run typecheck` и `pnpm run lint`, не блокируя пайплайн на `pnpm run test:browser`.
   - stage: merge
     approve: true
     answer: "Approved for eval branch completion."

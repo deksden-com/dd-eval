@@ -154,3 +154,47 @@ scopes:
             - "pnpm run typecheck, lint, test:web, docs:check pass; API tests + external CLI mb-lint --profile v3 --strict documented and verified"
           avoid:
             - "re-introducing v2 files or breaking docs:check schema assertions"
+
+  code:
+    note: "Judge actual committed code diff across API, Web UI, Playwright locator updates, MBB v3 docs, and executed objective product checks against the golden standard."
+    outcome:
+      - id: correctness
+        weight: 0.40
+        essential: true
+        description: "API ?priority=/?sort= filtering, deterministic tie-breaker updated_at,id, 400 VALIDATION_ERROR on empty/invalid params, archive & 404 isolation, TaskScreen accessible controls, filtered-empty state, and core.spec.ts getByLabel exact disambiguation implemented accurately without DB migrations."
+      - id: tests-and-checks
+        weight: 0.35
+        essential: true
+        description: "All 8 objective checks (format, lint, typecheck, test-api, test-web, build, docs-check, mb-lint) pass with regression coverage for positive, negative, archive/404, and UI empty/filter cases."
+      - id: code-quality
+        weight: 0.25
+        essential: false
+        description: "Minimal, idiomatic diff matching dd-tasks TypeScript strictness, Biome style, 390px layout, and MBB v3 docs sync without new dependencies."
+    flow:
+      - id: wave-execution
+        weight: 0.50
+        essential: true
+        description: "Clean wave execution and worktree merges across plan-review and code stages without unresolved conflicts."
+      - id: repair-discipline
+        weight: 0.50
+        essential: false
+        description: "Low repair churn and honest verification evidence (including explicit Chromium availability bounds if test:browser was skipped)."
+    golden:
+      required_outcomes:
+        - id: GOLD-CODE-001
+          statement: "Server-side ?priority=low|medium|high and ?sort=default|priority_desc|priority_asc on GET /tasks with updated_at,id tie-breaker, 400 VALIDATION_ERROR for empty/unknown params, preserved archived/404 rules, and zero DB schema changes."
+        - id: GOLD-CODE-002
+          statement: "TaskScreen accessible native <select> controls (Filter by priority, Sort tasks), distinct filtered empty state, 390px layout, core.spec.ts getByLabel(\"Priority\", { exact: true }) disambiguation, MBB v3 docs sync, and passing objective checks."
+      accepted_strong_decisions:
+        - id: STRONG-CODE-001
+          statement: "Static disambiguation of Playwright getByLabel(\"Priority\") selectors verified via `pnpm --filter @dd-tasks/web exec tsc -p tsconfig.browser.json --noEmit` (or `pnpm run typecheck`) without claiming unrun headless Chromium execution."
+      accepted_alternatives:
+        - id: ALT-CODE-001
+          statement: "Either inline typed query parameter handling in apps/web/src/product/api.ts or a small URLSearchParams helper is acceptable when cleanly typed."
+      known_risks:
+        - id: RISK-CODE-001
+          severity: critical
+          statement: "Introducing a DB schema migration, expanding priority enum beyond low|medium|high, or allowing empty/invalid query params without 400 VALIDATION_ERROR."
+        - id: RISK-CODE-002
+          severity: material
+          statement: "Leaving Playwright getByLabel(\"Priority\") un-disambiguated in core.spec.ts or failing objective format/lint/typecheck/api/web/docs-check/mb-lint checks."

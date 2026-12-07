@@ -1,7 +1,28 @@
 id: task-priority-filter-v3
 repo: ../../../dd-tasks
-base_ref: 4a76d2d9decfcce62ef994200dede7cfc78af8a9
+base_ref: e93bc099db4942210ef53789cb66e9f119a7a54a
 flow: sdlc
-stop_after_stage: plan
-checks: []
+stop_after_stage: code
+# Host preconditions for checks[]: Docker PostgreSQL running on 127.0.0.1:55433 (`docker compose up -d postgres`) and v3 `mb-lint` on PATH.
+setup_commands:
+  - "CI=true pnpm install --offline --frozen-lockfile || CI=true pnpm install --frozen-lockfile"
+  - "esbuild_bin=\"$(find node_modules/.pnpm -path '*/node_modules/esbuild/bin/esbuild' -type f -print -quit 2>/dev/null || true)\"; [ -n \"$esbuild_bin\" ] && \"$esbuild_bin\" --version >/dev/null 2>&1 || { CI=true pnpm rebuild esbuild && esbuild_bin=\"$(find node_modules/.pnpm -path '*/node_modules/esbuild/bin/esbuild' -type f -print -quit 2>/dev/null || true)\" && [ -n \"$esbuild_bin\" ] && \"$esbuild_bin\" --version >/dev/null 2>&1; }"
+checks:
+  - name: format
+    command: "pnpm run format:check"
+  - name: lint
+    command: "pnpm run lint"
+  - name: typecheck
+    command: "pnpm run typecheck"
+  - name: test-api
+    command: "pnpm --filter @dd-tasks/api test"
+    timeout_ms: 240000
+  - name: test-web
+    command: "pnpm run test:web"
+  - name: build
+    command: "pnpm run build"
+  - name: docs-check
+    command: "pnpm run docs:check"
+  - name: mb-lint
+    command: "mb-lint --root . --profile v3 --strict"
 state: {}
