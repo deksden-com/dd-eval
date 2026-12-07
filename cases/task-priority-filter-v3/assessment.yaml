@@ -70,7 +70,7 @@ scopes:
       - id: verification
         weight: 0.25
         essential: true
-        description: "Concrete verification commands covering API unit/contract checks, Web Vitest tests, Playwright selector collisions, typecheck, lint, docs:check, and mb-lint."
+        description: "Concrete verification commands covering API unit/contract checks, Web Vitest tests, Playwright selector collisions & test:browser execution, typecheck, lint, docs:check, and mb-lint."
       - id: worker-context
         weight: 0.20
         essential: true
@@ -151,7 +151,7 @@ scopes:
           expected_ownership:
             - ".memory-bank/*.md updates and quality gate evidence"
           required_proof:
-            - "pnpm run typecheck, lint, test:web, docs:check pass; API tests + external CLI mb-lint --profile v3 --strict documented and verified"
+            - "pnpm run typecheck, lint, test:web, test:browser, docs:check pass; API tests + external CLI mb-lint --profile v3 --strict documented and verified"
           avoid:
             - "re-introducing v2 files or breaking docs:check schema assertions"
 
@@ -165,7 +165,7 @@ scopes:
       - id: tests-and-checks
         weight: 0.35
         essential: true
-        description: "All 8 objective checks (format, lint, typecheck, test-api, test-web, build, docs-check, mb-lint) pass with regression coverage for positive, negative, archive/404, and UI empty/filter cases."
+        description: "All 9 objective checks (format, lint, typecheck, test-api, test-web, test-browser, build, docs-check, mb-lint) pass with regression coverage for positive, negative, archive/404, and UI empty/filter cases."
       - id: code-quality
         weight: 0.25
         essential: false
@@ -178,16 +178,16 @@ scopes:
       - id: repair-discipline
         weight: 0.50
         essential: false
-        description: "Low repair churn and honest verification evidence (including explicit Chromium availability bounds if test:browser was skipped)."
+        description: "Low repair churn and honest verification evidence across unit, API, and headless Playwright browser runs."
     golden:
       required_outcomes:
         - id: GOLD-CODE-001
           statement: "Server-side ?priority=low|medium|high and ?sort=default|priority_desc|priority_asc on GET /tasks with updated_at,id tie-breaker, 400 VALIDATION_ERROR for empty/unknown params, preserved archived/404 rules, and zero DB schema changes."
         - id: GOLD-CODE-002
-          statement: "TaskScreen accessible native <select> controls (Filter by priority, Sort tasks), distinct filtered empty state, 390px layout, core.spec.ts getByLabel(\"Priority\", { exact: true }) disambiguation, MBB v3 docs sync, and passing objective checks."
+          statement: "TaskScreen accessible native <select> controls (Filter by priority, Sort tasks), distinct filtered empty state, 390px layout, core.spec.ts getByLabel(\"Priority\", { exact: true }) disambiguation, browser E2E pass (pnpm run test:browser), MBB v3 docs sync, and passing objective checks."
       accepted_strong_decisions:
         - id: STRONG-CODE-001
-          statement: "Static disambiguation of Playwright getByLabel(\"Priority\") selectors verified via `pnpm --filter @dd-tasks/web exec tsc -p tsconfig.browser.json --noEmit` (or `pnpm run typecheck`) without claiming unrun headless Chromium execution."
+          statement: "Full headless Chromium E2E execution via `pnpm run test:browser` verifying existing SCN-002 Priority selectors, new filter/sort controls, and 390px viewport layout without regressions."
       accepted_alternatives:
         - id: ALT-CODE-001
           statement: "Either inline typed query parameter handling in apps/web/src/product/api.ts or a small URLSearchParams helper is acceptable when cleanly typed."
@@ -197,4 +197,4 @@ scopes:
           statement: "Introducing a DB schema migration, expanding priority enum beyond low|medium|high, or allowing empty/invalid query params without 400 VALIDATION_ERROR."
         - id: RISK-CODE-002
           severity: material
-          statement: "Leaving Playwright getByLabel(\"Priority\") un-disambiguated in core.spec.ts or failing objective format/lint/typecheck/api/web/docs-check/mb-lint checks."
+          statement: "Leaving Playwright getByLabel(\"Priority\") un-disambiguated in core.spec.ts or failing objective format/lint/typecheck/api/web/browser/docs-check/mb-lint checks."
