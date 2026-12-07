@@ -1,0 +1,7 @@
+id: task-priority
+repo: ../../../dd-tasks
+base_ref: 1ef07bd38b73d0f630c6252f9901a94655ebc90f
+flow: sdlc
+stop_after_stage: plan
+checks: []
+state: {}

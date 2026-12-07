@@ -1,0 +1,195 @@
+import type { UsageSnapshot } from "@deksden-com/dd-flow-cli";
+
+export interface CheckDef {
+  name: string;
+  command: string;
+  timeoutMs?: number;
+}
+
+export interface HitlAnswerRule {
+  stage: string;
+  match?: string;
+  answer: string;
+  approve?: boolean;
+}
+
+export interface HitlSpec {
+  rules: HitlAnswerRule[];
+  defaultAnswer?: string;
+}
+
+export interface CriterionDef {
+  id: string;
+  weight: number;
+  essential: boolean;
+  description?: string;
+}
+
+export interface GoldenItem {
+  id: string;
+  statement: string;
+}
+
+export interface RiskItem {
+  id: string;
+  severity: "critical" | "material" | "minor";
+  statement: string;
+}
+
+export interface WorkerContextGolden {
+  id: string;
+  responsibility: string;
+  essentialSources: string[];
+  essentialSemantics: string[];
+  expectedOwnership: string[];
+  requiredProof: string[];
+  avoid: string[];
+}
+
+export interface StageGoldenSpec {
+  requiredOutcomes: GoldenItem[];
+  acceptedStrongDecisions: GoldenItem[];
+  acceptedAlternatives: GoldenItem[];
+  knownRisks: RiskItem[];
+  workerContexts: WorkerContextGolden[];
+}
+
+export interface StageAssessmentSpec {
+  stage: string;
+  note?: string;
+  outcome: CriterionDef[];
+  flow: CriterionDef[];
+  golden: StageGoldenSpec;
+}
+
+export interface AssessmentSpec {
+  caseId: string;
+  scopes: Record<string, StageAssessmentSpec>;
+}
+
+export interface EvalCase {
+  id: string;
+  caseDir: string;
+  repo: string;
+  baseRef: string;
+  flow: string;
+  stopAfterStage?: string;
+  setupCommands: string[];
+  checks: CheckDef[];
+  initialState: Record<string, unknown>;
+  taskPrompt: string;
+  hitl: HitlSpec;
+  assessment: AssessmentSpec;
+}
+
+export interface MatrixCellSpec {
+  id: string;
+  label: string;
+  harness: string;
+  model?: string;
+  flow?: string;
+}
+
+export interface CheckResult {
+  name: string;
+  command: string;
+  ok: boolean;
+  exitCode: number;
+  durationMs: number;
+  outputTail: string;
+}
+
+export interface FlowMetrics {
+  runId: string;
+  runStatus: string;
+  stagesVisited: string[];
+  totalWorks: number;
+  repairRounds: number;
+  hitlTurns: number;
+  durationMs: number;
+  usage: UsageSnapshot | null;
+}
+
+export type DefectAttribution = "planner" | "flow_projection" | "worker" | "none";
+
+export interface CriterionScore {
+  id: string;
+  score: number; // 0..10
+  weight: number;
+  essential: boolean;
+  passedEssential: boolean;
+  evidence: string[];
+  rationale: string;
+  attribution?: DefectAttribution;
+}
+
+export interface GoldenCoverageItem {
+  id: string;
+  status: "met" | "partial" | "missed";
+  evidence: string;
+}
+
+export interface CriticalDefect {
+  severity: "critical" | "high" | "medium";
+  stage: string;
+  attribution: DefectAttribution;
+  message: string;
+  evidence?: string;
+}
+
+export interface StageJudgment {
+  stage: string;
+  outcomeScores: CriterionScore[];
+  flowScores: CriterionScore[];
+  outcomeWeighted: number; // 0..100
+  flowWeighted: number; // 0..100
+  essentialPassed: boolean;
+  goldenCoverage: GoldenCoverageItem[];
+  criticalDefects: CriticalDefect[];
+  summary: string;
+}
+
+export interface CellEvalArtifact {
+  cell: MatrixCellSpec;
+  caseId: string;
+  runId: string;
+  runHomeDir: string;
+  repoCheckoutDir: string;
+  baseCommit: string;
+  headCommit: string;
+  flowMetrics: FlowMetrics;
+  checks: CheckResult[];
+  error?: string;
+}
+
+export interface CellEvalReport extends CellEvalArtifact {
+  judgments: Record<string, StageJudgment>;
+  overallOutcomeScore: number; // 0..100
+  overallFlowScore: number; // 0..100
+  combinedScore: number; // 0..100
+  allChecksPassed: boolean;
+  allEssentialPassed: boolean;
+}
+
+export interface MatrixRankingEntry {
+  rank: number;
+  cellId: string;
+  label: string;
+  overallOutcomeScore: number;
+  overallFlowScore: number;
+  combinedScore: number;
+  allChecksPassed: boolean;
+  allEssentialPassed: boolean;
+}
+
+export interface MatrixEvalReport {
+  evalId: string;
+  caseId: string;
+  caseDir: string;
+  createdAt: string;
+  judgeHarness: string;
+  judgeModel: string | null;
+  cells: CellEvalReport[];
+  ranking: MatrixRankingEntry[];
+  grandJudgeSummary: string | null;
+}

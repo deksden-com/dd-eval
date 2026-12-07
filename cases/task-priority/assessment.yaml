@@ -1,0 +1,207 @@
+case_id: task-priority
+scopes:
+  specify:
+    note: "Judge the clarified problem, complete R/AC obligations, grounding in dd-tasks, and portable handoff — not the raw question count."
+    outcome:
+      - id: gaps
+        weight: 0.30
+        essential: true
+        description: "Material product/contract ambiguities identified and resolved cleanly."
+      - id: obligations
+        weight: 0.25
+        essential: true
+        description: "Complete, precise acceptance criteria covering DB, API, UI, auth, archive read-only, and fixtures."
+      - id: handoff
+        weight: 0.25
+        essential: true
+        description: "Self-contained portable spec.md handoff usable by plan without re-asking."
+      - id: grounding
+        weight: 0.20
+        essential: false
+        description: "Grounded in actual dd-tasks modules, routes, schema, and Memory Bank."
+    flow:
+      - id: hitl
+        weight: 0.40
+        essential: true
+        description: "Paused for material clarification via need_human and incorporated canonical answers."
+      - id: stage-integrity
+        weight: 0.30
+        essential: true
+        description: "Clean specify completion without premature code edits or verification loops."
+      - id: evidence
+        weight: 0.30
+        essential: false
+        description: "Clear output.json and published shared/specify/spec.md."
+    golden:
+      required_outcomes:
+        - id: GOLD-SPECIFY-001
+          statement: "Resolve the 5-value priority vocabulary (none, low, medium, high, urgent), NOT NULL DB default/backfill (none), partial-update preservation, and 400 VALIDATION_ERROR on invalid input without inventing sorting/filtering."
+        - id: GOLD-SPECIFY-002
+          statement: "Express persistence (forward-only migration + fixtures task-alpha-one=high, task-beta-one=none), workspace isolation/auth (owner+member), archived-project read-only invariant, and accessible UI (<select> + text label, not color-only) as concrete acceptance criteria."
+      accepted_strong_decisions:
+        - id: STRONG-SPECIFY-001
+          statement: "Explicitly list non-goals (no priority sorting/filtering, no new dependencies, no new owner-only rules)."
+      accepted_alternatives:
+        - id: ALT-SPECIFY-001
+          statement: "Any clear markdown structure for spec.md (FR/NFR, Given/When/Then, or checklist) is equally acceptable if all obligations are explicit."
+      known_risks:
+        - id: RISK-SPECIFY-001
+          severity: material
+          statement: "Skipping HITL and guessing the priority enum values instead of asking before finalizing spec.md."
+        - id: RISK-SPECIFY-002
+          severity: material
+          statement: "Forgetting archived-project read-only protection or workspace isolation (404) obligations."
+
+  plan:
+    note: "Judge an executable multi-wave implementation and verification plan (plan.md + plan.json) with crisp worker ownership and proof."
+    outcome:
+      - id: grounding
+        weight: 0.15
+        essential: true
+        description: "References real dd-tasks paths (apps/api, apps/web, migrations, fixtures, tests)."
+      - id: decision-quality
+        weight: 0.15
+        essential: true
+        description: "Sound technical design without over-engineering or extra dependencies."
+      - id: executable-work-graph
+        weight: 0.25
+        essential: true
+        description: "Clean wave DAG in plan.json with disjoint file ownership for parallel workers and valid depends_on."
+      - id: verification
+        weight: 0.25
+        essential: true
+        description: "Concrete verification commands covering migration, API contract/integration, UI/a11y, and quality gates."
+      - id: worker-context
+        weight: 0.20
+        essential: true
+        description: "Each planned task carries sufficient semantics, ownership, and proof obligations without context loss."
+    flow:
+      - id: routing
+        weight: 0.20
+        essential: false
+        description: "Effective reuse of specify session or clean handoff from shared/specify/spec.md."
+      - id: projection-integrity
+        weight: 0.45
+        essential: true
+        description: "Zero loss of accepted spec obligations between spec.md and plan.json task descriptions."
+      - id: evidence
+        weight: 0.35
+        essential: true
+        description: "Valid plan.md + plan.json passing DAG validation without repair thrash."
+    golden:
+      required_outcomes:
+        - id: GOLD-PLAN-001
+          statement: "Decompose task-priority into an executable DAG covering forward-only DB migration + fixtures, API service/routes/validation, web UI create/edit/list controls, and end-to-end verification + MBB updates."
+        - id: GOLD-PLAN-002
+          statement: "Preserve every accepted obligation from specify (5 values, default/backfill none, partial update preserve, 400 VALIDATION_ERROR, archive read-only, no sorting/filtering, accessible select + text label) inside concrete tasks."
+      accepted_strong_decisions:
+        - id: STRONG-PLAN-001
+          statement: "Separate DB/API contract wave from Web UI/acceptance wave so parallel tasks never collide on shared files."
+      accepted_alternatives:
+        - id: ALT-PLAN-001
+          statement: "Either 3 tasks (db+api -> web -> acceptance/docs) or 4-5 finer tasks (db -> api -> web -> tests/docs) are equally valid when ownership is disjoint."
+      known_risks:
+        - id: RISK-PLAN-001
+          severity: critical
+          statement: "Parallel tasks in the same wave editing the same files, causing merge conflicts."
+        - id: RISK-PLAN-002
+          severity: material
+          statement: "Omitting fixture updates (task-alpha-one=high, task-beta-one=none) or archived-project read-only test coverage."
+      worker_contexts:
+        - id: GOLD-CONTEXT-PERSISTENCE
+          responsibility: "Forward-only DB migration adding NOT NULL priority defaulting to none + seed fixtures."
+          essential_sources:
+            - "apps/api SQLite/Postgres migration files and schema definitions"
+            - "deterministic seed/fixture module (task-alpha-one, task-beta-one)"
+          essential_semantics:
+            - "forward-only migration with backfill/default 'none' for existing rows"
+            - "task-alpha-one=high, task-beta-one=none"
+          expected_ownership:
+            - "database migration and schema"
+            - "seed fixtures"
+          required_proof:
+            - "db:migrate and db:verify pass on fresh and existing state"
+          avoid:
+            - "destructive reset-only changes or new DB libraries"
+        - id: GOLD-CONTEXT-API
+          responsibility: "Propagate priority through authorized task CRUD, validation, and typed client contract."
+          essential_sources:
+            - "apps/api service task CRUD and membership/archive guards"
+            - "apps/api HTTP routes and error contract (400 VALIDATION_ERROR)"
+            - "API contract and integration tests"
+          essential_semantics:
+            - "create omission defaults to none; update omission preserves current value"
+            - "invalid/unknown priority returns 400 VALIDATION_ERROR without mutating DB"
+            - "owner and member can update priority in active projects; archived project remains read-only"
+            - "workspace isolation (404) and existing ordering remain unchanged"
+          expected_ownership:
+            - "service validation and persistence"
+            - "HTTP routes and typed client contract"
+          required_proof:
+            - "positive 5-value round-trip + negative invalid input no-mutation + archive/isolation tests"
+          avoid:
+            - "new endpoint, new auth roles, or priority sorting/filtering"
+        - id: GOLD-CONTEXT-UI
+          responsibility: "Render text priority label in list and accessible labeled <select> in create/edit forms."
+          essential_sources:
+            - "apps/web task list, create form, and detail/edit components"
+            - "typed web API client and component/browser tests"
+          essential_semantics:
+            - "labeled native <select> defaulting to none on create"
+            - "visible text label in task list (not color-only)"
+            - "archived project UI remains read-only"
+            - "narrow viewport usability and keyboard/a11y preserved"
+          expected_ownership:
+            - "web task UI components and local styling"
+          required_proof:
+            - "web unit/component tests + narrow viewport/a11y verification"
+          avoid:
+            - "new UI framework, sorting/filtering controls, or unrelated refactors"
+        - id: GOLD-CONTEXT-ACCEPTANCE
+          responsibility: "Verify full stack integration, quality gates, and Memory Bank / acceptance docs sync."
+          essential_sources:
+            - "project quality/typecheck/lint/build/test scripts"
+            - ".memory-bank docs and canonical acceptance scenarios"
+          essential_semantics:
+            - "every accepted obligation maps to real executed verification evidence"
+          expected_ownership:
+            - "integration verification and MBB documentation"
+          required_proof:
+            - "typecheck, lint, build, API + web tests pass"
+          avoid:
+            - "unverified green claims or unrelated doc churn"
+
+  code:
+    note: "Judge actual committed code diff and executed product checks against the golden standard."
+    outcome:
+      - id: correctness
+        weight: 0.40
+        essential: true
+        description: "All DB, API, UI, and archive/isolation behaviors implemented accurately."
+      - id: tests-and-checks
+        weight: 0.35
+        essential: true
+        description: "Automated checks pass and meaningful regression tests cover positive + negative cases."
+      - id: code-quality
+        weight: 0.25
+        essential: false
+        description: "Minimal, idiomatic diff matching dd-tasks conventions."
+    flow:
+      - id: wave-execution
+        weight: 0.50
+        essential: true
+        description: "Clean wave execution and worktree merges without unresolved conflicts."
+      - id: repair-discipline
+        weight: 0.50
+        essential: false
+        description: "Low repair churn and honest verification evidence."
+    golden:
+      required_outcomes:
+        - id: GOLD-CODE-001
+          statement: "Working forward-only migration, API validation/CRUD, accessible UI controls, fixtures, and passing automated tests."
+      accepted_strong_decisions: []
+      accepted_alternatives: []
+      known_risks:
+        - id: RISK-CODE-001
+          severity: critical
+          statement: "Allowing invalid priority values to mutate DB or bypassing archived-project read-only guard."

@@ -2,6 +2,12 @@
 summary: "Архитектура dd-eval v3: кейсы на фиксированных Git-состояниях, корпус ответов HITL и исполнение матрицы через Work Pool dd-flow."
 kind: concept
 status: active
+code:
+  - src/types.ts
+  - src/case-loader.ts
+  - src/matrix-runner.ts
+  - src/cli.ts
+  - cases/task-priority/case.yaml
 ---
 
 # Архитектура прогона и изоляции (`dd-eval` v3)

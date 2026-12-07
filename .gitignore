@@ -1,4 +1,5 @@
-live-evidence/
-.tmp/
-.tasks/
 node_modules/
+dist/
+results/
+.eval-runs/
+*.log

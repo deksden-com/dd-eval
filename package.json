@@ -1,0 +1,35 @@
+{
+  "name": "@deksden-com/dd-eval",
+  "version": "3.0.0-alpha.1",
+  "private": true,
+  "type": "module",
+  "description": "Orthogonal 2-axis golden-standard evaluation harness for models, agent harnesses, and workflows over dd-flow-cli v3",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "bin": {
+    "dd-eval": "./dist/cli.js"
+  },
+  "exports": {
+    ".": "./dist/index.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json && chmod +x dist/cli.js",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint src test --max-warnings=0",
+    "test": "vitest run",
+    "check": "pnpm run build && pnpm run typecheck && pnpm run lint && pnpm run test"
+  },
+  "dependencies": {
+    "@deksden-com/dd-flow-cli": "file:../dd-flow-cli",
+    "yaml": "^2.7.1"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.25.0",
+    "@types/node": "^22.15.0",
+    "eslint": "^9.25.0",
+    "typescript": "^5.9.3",
+    "typescript-eslint": "^8.30.0",
+    "vitest": "^3.2.4"
+  }
+}

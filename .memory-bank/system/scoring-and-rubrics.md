@@ -2,6 +2,11 @@
 summary: "Двухосевая поэтапная оценка: золотой стандарт этапов (golden + worker_contexts), взвешенные outcome/flow критерии и сравнение A vs B."
 kind: concept
 status: active
+code:
+  - src/scoring.ts
+  - src/judge.ts
+  - src/report.ts
+  - cases/task-priority/assessment.yaml
 ---
 
 # Двухосевая оценка и «золотой стандарт» этапов

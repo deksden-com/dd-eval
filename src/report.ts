@@ -1,0 +1,121 @@
+import type { MatrixEvalReport } from "./types.js";
+
+function escapeCell(s: string): string {
+  return s.replace(/\|/g, "\\|").replace(/\r?\n/g, " ");
+}
+
+function fmtTokens(n: number | null | undefined, partial: boolean): string {
+  if (typeof n !== "number") return "n/a";
+  return `${n.toLocaleString("en-US")}${partial ? "*" : ""}`;
+}
+
+function fmtCost(usd: number | null | undefined): string {
+  return typeof usd === "number" ? `$${usd.toFixed(4)}` : "n/a";
+}
+
+function fmtSec(ms: number): string {
+  return `${(ms / 1000).toFixed(1)}s`;
+}
+
+/**
+ * Renders a crisp, comparable A vs B Markdown report from MatrixEvalReport JSON.
+ */
+export function renderMarkdownReport(report: MatrixEvalReport): string {
+  const lines: string[] = [
+    `# dd-eval Matrix Report: \`${report.caseId}\``,
+    "",
+    `- **Eval ID:** \`${report.evalId}\``,
+    `- **Created:** ${report.createdAt}`,
+    `- **Judge:** \`${report.judgeHarness}${report.judgeModel ? `:${report.judgeModel}` : ""}\``,
+    `- **Cells Evaluated:** ${report.cells.length}`,
+    "",
+    "## Executive Comparison Matrix",
+    "",
+    "| Rank | Cell | Run Status | Outcome (60%) | Flow (40%) | Combined | Essential | Checks | Repairs | Tokens | Cost | Time |",
+    "|---:|---|---|---:|---:|---:|:---:|:---:|---:|---:|---:|---:|",
+  ];
+
+  const byId = new Map(report.cells.map((c) => [c.cell.id, c]));
+  let sawPartialUsage = false;
+  for (const r of report.ranking) {
+    const c = byId.get(r.cellId);
+    if (!c) continue;
+    const checksTotal = c.checks.length;
+    const checksPassed = c.checks.filter((k) => k.ok).length;
+    const checksStr = c.error
+      ? "ERR"
+      : checksTotal === 0
+        ? "n/a"
+        : `${checksPassed}/${checksTotal}`;
+    const isPartial = c.flowMetrics.usage?.completeness === "partial";
+    if (isPartial) sawPartialUsage = true;
+    lines.push(
+      `| #${r.rank} | \`${escapeCell(c.cell.label)}\` | ${c.error ? "error" : c.flowMetrics.runStatus} | ${c.overallOutcomeScore.toFixed(1)} | ${c.overallFlowScore.toFixed(1)} | **${c.combinedScore.toFixed(1)}** | ${c.allEssentialPassed ? "PASS" : "FAIL"} | ${checksStr} | ${c.flowMetrics.repairRounds} | ${fmtTokens(c.flowMetrics.usage?.totalTokens, isPartial)} | ${fmtCost(c.flowMetrics.usage?.costUsd)} | ${fmtSec(c.flowMetrics.durationMs)} |`,
+    );
+  }
+  if (sawPartialUsage) {
+    lines.push("", "_`*` indicates `UsageSnapshot.completeness === \"partial\"` (some token/cost fields unmeasured by harness)._");
+  }
+
+  if (report.grandJudgeSummary) {
+    lines.push("", "## Grand Judge Comparative Analysis (A vs B)", "", report.grandJudgeSummary);
+  }
+
+  lines.push("", "## Per-Cell Stage Breakdown");
+
+  for (const c of report.cells) {
+    lines.push("", `### \`${escapeCell(c.cell.label)}\` (run \`${c.runId}\`)`);
+    if (c.error) {
+      lines.push(`- **Execution Error:** ${c.error}`);
+    }
+    lines.push(
+      `- **Stages Visited:** ${c.flowMetrics.stagesVisited.join(" -> ") || "(none)"}`,
+      `- **Works:** ${c.flowMetrics.totalWorks} | **Repairs:** ${c.flowMetrics.repairRounds} | **HITL:** ${c.flowMetrics.hitlTurns}`,
+    );
+
+    if (c.checks.length > 0) {
+      lines.push("- **Objective Checks:**");
+      for (const chk of c.checks) {
+        lines.push(`  - \`${escapeCell(chk.name)}\`: ${chk.ok ? "PASS" : `FAIL (exit ${chk.exitCode})`} (${fmtSec(chk.durationMs)})`);
+      }
+    }
+
+    for (const [stage, j] of Object.entries(c.judgments)) {
+      lines.push(
+        "",
+        `#### Stage \`${stage}\` — Outcome: **${j.outcomeWeighted.toFixed(1)}** | Flow: **${j.flowWeighted.toFixed(1)}** | Essential: ${j.essentialPassed ? "PASS" : "FAIL"}`,
+        "",
+        j.summary,
+        "",
+        "| Axis | Criterion | Score | Weight | Essential | Attribution | Rationale |",
+        "|---|---|---:|---:|:---:|---|---|",
+      );
+      for (const s of j.outcomeScores) {
+        lines.push(
+          `| outcome | \`${escapeCell(s.id)}\` | ${s.score.toFixed(1)}/10 | ${s.weight} | ${s.essential ? (s.passedEssential ? "yes (ok)" : "yes (FAIL)") : "no"} | ${s.attribution ?? "none"} | ${escapeCell(s.rationale)} |`,
+        );
+      }
+      for (const s of j.flowScores) {
+        lines.push(
+          `| flow | \`${escapeCell(s.id)}\` | ${s.score.toFixed(1)}/10 | ${s.weight} | ${s.essential ? (s.passedEssential ? "yes (ok)" : "yes (FAIL)") : "no"} | ${s.attribution ?? "none"} | ${escapeCell(s.rationale)} |`,
+        );
+      }
+
+      if (j.goldenCoverage.length > 0) {
+        lines.push("", "**Golden Coverage:**");
+        for (const g of j.goldenCoverage) {
+          lines.push(`- \`${g.id}\` [${g.status.toUpperCase()}]: ${g.evidence}`);
+        }
+      }
+
+      if (j.criticalDefects.length > 0) {
+        lines.push("", "**Critical / High Defects:**");
+        for (const d of j.criticalDefects) {
+          lines.push(`- **[${d.severity.toUpperCase()}]** (${d.attribution}): ${d.message}`);
+        }
+      }
+    }
+  }
+
+  return `${lines.join("\n")}\n`;
+}
