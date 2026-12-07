@@ -1,0 +1,7 @@
+id: task-priority-filter-v3
+repo: ../../../dd-tasks
+base_ref: 4a76d2d9decfcce62ef994200dede7cfc78af8a9
+flow: sdlc
+stop_after_stage: plan
+checks: []
+state: {}

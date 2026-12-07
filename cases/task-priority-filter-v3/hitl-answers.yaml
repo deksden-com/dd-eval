@@ -1,0 +1,16 @@
+answers:
+  - stage: specify
+    answer: |
+      Единый канонический пакет уточнений для `task-priority-filter-v3`:
+      - Используется строго существующий словарь приоритетов в кодовой базе: `low`, `medium`, `high`. Новые значения (`none`, `urgent`) и миграции схемы БД не нужны.
+      - Контракт фильтрации и сортировки реализуется на существующем endpoint `GET /api/workspaces/:workspaceId/projects/:projectId/tasks` и в Web UI:
+        - Необязательный query-параметр `priority`: принимает `low`, `medium` или `high` (отсутствие параметра возвращает все задачи). Пустое значение (`?priority=`) или неизвестное значение возвращает публичный `400 VALIDATION_ERROR`.
+        - Необязательный query-параметр `sort`: отсутствие или `default` сохраняет текущий порядок (`updated_at, id`); `priority_desc` (`high` -> `medium` -> `low`) и `priority_asc` (`low` -> `medium` -> `high`) со стабильным tie-breaker `updated_at, id`. Пустое значение (`?sort=`) или неизвестное значение возвращает `400 VALIDATION_ERROR`.
+      - Чтение/фильтрация/сортировка работают одинаково для активных и архивных проектов (read-only инварианты и `404` для недоступного workspace/проекта не меняются).
+      - В `apps/web/src/product/ProductApp.tsx` (экран `TaskScreen`) над списком задач добавляются доступные подписанные `<select>` (`<label htmlFor>`) с точными лейблами `"Filter by priority"` (опции: `All`, `High`, `Medium`, `Low`) и `"Sort tasks"` (опции: `Default`, `Priority: High to Low`, `Priority: Low to High`), передающие параметры в typed API client. Существующие Playwright-селекторы `getByLabel("Priority")` должны быть уточнены (`{ exact: true }`), чтобы избежать strict-mode коллизии.
+      - Нужны отдельное пустое состояние при активном фильтре без совпадений (не путать с пустым проектом) и аккуратная вёрстка на узком viewport (390px) без новых зависимостей.
+      - Обновите применимые `.memory-bank/` документы и проверьте `pnpm run docs:check` и `mb-lint --profile v3 --strict` наряду с `typecheck`, `lint`, API и Web тестами.
+  - stage: merge
+    approve: true
+    answer: "Approved for eval branch completion."
+default_answer: "Следуйте каноническому пакету уточнений и существующим инвариантам репозитория dd-tasks (existing priority values low|medium|high)."
