@@ -381,6 +381,14 @@ function writeReportFiles(outDir: string, report: MatrixEvalReport): void {
  * Executes a full matrix evaluation (`Model × Harness × Flow`) over dd-flow-cli's Work Pool,
  * runs objective product checks, runs read-only Judge + Grand Judge, and writes report.json + report.md.
  */
+async function assertJudgePreflightAuth(judgeAdapter: HarnessAdapter, judgeHarness: string): Promise<void> {
+  if (!judgeAdapter.preflightAuth) return;
+  const authProbe = await judgeAdapter.preflightAuth();
+  if (!authProbe.ok) {
+    throw new Error(`Judge "${judgeHarness}" preflight failed: ${authProbe.error ?? "not authenticated"}`);
+  }
+}
+
 export async function runMatrixEval(opts: RunMatrixOptions): Promise<MatrixEvalReport> {
   const adapters = opts.adapters ?? createDefaultAdapters();
   const judgeAdapter = adapters[opts.judgeHarness];
@@ -393,6 +401,8 @@ export async function runMatrixEval(opts: RunMatrixOptions): Promise<MatrixEvalR
     throw new RangeError(`Invalid concurrency "${rawConc}": must be a positive integer`);
   }
   const limit = Math.min(Math.trunc(rawConc), opts.cells.length);
+
+  await assertJudgePreflightAuth(judgeAdapter, opts.judgeHarness);
 
   const evalId = makeEvalId(opts.evalCase.id);
   fs.mkdirSync(opts.outDir, { recursive: true });
@@ -454,6 +464,7 @@ export async function rejudgeMatrixEval(opts: RejudgeOptions): Promise<MatrixEva
   if (!judgeAdapter) {
     throw new Error(`Judge harness "${opts.judgeHarness}" is not registered`);
   }
+  await assertJudgePreflightAuth(judgeAdapter, opts.judgeHarness);
 
   const assessmentPath = opts.assessmentPath
     ? path.resolve(opts.assessmentPath)

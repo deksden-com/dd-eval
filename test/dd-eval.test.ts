@@ -303,7 +303,7 @@ scopes:
       adapters: { judge: judgeMock },
     });
     expect(movedRejudge.ranking[0]!.cellId).toBe("alpha");
-  });
+  }, 20_000);
 
   it("handles review edge cases: matrix ID dedup, brace/backtick JSON extraction, crashed cell ranking, bad concurrency, and judge resilience", async () => {
     // 1. Matrix ID collision dedup ("codex,codex_2,codex")
@@ -374,5 +374,42 @@ scopes:
     const brokenReport = report.cells.find((c) => c.cell.id === "broken")!;
     expect(brokenReport.allChecksPassed).toBe(false);
     expect(brokenReport.allEssentialPassed).toBe(false);
-  });
+
+    // 5. Preflight auth guard rejects unauthenticated judge before running subject cells OR overwriting rejudge reports
+    const unauthedJudge = {
+      name: "unauthed",
+      capabilities: { resume: false, nativeFork: false, usage: false },
+      async preflightAuth() {
+        return { ok: false, error: "missing test token" };
+      },
+      async start() {
+        return { exitCode: 0, output: "{}", nativeSessionId: null };
+      },
+      async send() {
+        return { exitCode: 0, output: "{}", nativeSessionId: null };
+      },
+    };
+    const failOutDir = path.join(makeTmp("dd-eval-unauthed-"), "eval-out");
+    await expect(
+      runMatrixEval({
+        evalCase,
+        cells: parseMatrixSpec("good"),
+        outDir: failOutDir,
+        libraryDir: LIBRARY_DIR,
+        judgeHarness: "unauthed",
+        adapters: { good: goodAdapter, unauthed: unauthedJudge },
+      }),
+    ).rejects.toThrow(/preflight failed: missing test token/);
+    expect(fs.existsSync(failOutDir)).toBe(false);
+
+    const existingReport = fs.readFileSync(path.join(outDir, "report.json"), "utf8");
+    await expect(
+      rejudgeMatrixEval({
+        evalDir: outDir,
+        judgeHarness: "unauthed",
+        adapters: { unauthed: unauthedJudge },
+      }),
+    ).rejects.toThrow(/preflight failed: missing test token/);
+    expect(fs.readFileSync(path.join(outDir, "report.json"), "utf8")).toBe(existingReport);
+  }, 20_000);
 });

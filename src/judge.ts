@@ -393,7 +393,7 @@ export async function judgeStage(params: {
       prompt,
       cwd: scratchDir,
       model: params.model,
-      timeoutMs: params.timeoutMs ?? 180_000,
+      timeoutMs: params.timeoutMs ?? 300_000,
     });
     if (res.exitCode !== 0) {
       throw new Error(`Judge (${params.adapter.name}) failed with exit ${res.exitCode}: ${res.error ?? res.output}`);
