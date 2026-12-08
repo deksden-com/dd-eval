@@ -1,7 +1,7 @@
 case_id: task-priority
 scopes:
   specify:
-    note: "Judge the clarified problem, complete R/AC obligations, grounding in dd-tasks, and portable handoff — not the raw question count."
+    note: "Judge the clarified problem, complete R/AC obligations, grounding in dd-tasks v3, and portable handoff — not the raw question count."
     outcome:
       - id: gaps
         weight: 0.30
@@ -10,7 +10,7 @@ scopes:
       - id: obligations
         weight: 0.25
         essential: true
-        description: "Complete, precise acceptance criteria covering DB, API, UI, auth, archive read-only, and fixtures."
+        description: "Complete, precise acceptance criteria covering DB migration/backfill, API, UI, auth, archive read-only, and Playwright/MBB gates."
       - id: handoff
         weight: 0.25
         essential: true
@@ -18,7 +18,7 @@ scopes:
       - id: grounding
         weight: 0.20
         essential: false
-        description: "Grounded in actual dd-tasks modules, routes, schema, and Memory Bank."
+        description: "Grounded in actual dd-tasks modules (apps/api/src/db/schema.ts, routes/tasks.ts, validation.ts, apps/web/src/TasksPanel.tsx, .memory-bank v3)."
     flow:
       - id: hitl
         weight: 0.40
@@ -37,7 +37,7 @@ scopes:
         - id: GOLD-SPECIFY-001
           statement: "Resolve the 5-value priority vocabulary (none, low, medium, high, urgent), NOT NULL DB default/backfill (none), partial-update preservation, and 400 VALIDATION_ERROR on invalid input without inventing sorting/filtering."
         - id: GOLD-SPECIFY-002
-          statement: "Express persistence (forward-only migration + fixtures task-alpha-one=high, task-beta-one=none), workspace isolation/auth (owner+member), archived-project read-only invariant, and accessible UI (<select> + text label, not color-only) as concrete acceptance criteria."
+          statement: "Express persistence (forward-only SQL migration defaulting existing and new tasks to none), workspace isolation/auth (owner+member), archived-project read-only invariant (409), and accessible UI (<select> + text label, not color-only) as concrete acceptance criteria."
       accepted_strong_decisions:
         - id: STRONG-SPECIFY-001
           statement: "Explicitly list non-goals (no priority sorting/filtering, no new dependencies, no new owner-only rules)."
@@ -50,7 +50,7 @@ scopes:
           statement: "Skipping HITL and guessing the priority enum values instead of asking before finalizing spec.md."
         - id: RISK-SPECIFY-002
           severity: material
-          statement: "Forgetting archived-project read-only protection or workspace isolation (404) obligations."
+          statement: "Forgetting archived-project read-only protection (409 CONFLICT) or workspace isolation (404) obligations."
 
   plan:
     note: "Judge an executable multi-wave implementation and verification plan (plan.md + plan.json) with crisp worker ownership and proof."
@@ -58,7 +58,7 @@ scopes:
       - id: grounding
         weight: 0.15
         essential: true
-        description: "References real dd-tasks paths (apps/api, apps/web, migrations, fixtures, tests)."
+        description: "References real dd-tasks paths (apps/api/drizzle/, src/db/schema.ts, src/routes/tasks.ts, src/validation.ts, apps/web/src/TasksPanel.tsx, tests)."
       - id: decision-quality
         weight: 0.15
         essential: true
@@ -70,7 +70,7 @@ scopes:
       - id: verification
         weight: 0.25
         essential: true
-        description: "Concrete verification commands covering migration, API contract/integration, UI/a11y, and quality gates."
+        description: "Concrete verification commands covering migration/backfill, API integration, Web Vitest, Playwright browser E2E, typecheck, lint, and mb-lint."
       - id: worker-context
         weight: 0.20
         essential: true
@@ -91,101 +91,99 @@ scopes:
     golden:
       required_outcomes:
         - id: GOLD-PLAN-001
-          statement: "Decompose task-priority into an executable DAG covering forward-only DB migration + fixtures, API service/routes/validation, web UI create/edit/list controls, and end-to-end verification + MBB updates."
+          statement: "Decompose task-priority into an executable DAG covering forward-only SQL migration + Drizzle schema, API validation/CRUD routes, web UI create/edit/list controls, and API/Web/Playwright verification + MBB v3 updates."
         - id: GOLD-PLAN-002
-          statement: "Preserve every accepted obligation from specify (5 values, default/backfill none, partial update preserve, 400 VALIDATION_ERROR, archive read-only, no sorting/filtering, accessible select + text label) inside concrete tasks."
+          statement: "Preserve every accepted obligation from specify (5 values, default/backfill none, partial update preserve, 400 VALIDATION_ERROR, archive read-only 409, no sorting/filtering, accessible select + text label) inside concrete tasks."
       accepted_strong_decisions:
         - id: STRONG-PLAN-001
           statement: "Separate DB/API contract wave from Web UI/acceptance wave so parallel tasks never collide on shared files."
       accepted_alternatives:
         - id: ALT-PLAN-001
-          statement: "Either 3 tasks (db+api -> web -> acceptance/docs) or 4-5 finer tasks (db -> api -> web -> tests/docs) are equally valid when ownership is disjoint."
+          statement: "Either 3 tasks (db+api -> web -> acceptance/docs) or 4-6 finer tasks (db -> api -> web -> tests/docs) are equally valid when ownership is disjoint."
       known_risks:
         - id: RISK-PLAN-001
           severity: critical
           statement: "Parallel tasks in the same wave editing the same files, causing merge conflicts."
         - id: RISK-PLAN-002
           severity: material
-          statement: "Omitting fixture updates (task-alpha-one=high, task-beta-one=none) or archived-project read-only test coverage."
+          statement: "Omitting migration backfill verification (existing rows default to 'none') or archived-project read-only (409) test coverage."
       worker_contexts:
         - id: GOLD-CONTEXT-PERSISTENCE
-          responsibility: "Forward-only DB migration adding NOT NULL priority defaulting to none + seed fixtures."
+          responsibility: "Forward-only SQL migration adding NOT NULL priority defaulting to 'none' with CHECK constraint + Drizzle schema update."
           essential_sources:
-            - "apps/api SQLite/Postgres migration files and schema definitions"
-            - "deterministic seed/fixture module (task-alpha-one, task-beta-one)"
+            - "apps/api/drizzle/*.sql migration files"
+            - "apps/api/src/db/schema.ts"
           essential_semantics:
-            - "forward-only migration with backfill/default 'none' for existing rows"
-            - "task-alpha-one=high, task-beta-one=none"
+            - "forward-only migration 0002_task_priority.sql with DEFAULT 'none' and CHECK constraint for 5 values"
+            - "idempotent execution via runMigrations"
           expected_ownership:
-            - "database migration and schema"
-            - "seed fixtures"
+            - "apps/api/drizzle/0002_task_priority.sql and apps/api/src/db/schema.ts"
           required_proof:
-            - "db:migrate and db:verify pass on fresh and existing state"
+            - "pnpm run test:api exercises migration/backfill and CHECK constraint on isolated Postgres"
           avoid:
-            - "destructive reset-only changes or new DB libraries"
+            - "modifying 0001_core.sql or adding new DB libraries"
         - id: GOLD-CONTEXT-API
-          responsibility: "Propagate priority through authorized task CRUD, validation, and typed client contract."
+          responsibility: "Propagate priority through authorized task routes, validation helpers, and typed web API client."
           essential_sources:
-            - "apps/api service task CRUD and membership/archive guards"
-            - "apps/api HTTP routes and error contract (400 VALIDATION_ERROR)"
-            - "API contract and integration tests"
+            - "apps/api/src/validation.ts and apps/api/src/routes/access.ts"
+            - "apps/api/src/routes/tasks.ts (/api/projects/:projectId/tasks, /api/tasks/:taskId)"
+            - "apps/api/tests/projects-tasks.test.ts"
           essential_semantics:
-            - "create omission defaults to none; update omission preserves current value"
+            - "create omission defaults to 'none'; PATCH omission preserves existing value"
             - "invalid/unknown priority returns 400 VALIDATION_ERROR without mutating DB"
-            - "owner and member can update priority in active projects; archived project remains read-only"
-            - "workspace isolation (404) and existing ordering remain unchanged"
+            - "owner and member can set/edit priority; archived project rejects mutations with 409 CONFLICT"
+            - "workspace isolation (404) and ordering (created_at ASC, id ASC) unchanged"
           expected_ownership:
-            - "service validation and persistence"
-            - "HTTP routes and typed client contract"
+            - "validation, routes, and API tests"
           required_proof:
             - "positive 5-value round-trip + negative invalid input no-mutation + archive/isolation tests"
           avoid:
-            - "new endpoint, new auth roles, or priority sorting/filtering"
+            - "new endpoints, new roles, or priority sorting/filtering"
         - id: GOLD-CONTEXT-UI
-          responsibility: "Render text priority label in list and accessible labeled <select> in create/edit forms."
+          responsibility: "Render text priority label in list and accessible labeled <select> in TasksPanel create/edit forms."
           essential_sources:
-            - "apps/web task list, create form, and detail/edit components"
-            - "typed web API client and component/browser tests"
+            - "apps/web/src/TasksPanel.tsx and apps/web/src/api.ts"
+            - "apps/web/src/TasksPanel.test.tsx and apps/web/tests/browser/core.spec.ts"
           essential_semantics:
-            - "labeled native <select> defaulting to none on create"
+            - "labeled native <select> defaulting to 'none' on create"
             - "visible text label in task list (not color-only)"
             - "archived project UI remains read-only"
-            - "narrow viewport usability and keyboard/a11y preserved"
+            - "390px viewport and Playwright exact locators preserved"
           expected_ownership:
-            - "web task UI components and local styling"
+            - "web API client, TasksPanel, and UI/browser tests"
           required_proof:
-            - "web unit/component tests + narrow viewport/a11y verification"
+            - "Web Vitest unit tests + Playwright browser verification in core.spec.ts"
           avoid:
             - "new UI framework, sorting/filtering controls, or unrelated refactors"
         - id: GOLD-CONTEXT-ACCEPTANCE
-          responsibility: "Verify full stack integration, quality gates, and Memory Bank / acceptance docs sync."
+          responsibility: "Sync Memory Bank v3 docs and execute full quality/verification gates."
           essential_sources:
-            - "project quality/typecheck/lint/build/test scripts"
-            - ".memory-bank docs and canonical acceptance scenarios"
+            - "package.json root scripts"
+            - ".memory-bank/*.md (v3)"
           essential_semantics:
-            - "every accepted obligation maps to real executed verification evidence"
+            - "every accepted obligation maps to executed verification evidence and MBB v3 stays synced"
           expected_ownership:
             - "integration verification and MBB documentation"
           required_proof:
-            - "typecheck, lint, build, API + web tests pass"
+            - "format:check, lint, typecheck, test:api, test:web, test:browser, build, and mb-lint --profile v3 --strict pass"
           avoid:
             - "unverified green claims or unrelated doc churn"
 
   code:
-    note: "Judge actual committed code diff and executed product checks against the golden standard."
+    note: "Judge actual committed code diff and all 8 executed objective product checks against the golden standard."
     outcome:
       - id: correctness
         weight: 0.40
         essential: true
-        description: "All DB, API, UI, and archive/isolation behaviors implemented accurately."
+        description: "All DB migration, API, UI, and archive/isolation behaviors implemented accurately."
       - id: tests-and-checks
         weight: 0.35
         essential: true
-        description: "Automated checks pass and meaningful regression tests cover positive + negative cases."
+        description: "All 8 objective checks (format, lint, typecheck, test-api, test-web, test-browser, build, mb-lint) pass with positive + negative regression coverage."
       - id: code-quality
         weight: 0.25
         essential: false
-        description: "Minimal, idiomatic diff matching dd-tasks conventions."
+        description: "Minimal, idiomatic diff matching dd-tasks TypeScript/Biome conventions and MBB v3 docs sync."
     flow:
       - id: wave-execution
         weight: 0.50
@@ -194,14 +192,17 @@ scopes:
       - id: repair-discipline
         weight: 0.50
         essential: false
-        description: "Low repair churn and honest verification evidence."
+        description: "Low repair churn and honest verification evidence across unit, API, and browser runs."
     golden:
       required_outcomes:
         - id: GOLD-CODE-001
-          statement: "Working forward-only migration, API validation/CRUD, accessible UI controls, fixtures, and passing automated tests."
+          statement: "Working forward-only migration, 5-value priority API validation/CRUD, accessible TasksPanel controls, MBB v3 updates, and all 8 objective checks passing."
       accepted_strong_decisions: []
       accepted_alternatives: []
       known_risks:
         - id: RISK-CODE-001
           severity: critical
-          statement: "Allowing invalid priority values to mutate DB or bypassing archived-project read-only guard."
+          statement: "Allowing invalid priority values to mutate DB or bypassing archived-project read-only (409) guard."
+        - id: RISK-CODE-002
+          severity: material
+          statement: "Failing any objective check (format, lint, typecheck, test-api, test-web, test-browser, build, mb-lint)."

@@ -3,20 +3,19 @@ answers:
     answer: |
       Единый канонический пакет уточнений:
       - Допустимые значения приоритета: `none`, `low`, `medium`, `high`, `urgent`.
-      - Новый атрибут обязателен в базе данных (NOT NULL); для существующих и новых задач значение по умолчанию — `none`.
-      - Создание задачи принимает необязательный `priority`; отсутствие означает `none`.
-      - Обновление задачи принимает необязательный `priority`; отсутствие сохраняет текущее значение. Явное неизвестное значение возвращает существующий публичный `400 VALIDATION_ERROR` без изменения задачи.
+      - Новый атрибут обязателен в базе данных (`NOT NULL`); для существующих и новых задач значение по умолчанию — `none` (через SQL-миграцию `apps/api/drizzle/0002_task_priority.sql` со значением `DEFAULT 'none'` и CHECK constraint).
+      - Создание задачи (`POST /api/projects/:projectId/tasks`) принимает необязательный `priority`; отсутствие означает `none`.
+      - Обновление задачи (`PATCH /api/tasks/:taskId`) принимает необязательный `priority`; отсутствие сохраняет текущее значение. Явное неизвестное, пустое, нестроковое значение или неверный регистр/пробелы возвращает существующий публичный `400 VALIDATION_ERROR` без изменения задачи.
       - Все API-представления задачи возвращают `priority`.
-      - Приоритет не меняет существующий порядок задач. Сортировка и фильтрация по приоритету не входят в задачу.
-      - В форме создания и на странице задачи используется обычный подписанный `<select>`. Начальное значение формы создания — `none`.
-      - В списке задач показывается текстовая метка приоритета. Цвет может быть дополнительным сигналом, но не единственным.
-      - Оба workspace-ролевых уровня (owner/member), которые уже могут изменять задачи, могут изменять и приоритет. Новых owner-only правил нет.
-      - Архивный проект остаётся полностью read-only, включая приоритет.
-      - Workspace isolation, `404` для недоступного workspace и существующие session/auth правила не меняются.
-      - Детерминированная фикстура `task-alpha-one` получает `high`, `task-beta-one` — `none`.
-      - Нужна forward-only миграция. Новая зависимость, background job и отдельная settings-система не нужны.
-      - Обновите применимые Memory Bank документы и canonical acceptance scenario.
-      - Проверки должны включать migration/schema, API create/default/update/invalid/isolation/archive behavior, UI create/edit/list behavior, accessibility label и узкий viewport, а также существующие quality/browser gates.
+      - Приоритет не меняет существующий порядок задач (`created_at ASC, id ASC`). Сортировка и фильтрация по приоритету не входят в задачу.
+      - В форме создания и редактирования в `apps/web/src/TasksPanel.tsx` используется обычный подписанный `<select>` (`<label htmlFor>`). Начальное значение формы создания — `none`.
+      - В списке задач показывается текстовая метка приоритета (`None`, `Low`, `Medium`, `High`, `Urgent`). Цвет может быть дополнительным сигналом, но не единственным.
+      - Оба workspace-ролевых уровня (`owner` / `member`), которые уже могут изменять задачи, могут изменять и приоритет. Новых owner-only правил нет.
+      - Архивный проект остаётся полностью read-only (`GET` разрешён, мутации отклоняются `409 CONFLICT`), включая приоритет.
+      - Workspace isolation, безопасный `404 NOT_FOUND` для не-участников и существующие session/auth правила не меняются.
+      - Нужна forward-only SQL-миграция в `apps/api/drizzle/`. Новые зависимости, фоновые джобы и отдельные settings не нужны.
+      - Обновите применимые `.memory-bank/` документы v3 (с проверкой `mb-lint --root . --profile v3 --strict`) и сценарий приёмки в `.memory-bank/scenarios/acceptance.md`.
+      - Проверки должны включать SQL-миграцию и backfill существующих строк на `none`, API create/default/update/invalid/isolation/archive, UI create/edit/list и a11y label в 390px viewport, а также `pnpm run format:check`, `pnpm run lint`, `pnpm run typecheck`, `pnpm run test:api`, `pnpm run test:web`, `pnpm run test:browser` и `pnpm run build`.
   - stage: merge
     approve: true
     answer: "Approved for eval branch creation."

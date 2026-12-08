@@ -1,7 +1,30 @@
 id: task-priority
 repo: ../../../dd-tasks
-base_ref: 1ef07bd38b73d0f630c6252f9901a94655ebc90f
+base_ref: 6aa33cf459f2e8df3dededd13668b313b0d36de2
 flow: sdlc
-stop_after_stage: plan
-checks: []
+stop_after_stage: code
+# Host preconditions for checks[]: Docker PostgreSQL running on 127.0.0.1:55433 (`docker compose up -d postgres`), Playwright Chromium installed (`pnpm --filter @dd-tasks/web exec playwright install chromium`), and v3 `mb-lint` on PATH.
+# Host teardown: always stop Docker PostgreSQL immediately after the eval matrix completes (`docker compose -f ../../../dd-tasks/docker-compose.yml down`) so it is not left running idle.
+setup_commands:
+  - "CI=true pnpm install --offline --frozen-lockfile || CI=true pnpm install --frozen-lockfile"
+  - "esbuild_bin=\"$(find node_modules/.pnpm -path '*/node_modules/esbuild/bin/esbuild' -type f -print -quit 2>/dev/null || true)\"; [ -n \"$esbuild_bin\" ] && \"$esbuild_bin\" --version >/dev/null 2>&1 || { CI=true pnpm rebuild esbuild && esbuild_bin=\"$(find node_modules/.pnpm -path '*/node_modules/esbuild/bin/esbuild' -type f -print -quit 2>/dev/null || true)\" && [ -n \"$esbuild_bin\" ] && \"$esbuild_bin\" --version >/dev/null 2>&1; }"
+checks:
+  - name: format
+    command: "pnpm run format:check"
+  - name: lint
+    command: "pnpm run lint"
+  - name: typecheck
+    command: "pnpm run typecheck"
+  - name: test-api
+    command: "pnpm run test:api"
+    timeout_ms: 240000
+  - name: test-web
+    command: "pnpm run test:web"
+  - name: test-browser
+    command: "pnpm run test:browser"
+    timeout_ms: 240000
+  - name: build
+    command: "pnpm run build"
+  - name: mb-lint
+    command: "mb-lint --root . --profile v3 --strict"
 state: {}

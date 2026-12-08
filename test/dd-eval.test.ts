@@ -50,7 +50,7 @@ describe("Phase 5: dd-eval v3 case loading, HITL resolution, 2-axis scoring, mat
     const c = loadEvalCase(TASK_PRIORITY_DIR);
     expect(c.id).toBe("task-priority");
     expect(c.flow).toBe("sdlc");
-    expect(c.stopAfterStage).toBe("plan");
+    expect(c.stopAfterStage).toBe("code");
     expect(Object.keys(c.assessment.scopes)).toEqual(["specify", "plan", "code"]);
     expect(c.assessment.scopes.plan!.golden.workerContexts.length).toBe(4);
 

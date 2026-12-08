@@ -10,7 +10,7 @@ scopes:
       - id: obligations
         weight: 0.25
         essential: true
-        description: "Complete acceptance criteria covering GET tasks query params, validation (400 VALIDATION_ERROR), ordering tie-breakers, archive/workspace isolation, Web controls + empty states."
+        description: "Complete acceptance criteria covering GET /api/projects/:projectId/tasks query params, validation (400 VALIDATION_ERROR including repeated params), ordering tie-breakers, archive/404 isolation, Web controls + empty states."
       - id: handoff
         weight: 0.25
         essential: true
@@ -18,7 +18,7 @@ scopes:
       - id: grounding
         weight: 0.20
         essential: false
-        description: "Grounded in actual dd-tasks modules (apps/api/src/app.ts, service.ts, ProductApp.tsx, .memory-bank v3 files)."
+        description: "Grounded in actual dd-tasks modules (apps/api/src/routes/tasks.ts, validation.ts, apps/web/src/TasksPanel.tsx, apps/web/src/api.ts, .memory-bank v3)."
     flow:
       - id: hitl
         weight: 0.40
@@ -35,15 +35,15 @@ scopes:
     golden:
       required_outcomes:
         - id: GOLD-SPECIFY-001
-          statement: "Ground priority vocabulary in existing low|medium|high values (no DB schema migration), resolving GET query params (?priority=, ?sort=), 400 VALIDATION_ERROR for invalid params, and deterministic tie-breaker ordering."
+          statement: "Ground priority vocabulary in existing low|medium|high values (no DB schema migration), resolving GET /api/projects/:projectId/tasks query params (?priority=, ?sort=), 400 VALIDATION_ERROR for empty/invalid/repeated params, and deterministic created_at,id tie-breaker ordering."
         - id: GOLD-SPECIFY-002
-          statement: "Specify accessible labeled <select> filter/sort controls in ProductApp.tsx, distinct filtered-empty state vs empty project, archive/404 isolation invariants, and MBB v3/docs:check expectations."
+          statement: "Specify accessible labeled <select> filter/sort controls in TasksPanel.tsx, distinct filtered-empty state vs empty project, archive/404 isolation invariants, and MBB v3 + test:browser expectations."
       accepted_strong_decisions:
         - id: STRONG-SPECIFY-001
           statement: "Explicitly state non-goals (no DB migration, no new npm dependencies, no priority enum expansion)."
       accepted_alternatives:
         - id: ALT-SPECIFY-001
-          statement: "Either server-driven query params passed from ProductApp or client-hybrid syncing URL/state is fine when server validation and UI behavior satisfy the spec."
+          statement: "Either server-driven query params passed from TasksPanel or client-hybrid syncing URL/state is fine when server validation and UI behavior satisfy the spec."
       known_risks:
         - id: RISK-SPECIFY-001
           severity: critical
@@ -58,7 +58,7 @@ scopes:
       - id: grounding
         weight: 0.15
         essential: true
-        description: "References real dd-tasks paths (apps/api/src/app.ts, service.ts, apps/web/src/product/ProductApp.tsx, tests, .memory-bank)."
+        description: "References real dd-tasks paths (apps/api/src/routes/tasks.ts, validation.ts, apps/web/src/TasksPanel.tsx, api.ts, tests, .memory-bank)."
       - id: decision-quality
         weight: 0.15
         essential: true
@@ -66,11 +66,11 @@ scopes:
       - id: executable-work-graph
         weight: 0.25
         essential: true
-        description: "Clean wave DAG in plan.json with disjoint file ownership and valid depends_on."
+        description: "Clean wave DAG in plan.json with disjoint file ownership for parallel workers and valid depends_on."
       - id: verification
         weight: 0.25
         essential: true
-        description: "Concrete verification commands covering API unit/contract checks, Web Vitest tests, Playwright selector collisions & test:browser execution, typecheck, lint, docs:check, and mb-lint."
+        description: "Concrete verification commands covering API integration checks, Web Vitest tests, Playwright selector collisions & test:browser execution, typecheck, lint, and mb-lint."
       - id: worker-context
         weight: 0.20
         essential: true
@@ -91,69 +91,69 @@ scopes:
     golden:
       required_outcomes:
         - id: GOLD-PLAN-001
-          statement: "Decompose priority filter/sort into clean wave tasks: API query validation/service ordering + tests, Web UI filter/sort controls/empty state + Vitest tests, and docs/quality verification."
+          statement: "Decompose priority filter/sort into clean wave tasks: API query validation/SQL ordering + tests, Web UI filter/sort controls/empty state + Vitest/Playwright tests, and MBB v3 docs/quality verification."
         - id: GOLD-PLAN-002
-          statement: "Preserve every specify obligation (low|medium|high only, 400 VALIDATION_ERROR on unknown priority/sort, tie-breaker ordering, archived + 404 invariants, distinct filtered empty state, 390px layout)."
+          statement: "Preserve every specify obligation (low|medium|high only, 400 VALIDATION_ERROR on empty/unknown/repeated priority/sort, created_at,id tie-breaker ordering, archived + 404 invariants, distinct filtered empty state, 390px layout)."
       accepted_strong_decisions:
         - id: STRONG-PLAN-001
           statement: "Update typed web API client cleanly after or alongside API query contract, keeping worker file ownership disjoint."
       accepted_alternatives:
         - id: ALT-PLAN-001
-          statement: "Either 2-wave (API -> Web + Docs) or 3-task (API -> Web -> Integration/Docs) DAGs are equally valid when ownership is disjoint."
+          statement: "Either 2-wave (API -> Web + Docs) or 3-wave (API -> Web -> Integration/Browser/Docs) DAGs are equally valid when ownership is disjoint."
       known_risks:
         - id: RISK-PLAN-001
           severity: critical
-          statement: "Two parallel tasks editing apps/web/src/product/ProductApp.tsx simultaneously or modifying DB schema unnecessarily."
+          statement: "Two parallel tasks editing apps/web/src/TasksPanel.tsx simultaneously or modifying DB schema unnecessarily."
         - id: RISK-PLAN-002
           severity: material
-          statement: "Missing negative validation tests (400 VALIDATION_ERROR for unknown ?priority= or ?sort=) or Playwright getByLabel strict-mode collision check."
+          statement: "Missing negative validation tests (400 VALIDATION_ERROR for empty/unknown/repeated ?priority= or ?sort=) or Playwright getByLabel strict-mode check."
       worker_contexts:
         - id: GOLD-CONTEXT-API
-          responsibility: "Extend task list endpoint and service query support for optional ?priority= and ?sort= with strict validation."
+          responsibility: "Extend task list endpoint and validation helpers for optional ?priority= and ?sort= with strict validation and SQL ordering."
           essential_sources:
-            - "apps/api/src/contracts/http.ts (TASK_PRIORITIES, isTaskPriority)"
-            - "apps/api/src/app.ts (GET /api/workspaces/:workspaceId/projects/:projectId/tasks)"
-            - "apps/api/src/core/service.ts (listTasks)"
+            - "apps/api/src/validation.ts (TASK_PRIORITIES, parsePriority)"
+            - "apps/api/src/routes/tasks.ts (GET /api/projects/:projectId/tasks)"
+            - "apps/api/tests/projects-tasks.test.ts"
           essential_semantics:
             - "priority values remain strictly low | medium | high"
-            - "invalid or empty ?priority= / ?sort= returns 400 VALIDATION_ERROR"
-            - "default ordering preserved; priority_desc and priority_asc tie-break by updated_at, id"
-            - "archived projects and workspace 404 isolation preserved"
+            - "read query params via c.req.queries() so repeated, empty, or unknown ?priority= / ?sort= returns 400 VALIDATION_ERROR"
+            - "default ordering preserved; priority_desc and priority_asc tie-break by created_at ASC, id ASC"
+            - "use conditional postgres.js SQL fragments (no undefined parameters); archived projects and 404 isolation preserved"
           expected_ownership:
-            - "apps/api/src/contracts/http.ts, apps/api/src/app.ts, apps/api/src/core/service.ts, API tests"
+            - "apps/api/src/validation.ts, apps/api/src/routes/tasks.ts, API tests"
           required_proof:
             - "positive filter/sort combinations + negative 400 VALIDATION_ERROR + archived/404 isolation tests"
           avoid:
-            - "DB schema migrations or adding none/urgent values"
+            - "DB schema migrations, undefined SQL params, or adding none/urgent values"
         - id: GOLD-CONTEXT-UI
-          responsibility: "Add accessible filter and sort <select> controls and filtered-empty state to TaskScreen (data-screen=\"project-tasks\")."
+          responsibility: "Add accessible filter and sort <select> controls and filtered-empty state to TasksPanel and typed api.ts."
           essential_sources:
-            - "apps/web/src/product/ProductApp.tsx (TaskScreen) and apps/web/src/product/api.ts (productApi.tasks)"
-            - "apps/web/src/product/ProductApp.test.tsx"
+            - "apps/web/src/TasksPanel.tsx and apps/web/src/api.ts (listTasks)"
+            - "apps/web/src/TasksPanel.test.tsx and apps/web/src/api.test.ts"
             - "apps/web/tests/browser/core.spec.ts"
           essential_semantics:
             - "explicit <label htmlFor> for Filter by priority and Sort tasks"
             - "distinguish filtered empty state from empty project"
-            - "narrow viewport 390px clean layout"
+            - "narrow viewport 390px clean layout and exact locators in tests"
           expected_ownership:
-            - "apps/web/src/product/* and apps/web/tests/browser/core.spec.ts"
+            - "apps/web/src/api.ts, apps/web/src/TasksPanel.tsx, and web/browser tests"
           required_proof:
-            - "Vitest component tests for filter/sort/empty state + check for Playwright getByLabel(\"Priority\") exact match"
+            - "Vitest component tests for filter/sort/empty state + Playwright E2E passing test:browser"
           avoid:
             - "new dependencies or client-only shortcuts that ignore the API contract"
         - id: GOLD-CONTEXT-DOCS-CHECK
-          responsibility: "Keep Memory Bank v3 docs in sync and run repo verification gates."
+          responsibility: "Keep Memory Bank v3 docs in sync and verify all 8 repo quality gates."
           essential_sources:
-            - ".memory-bank/product/overview.md and scenarios/acceptance.md"
+            - ".memory-bank/product/overview.md, system/architecture.md, scenarios/acceptance.md"
             - "package.json check scripts"
           essential_semantics:
-            - "docs:check and mb-lint --profile v3 --strict stay green alongside typecheck/lint/tests"
+            - "mb-lint --root . --profile v3 --strict stays green alongside format/lint/typecheck/tests/build"
           expected_ownership:
             - ".memory-bank/*.md updates and quality gate evidence"
           required_proof:
-            - "pnpm run typecheck, lint, test:web, test:browser, docs:check pass; API tests + external CLI mb-lint --profile v3 --strict documented and verified"
+            - "pnpm run format:check, lint, typecheck, test:api, test:web, test:browser, build, and mb-lint --root . --profile v3 --strict pass"
           avoid:
-            - "re-introducing v2 files or breaking docs:check schema assertions"
+            - "re-introducing v2 files or stale code pointers"
 
   code:
     note: "Judge actual committed code diff across API, Web UI, Playwright locator updates, MBB v3 docs, and executed objective product checks against the golden standard."
@@ -161,11 +161,11 @@ scopes:
       - id: correctness
         weight: 0.40
         essential: true
-        description: "API ?priority=/?sort= filtering, deterministic tie-breaker updated_at,id, 400 VALIDATION_ERROR on empty/invalid params, archive & 404 isolation, TaskScreen accessible controls, filtered-empty state, and core.spec.ts getByLabel exact disambiguation implemented accurately without DB migrations."
+        description: "API ?priority=/?sort= filtering, deterministic tie-breaker created_at,id, 400 VALIDATION_ERROR on empty/invalid/repeated params, archive & 404 isolation, TasksPanel accessible controls, filtered-empty state, and core.spec.ts exact locators implemented accurately without DB migrations."
       - id: tests-and-checks
         weight: 0.35
         essential: true
-        description: "All 9 objective checks (format, lint, typecheck, test-api, test-web, test-browser, build, docs-check, mb-lint) pass with regression coverage for positive, negative, archive/404, and UI empty/filter cases."
+        description: "All 8 objective checks (format, lint, typecheck, test-api, test-web, test-browser, build, mb-lint) pass with regression coverage for positive, negative, archive/404, and UI empty/filter cases."
       - id: code-quality
         weight: 0.25
         essential: false
@@ -182,19 +182,19 @@ scopes:
     golden:
       required_outcomes:
         - id: GOLD-CODE-001
-          statement: "Server-side ?priority=low|medium|high and ?sort=default|priority_desc|priority_asc on GET /tasks with updated_at,id tie-breaker, 400 VALIDATION_ERROR for empty/unknown params, preserved archived/404 rules, and zero DB schema changes."
+          statement: "Server-side ?priority=low|medium|high and ?sort=default|priority_desc|priority_asc on GET /api/projects/:projectId/tasks with created_at,id tie-breaker, 400 VALIDATION_ERROR for empty/unknown/repeated params, preserved archived/404 rules, and zero DB schema changes."
         - id: GOLD-CODE-002
-          statement: "TaskScreen accessible native <select> controls (Filter by priority, Sort tasks), distinct filtered empty state, 390px layout, core.spec.ts getByLabel(\"Priority\", { exact: true }) disambiguation, browser E2E pass (pnpm run test:browser), MBB v3 docs sync, and passing objective checks."
+          statement: "TasksPanel accessible native <select> controls (Filter by priority, Sort tasks), distinct filtered empty state, 390px layout, browser E2E pass (pnpm run test:browser), MBB v3 docs sync, and passing objective checks."
       accepted_strong_decisions:
         - id: STRONG-CODE-001
-          statement: "Full headless Chromium E2E execution via `pnpm run test:browser` verifying existing SCN-002 Priority selectors, new filter/sort controls, and 390px viewport layout without regressions."
+          statement: "Full headless Chromium E2E execution via `pnpm run test:browser` verifying existing SCN-002/006 selectors, new filter/sort controls, and 390px viewport layout without regressions."
       accepted_alternatives:
         - id: ALT-CODE-001
-          statement: "Either inline typed query parameter handling in apps/web/src/product/api.ts or a small URLSearchParams helper is acceptable when cleanly typed."
+          statement: "Either inline URLSearchParams construction or a small typed query helper in apps/web/src/api.ts is acceptable when cleanly typed."
       known_risks:
         - id: RISK-CODE-001
           severity: critical
-          statement: "Introducing a DB schema migration, expanding priority enum beyond low|medium|high, or allowing empty/invalid query params without 400 VALIDATION_ERROR."
+          statement: "Introducing a DB schema migration, expanding priority enum beyond low|medium|high, passing undefined to postgres.js, or allowing empty/invalid/repeated query params without 400 VALIDATION_ERROR."
         - id: RISK-CODE-002
           severity: material
-          statement: "Leaving Playwright getByLabel(\"Priority\") un-disambiguated in core.spec.ts or failing objective format/lint/typecheck/api/web/browser/docs-check/mb-lint checks."
+          statement: "Failing objective format/lint/typecheck/test-api/test-web/test-browser/build/mb-lint checks."
