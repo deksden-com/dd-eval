@@ -8,6 +8,7 @@ import {
   FlowEngine,
   LocalCoordinator,
   removeWorktree,
+  type EffortLevel,
   type HarnessAdapter,
 } from "@deksden-com/dd-flow-cli";
 import { loadAssessmentFile, resolveHitlAnswer } from "./case-loader.js";
@@ -32,6 +33,7 @@ export interface RunMatrixOptions {
   libraryDir: string;
   judgeHarness: string;
   judgeModel?: string;
+  effort?: EffortLevel;
   adapters?: Record<string, HarnessAdapter>;
   concurrency?: number;
   maxHitlRounds?: number;
@@ -44,6 +46,7 @@ export interface RejudgeOptions {
   assessmentPath?: string;
   judgeHarness: string;
   judgeModel?: string;
+  effort?: EffortLevel;
   adapters?: Record<string, HarnessAdapter>;
   skipGrandJudge?: boolean;
 }
@@ -170,6 +173,7 @@ async function runSubjectCell(
       adapters,
       defaultHarness: cell.harness,
       defaultModel: cell.model,
+      defaultEffort: cell.effort ?? opts.effort,
       libraryDir: opts.libraryDir,
       concurrency: 2,
     });

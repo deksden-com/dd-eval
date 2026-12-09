@@ -2,13 +2,15 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import type { EffortLevel } from "@deksden-com/dd-flow-cli";
 import { loadEvalCase, parseMatrixSpec } from "./case-loader.js";
 import { rejudgeMatrixEval, runMatrixEval } from "./matrix-runner.js";
 import { renderMarkdownReport } from "./report.js";
 import type { MatrixEvalReport } from "./types.js";
 
+const EFFORT_LEVELS = new Set<EffortLevel>(["low", "medium", "high", "xhigh", "max"]);
 const BOOLEAN_FLAGS = new Set(["json", "help", "skip-grand-judge"]);
-const VALUE_FLAGS = new Set(["matrix", "judge", "until", "out", "library-dir", "concurrency", "assessment"]);
+const VALUE_FLAGS = new Set(["matrix", "judge", "effort", "until", "out", "library-dir", "concurrency", "assessment"]);
 
 function parseFlags(args: string[]): { positional: string[]; flags: Record<string, string | boolean> } {
   const positional: string[] = [];
@@ -79,7 +81,7 @@ function usage(): string {
     "",
     "Commands:",
     "  dd-eval validate <caseDir> [--json]",
-    "  dd-eval run <caseDir> --matrix <spec> [--judge <harness[:model]>] [--until <stage>] [--out <dir>] [--library-dir <dir>] [--concurrency <n>] [--skip-grand-judge] [--json]",
+    "  dd-eval run <caseDir> --matrix <spec> [--judge <harness[:model]>] [--effort <low|medium|high|xhigh|max>] [--until <stage>] [--out <dir>] [--library-dir <dir>] [--concurrency <n>] [--skip-grand-judge] [--json]",
     "  dd-eval rejudge <evalDir> [--assessment <file>] [--judge <harness[:model]>] [--skip-grand-judge] [--json]",
     "  dd-eval report <evalDir>",
   ].join("\n");
@@ -124,6 +126,11 @@ async function main(): Promise<void> {
     const evalCase = loadEvalCase(caseDir);
     const cells = parseMatrixSpec(matrixRaw);
     const judge = parseJudgeFlag(strFlag(flags, "judge"));
+    const effortRaw = strFlag(flags, "effort");
+    if (effortRaw !== undefined && !EFFORT_LEVELS.has(effortRaw as EffortLevel)) {
+      throw new Error(`Invalid --effort "${effortRaw}": expected low | medium | high | xhigh | max`);
+    }
+    const effort = effortRaw as EffortLevel | undefined;
     const ts = new Date().toISOString().replace(/[-:T.Z]/g, "").slice(0, 14);
     const outDir = path.resolve(strFlag(flags, "out") ?? path.join(process.cwd(), "results", `${evalCase.id}-${ts}`));
     const concurrency = parsePositiveIntFlag(strFlag(flags, "concurrency"), "concurrency");
@@ -135,6 +142,7 @@ async function main(): Promise<void> {
       libraryDir: strFlag(flags, "library-dir") ?? defaultLibraryDir(),
       judgeHarness: judge.harness,
       judgeModel: judge.model,
+      effort,
       concurrency,
       stopAfterStage: strFlag(flags, "until"),
       skipGrandJudge: flags["skip-grand-judge"] === true,

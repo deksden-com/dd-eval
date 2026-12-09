@@ -1,7 +1,7 @@
 id: task-priority
 repo: ../../../dd-tasks
 base_ref: 6aa33cf459f2e8df3dededd13668b313b0d36de2
-flow: sdlc
+flow: sdlc-free
 stop_after_stage: code
 # Host preconditions for checks[]: Docker PostgreSQL running on 127.0.0.1:55433 (`docker compose up -d postgres`), Playwright Chromium installed (`pnpm --filter @dd-tasks/web exec playwright install chromium`), and v3 `mb-lint` on PATH.
 # Host teardown: always stop Docker PostgreSQL immediately after the eval matrix completes (`docker compose -f ../../../dd-tasks/docker-compose.yml down`) so it is not left running idle.

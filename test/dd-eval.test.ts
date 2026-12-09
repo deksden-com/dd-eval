@@ -49,7 +49,7 @@ describe("Phase 5: dd-eval v3 case loading, HITL resolution, 2-axis scoring, mat
   it("loads and validates the ported task-priority golden case on dd-tasks", () => {
     const c = loadEvalCase(TASK_PRIORITY_DIR);
     expect(c.id).toBe("task-priority");
-    expect(c.flow).toBe("sdlc");
+    expect(c.flow).toBe("sdlc-free");
     expect(c.stopAfterStage).toBe("code");
     expect(Object.keys(c.assessment.scopes)).toEqual(["specify", "plan", "code"]);
     expect(c.assessment.scopes.plan!.golden.workerContexts.length).toBe(4);
@@ -120,7 +120,7 @@ describe("Phase 5: dd-eval v3 case loading, HITL resolution, 2-axis scoring, mat
       `id: mini-priority
 repo: ${repo}
 base_ref: ${head}
-flow: sdlc
+flow: sdlc-free
 stop_after_stage: plan
 checks:
   - name: smoke-check
@@ -329,7 +329,7 @@ scopes:
     const caseDir = makeTmp("dd-eval-err-case-");
     fs.writeFileSync(
       path.join(caseDir, "case.yaml"),
-      `id: err-case\nrepo: ${repo}\nbase_ref: ${head}\nflow: sdlc\nstop_after_stage: specify\nchecks:\n  - name: ok\n    command: "node -e 'process.exit(0)'"\n`,
+      `id: err-case\nrepo: ${repo}\nbase_ref: ${head}\nflow: sdlc-free\nstop_after_stage: specify\nchecks:\n  - name: ok\n    command: "node -e 'process.exit(0)'"\n`,
     );
     fs.writeFileSync(path.join(caseDir, "task.md"), "Do task");
     fs.writeFileSync(

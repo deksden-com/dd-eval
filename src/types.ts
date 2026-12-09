@@ -1,4 +1,4 @@
-import type { UsageSnapshot } from "@deksden-com/dd-flow-cli";
+import type { EffortLevel, UsageSnapshot } from "@deksden-com/dd-flow-cli";
 
 export interface CheckDef {
   name: string;
@@ -88,6 +88,7 @@ export interface MatrixCellSpec {
   harness: string;
   model?: string;
   flow?: string;
+  effort?: EffortLevel;
 }
 
 export interface CheckResult {
