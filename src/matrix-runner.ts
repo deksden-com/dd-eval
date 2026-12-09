@@ -175,7 +175,7 @@ async function runSubjectCell(
       defaultModel: cell.model,
       defaultEffort: cell.effort ?? opts.effort,
       libraryDir: opts.libraryDir,
-      concurrency: 2,
+      concurrency: 4,
     });
 
     const stopAfterStage = opts.stopAfterStage ?? opts.evalCase.stopAfterStage;
