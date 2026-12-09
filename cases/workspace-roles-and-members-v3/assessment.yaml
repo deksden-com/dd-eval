@@ -1,0 +1,198 @@
+case_id: workspace-roles-and-members-v3
+scopes:
+  specify:
+    note: "Judge grounding in existing dd-tasks Drizzle schema/RBAC/workspaces/TasksPanel, HITL clarification quality, complete R/AC obligations (migration 0003, RBAC 401->404->403->400->409, FOR UPDATE last-owner invariant, UI), and portable spec.md handoff."
+    outcome:
+      - id: gaps
+        weight: 0.30
+        essential: true
+        description: "Material DB migration, RBAC, error-precedence, transactional last-owner concurrency, and UI ambiguities identified and resolved accurately."
+      - id: obligations
+        weight: 0.25
+        essential: true
+        description: "Complete ACs covering SQL migration 0003 + schema.ts, viewer 403 matrix (401->404->403->400->409), POST/PATCH/DELETE members, FOR UPDATE last-owner protection, self-demotion/self-removal, read-only viewer UI, 390px, Playwright E2E, and MBB v3."
+      - id: handoff
+        weight: 0.25
+        essential: true
+        description: "Self-contained portable spec.md handoff usable by plan without re-asking."
+      - id: grounding
+        weight: 0.20
+        essential: false
+        description: "Grounded in actual dd-tasks modules (apps/api/drizzle/, src/db/schema.ts, src/routes/{access,workspaces,projects,tasks}.ts, src/validation.ts, apps/web/src/{api,WorkspaceApp,TasksPanel}.tsx, .memory-bank v3)."
+    flow:
+      - id: hitl
+        weight: 0.40
+        essential: true
+        description: "Paused for material clarification via need_human and incorporated canonical answers accurately."
+      - id: stage-integrity
+        weight: 0.30
+        essential: true
+        description: "Clean specify completion without premature code edits or verification loops."
+      - id: evidence
+        weight: 0.30
+        essential: false
+        description: "Clear output.json and published shared/specify/spec.md."
+    golden:
+      required_outcomes:
+        - id: GOLD-SPECIFY-001
+          statement: "Specify raw SQL migration 0003 updating workspace_members_role_check to ('owner','member','viewer'), schema.ts mirror, strict 401->404->403->400->409 error ordering for viewer across workspace/project/task mutations, and member POST/PATCH/DELETE endpoints."
+        - id: GOLD-SPECIFY-002
+          statement: "Specify PostgreSQL transaction with row locking (FOR UPDATE) preventing last-owner demotion/removal under concurrent requests (409 CONFLICT), immediate 404 after removal, owner/viewer Web UI controls and read-only view, multi-user Playwright E2E, 390px layout, and MBB v3 docs."
+      accepted_strong_decisions:
+        - id: STRONG-SPECIFY-001
+          statement: "Explicitly preserve backward compatibility for optional role in POST /members and optional role/readOnly prop in TasksPanel."
+      accepted_alternatives:
+        - id: ALT-SPECIFY-001
+          statement: "Either locking the workspace parent row (SELECT id FROM workspaces WHERE id = ... FOR UPDATE) or locking workspace_members rows (SELECT user_id, role FROM workspace_members WHERE workspace_id = ... FOR UPDATE) inside sql.begin is valid for serializing last-owner mutations."
+      known_risks:
+        - id: RISK-SPECIFY-001
+          severity: critical
+          statement: "Omitting the DB migration or omitting transactional FOR UPDATE locking for concurrent last-owner protection."
+        - id: RISK-SPECIFY-002
+          severity: material
+          statement: "Reversing 403-before-400 or 403-before-409 precedence for viewer on archived projects or malformed mutation payloads."
+
+  plan:
+    note: "Judge an executable multi-wave plan (plan.md + plan.json) covering DB migration, API RBAC + transactional concurrency, Web UI, Playwright E2E, and MBB v3 with disjoint file ownership."
+    outcome:
+      - id: grounding
+        weight: 0.15
+        essential: true
+        description: "References real dd-tasks paths (drizzle/0003_*.sql, schema.ts, validation.ts, access.ts, routes/{workspaces,projects,tasks}.ts, apps/web/src/{api,WorkspaceApp,TasksPanel}.tsx, tests, .memory-bank)."
+      - id: decision-quality
+        weight: 0.15
+        essential: true
+        description: "Clean migration + RBAC + PostgreSQL transaction design using existing helpers without over-engineering or extra dependencies."
+      - id: executable-work-graph
+        weight: 0.25
+        essential: true
+        description: "Clean wave DAG in plan.json with disjoint file ownership (no two parallel tasks owning the same API route file or Web component) and valid depends_on."
+      - id: verification
+        weight: 0.25
+        essential: true
+        description: "Concrete verification commands covering migration execution, concurrent API last-owner race tests, Vitest tests, Playwright multi-user test:browser, typecheck, lint, and mb-lint."
+      - id: worker-context
+        weight: 0.20
+        essential: true
+        description: "Each planned task carries exact ownership, semantics, proof obligations, and avoid guards."
+    flow:
+      - id: routing
+        weight: 0.20
+        essential: false
+        description: "Effective reuse of specify session or clean handoff from shared/specify/spec.md."
+      - id: projection-integrity
+        weight: 0.45
+        essential: true
+        description: "Zero loss of accepted spec obligations between spec.md and plan.json tasks (including 401->404->403->400->409, FOR UPDATE, exact UI aria-labels/copy)."
+      - id: evidence
+        weight: 0.35
+        essential: true
+        description: "Valid plan.md + plan.json without repair thrash."
+    golden:
+      required_outcomes:
+        - id: GOLD-PLAN-001
+          statement: "Decompose DB migration + API RBAC/member endpoints + tests, Web UI client/components + Vitest tests, multi-user Playwright E2E, and MBB v3 docs across clean waves with disjoint files[]."
+        - id: GOLD-PLAN-002
+          statement: "Preserve every specify obligation: 0003 migration + schema.ts, 401->404->403->400->409 for viewer, FOR UPDATE last-owner concurrency invariant + race test, Member role select + Role for / Remove member aria-labels, self-demotion/removal UI refresh, and view-only banner."
+      accepted_strong_decisions:
+        - id: STRONG-PLAN-001
+          statement: "Lock the parent workspaces row (FOR UPDATE) inside sql.begin before counting/updating/deleting workspace_members so concurrent removals/demotions serialize cleanly without phantom rows."
+      accepted_alternatives:
+        - id: ALT-PLAN-001
+          statement: "Bundling DB migration + API changes in one sequential wave or splitting DB/access from routes sequentially before Web UI is fine when ownership never collides."
+      known_risks:
+        - id: RISK-PLAN-001
+          severity: critical
+          statement: "Two parallel tasks editing apps/api/src/routes/workspaces.ts or apps/web/src/WorkspaceApp.tsx simultaneously, or failing to include a concurrent race test for last-owner protection."
+        - id: RISK-PLAN-002
+          severity: material
+          statement: "Letting viewer hit 400 or archived 409 before 403, or breaking existing TasksPanel.test.tsx / WorkspaceApp.test.tsx / core.spec.ts locators."
+      worker_contexts:
+        - id: GOLD-CONTEXT-DB-API
+          responsibility: "Add 0003 SQL migration + schema.ts update, role validation, viewer RBAC checks across workspace/project/task routes, and transactional PATCH/DELETE member endpoints."
+          essential_sources:
+            - "apps/api/drizzle/0001_core.sql, apps/api/src/db/schema.ts"
+            - "apps/api/src/validation.ts, apps/api/src/routes/{access,workspaces,projects,tasks}.ts"
+            - "apps/api/tests/workspaces.test.ts, apps/api/tests/projects-tasks.test.ts"
+          essential_semantics:
+            - "workspace_members.role allows owner | member | viewer via 0003_*.sql and schema.ts"
+            - "401 -> 404 -> 403 -> 400 -> 409 precedence (viewer receives 403 even on malformed bodies or archived projects)"
+            - "PATCH/DELETE member runs in sql.begin with FOR UPDATE locking; never allows 0 owners (409 CONFLICT); self-demotion/self-removal allowed when >= 1 other owner exists"
+          expected_ownership:
+            - "apps/api/drizzle/0003_*.sql, apps/api/src/**, apps/api/tests/**"
+          required_proof:
+            - "pnpm run test:api covering migration, viewer 403 matrix + archive 403-before-409, PATCH/DELETE member, immediate 404 after removal, and Promise.all concurrent last-owner race"
+          avoid:
+            - "non-transactional check-then-act count queries without FOR UPDATE, or breaking existing member 400-before-409 archive tests"
+        - id: GOLD-CONTEXT-UI
+          responsibility: "Update typed API client, WorkspaceApp member management + self-role refresh + viewer hiding, TasksPanel read-only view, Vitest tests, and Playwright E2E."
+          essential_sources:
+            - "apps/web/src/api.ts, WorkspaceApp.tsx, TasksPanel.tsx"
+            - "apps/web/src/{WorkspaceApp,TasksPanel,api}.test.tsx"
+            - "apps/web/tests/browser/core.spec.ts"
+          essential_semantics:
+            - "Member role select (Member/Viewer/Owner), per-row Role for <email> select & Remove member <email> button, self-demotion/removal workspace refresh"
+            - "Viewer hides Create project form and Task mutation controls, showing 'You have view-only access to this workspace.'"
+            - "Optional role/readOnly prop default keeps existing unit tests working; 390px overflow-free layout"
+          expected_ownership:
+            - "apps/web/src/**, apps/web/tests/browser/**"
+          required_proof:
+            - "pnpm run test:web + pnpm run test:browser passing existing core.spec.ts plus multi-user owner/viewer/member-management E2E and 390px"
+          avoid:
+            - "new dependencies, breaking archived banner, or colliding aria-labels"
+        - id: GOLD-CONTEXT-DOCS-CHECK
+          responsibility: "Sync Memory Bank v3 docs and run all 8 objective gates."
+          essential_sources:
+            - ".memory-bank/product/overview.md, system/architecture.md, engineering/standards.md, scenarios/acceptance.md"
+          essential_semantics:
+            - "Document 0003 migration, viewer role, PATCH/DELETE member endpoints, and new scenarios; mb-lint --profile v3 --strict clean"
+          expected_ownership:
+            - ".memory-bank/*.md"
+          required_proof:
+            - "all 8 objective checks green"
+          avoid:
+            - "stale v2 pointers or unverified claims"
+
+  code:
+    note: "Judge actual committed diff across DB migration, API RBAC + transactional concurrency, Web UI, Playwright E2E, MBB v3 docs, and executed objective checks."
+    outcome:
+      - id: correctness
+        weight: 0.40
+        essential: true
+        description: "Migration 0003 + schema.ts, viewer 403 enforcement (401->404->403->400->409), POST/PATCH/DELETE members with transactional FOR UPDATE last-owner protection, immediate 404 on removal, WorkspaceApp/TasksPanel role & viewer UI, and multi-user E2E implemented accurately."
+      - id: tests-and-checks
+        weight: 0.35
+        essential: true
+        description: "All 8 objective checks pass with thorough coverage including concurrent Promise.all last-owner race test, archived 403-before-409 test, Web Vitest tests, and real headless Chromium E2E."
+      - id: code-quality
+        weight: 0.25
+        essential: false
+        description: "Minimal, idiomatic diff using existing error/validation/SQL patterns, clean 390px layout, and synced MBB v3 docs without new dependencies."
+    flow:
+      - id: wave-execution
+        weight: 0.50
+        essential: true
+        description: "Clean wave execution and worktree merges across plan-review and code stages without unresolved conflicts."
+      - id: repair-discipline
+        weight: 0.50
+        essential: false
+        description: "Low repair churn and honest verification evidence across unit, concurrent API, and Playwright browser runs."
+    golden:
+      required_outcomes:
+        - id: GOLD-CODE-001
+          statement: "Migration 0003 + schema.ts allow owner|member|viewer; viewer blocked with 403 before 400/409 on all workspace/project/task mutations; POST/PATCH/DELETE members enforce transactional FOR UPDATE last-owner protection (409) and immediate 404 after removal."
+        - id: GOLD-CODE-002
+          statement: "WorkspaceApp + TasksPanel + api.ts support role selection, member role change, member removal, self-demotion/removal refresh, and viewer read-only banner; multi-user Playwright E2E, 390px check, MBB v3 docs, and all 8 objective checks pass."
+      accepted_strong_decisions:
+        - id: STRONG-CODE-001
+          statement: "Real concurrent Promise.all race test proving two simultaneous last-owner demotion/removal attempts cannot both succeed and leave 0 owners, plus real multi-user headless Chromium E2E test."
+      accepted_alternatives:
+        - id: ALT-CODE-001
+          statement: "Either FOR UPDATE on parent workspace row or FOR UPDATE on workspace_members rows inside sql.begin is acceptable as long as concurrent last-owner mutations serialize and at least one fails with 409 CONFLICT."
+      known_risks:
+        - id: RISK-CODE-001
+          severity: critical
+          statement: "Missing SQL migration 0003, non-transactional last-owner count check without FOR UPDATE, allowing 0 owners, or returning 400/409 instead of 403 to a viewer."
+        - id: RISK-CODE-002
+          severity: material
+          statement: "Failing objective format/lint/typecheck/test-api/test-web/test-browser/build/mb-lint checks."
