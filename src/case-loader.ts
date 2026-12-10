@@ -324,6 +324,31 @@ export function loadEvalCase(caseDirInput: string): EvalCase {
   const taskPrompt = fs.readFileSync(taskMdPath, "utf8").trim();
   if (!taskPrompt) throw new EvalCaseError(`task.md is empty in ${caseDir}`);
 
+  const VALID_TIERS = new Set(["L1", "L2", "L3", "L4"]);
+  let tier: EvalCase["tier"];
+  if (doc.tier !== undefined && doc.tier !== null) {
+    const rawTier = String(doc.tier).trim();
+    if (!VALID_TIERS.has(rawTier)) {
+      throw new EvalCaseError(`case.yaml: 'tier' must be one of L1, L2, L3, L4 (got "${rawTier}")`);
+    }
+    tier = rawTier as EvalCase["tier"];
+  }
+  let complexity: number | undefined;
+  if (doc.complexity !== undefined && doc.complexity !== null) {
+    if (typeof doc.complexity !== "number" || !Number.isInteger(doc.complexity) || doc.complexity < 1 || doc.complexity > 5) {
+      throw new EvalCaseError(`case.yaml: 'complexity' must be an integer 1..5`);
+    }
+    complexity = doc.complexity;
+  }
+  const rawEst = doc.estimated_minutes ?? doc.estimatedMinutes;
+  let estimatedMinutes: number | undefined;
+  if (rawEst !== undefined && rawEst !== null) {
+    if (typeof rawEst !== "number" || !Number.isFinite(rawEst) || rawEst <= 0) {
+      throw new EvalCaseError(`case.yaml: 'estimated_minutes' must be a positive number`);
+    }
+    estimatedMinutes = rawEst;
+  }
+
   return {
     id,
     caseDir,
@@ -336,6 +361,13 @@ export function loadEvalCase(caseDirInput: string): EvalCase {
         : typeof doc.stopAfterStage === "string"
           ? doc.stopAfterStage.trim() || undefined
           : undefined,
+    title: typeof doc.title === "string" ? doc.title.trim() || undefined : undefined,
+    tier,
+    complexity,
+    tags: asStrArray(doc.tags),
+    targetAspects: asStrArray(doc.target_aspects ?? doc.targetAspects),
+    estimatedMinutes,
+    notes: typeof doc.notes === "string" ? doc.notes.trim() || undefined : undefined,
     setupCommands: asStrArray(doc.setup_commands ?? doc.setupCommands),
     checks,
     initialState,
@@ -343,6 +375,28 @@ export function loadEvalCase(caseDirInput: string): EvalCase {
     hitl: loadHitlFile(hitlPath),
     assessment: loadAssessmentFile(assessmentPath, id),
   };
+}
+
+export function loadCaseCatalog(casesRoot: string): EvalCase[] {
+  const root = path.resolve(casesRoot);
+  if (!fs.existsSync(root)) return [];
+  const cases: EvalCase[] = [];
+  for (const entry of fs.readdirSync(root, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+    if (!entry.isDirectory()) continue;
+    const dir = path.join(root, entry.name);
+    if (!fs.existsSync(path.join(dir, "case.yaml"))) continue;
+    cases.push(loadEvalCase(dir));
+  }
+  const tierOrder: Record<string, number> = { L1: 1, L2: 2, L3: 3, L4: 4 };
+  return cases.sort((a, b) => {
+    const ta = tierOrder[a.tier ?? ""] ?? 99;
+    const tb = tierOrder[b.tier ?? ""] ?? 99;
+    if (ta !== tb) return ta - tb;
+    const ca = a.complexity ?? 99;
+    const cb = b.complexity ?? 99;
+    if (ca !== cb) return ca - cb;
+    return a.id.localeCompare(b.id);
+  });
 }
 
 /**
@@ -362,10 +416,23 @@ export function parseMatrixSpec(spec: string): MatrixCellSpec[] {
   const seenIds = new Set<string>();
   return tokens.map((tok) => {
     const [harnessPart, flowPart] = tok.split("@");
-    const colonIdx = harnessPart!.indexOf(":");
-    const harness = (colonIdx === -1 ? harnessPart! : harnessPart!.slice(0, colonIdx)).trim();
-    const model = colonIdx === -1 ? undefined : harnessPart!.slice(colonIdx + 1).trim() || undefined;
     const flow = flowPart?.trim() || undefined;
+    const rawTarget = (harnessPart ?? "").trim();
+    if (rawTarget.startsWith("profile:")) {
+      const profileName = rawTarget.slice("profile:".length).trim();
+      if (!profileName) throw new EvalCaseError(`Invalid matrix cell "${tok}": missing profile name`);
+      const baseId = ["profile", profileName, flow].filter(Boolean).join("_").replace(/[^a-zA-Z0-9_-]/g, "-");
+      let id = baseId;
+      let suffix = 2;
+      while (seenIds.has(id)) {
+        id = `${baseId}_${suffix++}`;
+      }
+      seenIds.add(id);
+      return { id, label: tok, harness: "profile", profileName, flow };
+    }
+    const colonIdx = rawTarget.indexOf(":");
+    const harness = (colonIdx === -1 ? rawTarget : rawTarget.slice(0, colonIdx)).trim();
+    const model = colonIdx === -1 ? undefined : rawTarget.slice(colonIdx + 1).trim() || undefined;
     if (!harness) throw new EvalCaseError(`Invalid matrix cell "${tok}": missing harness name`);
     const baseId = [harness, model, flow].filter(Boolean).join("_").replace(/[^a-zA-Z0-9_-]/g, "-");
     let id = baseId;

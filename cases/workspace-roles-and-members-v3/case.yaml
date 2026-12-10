@@ -1,4 +1,26 @@
 id: workspace-roles-and-members-v3
+title: "Workspace viewer role, member management & last-owner concurrency"
+tier: L3
+complexity: 3
+tags:
+  - db-migration
+  - auth-rbac
+  - concurrency
+  - web-ui
+  - multi-user-e2e
+  - mbb-v3
+target_aspects:
+  - simplicity-yagni
+  - spec-contracts
+  - verification-tests
+  - db-migrations
+  - auth-tenant-security
+  - locks-transactions
+  - ui-states-a11y
+  - memorybank-docs
+  - ops-observability
+estimated_minutes: 35
+notes: "Triggers all 9 micro-aspects in sdlc-deep: raw SQL migration 0003 + Drizzle mirror, 401->404->403->400->409 precedence, transactional FOR UPDATE last-owner protection + Promise.all race test, and multi-user Chromium E2E."
 repo: ../../../dd-tasks
 base_ref: a6b543d0ad3c33a024ef4786b73fe632d4201174
 flow: sdlc-free

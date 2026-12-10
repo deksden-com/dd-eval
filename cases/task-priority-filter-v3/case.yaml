@@ -1,4 +1,21 @@
 id: task-priority-filter-v3
+title: "Task priority filter & SQL sort controls (no migration)"
+tier: L2
+complexity: 2
+tags:
+  - api
+  - sql-query
+  - web-ui
+  - playwright-e2e
+  - mbb-v3
+target_aspects:
+  - simplicity-yagni
+  - spec-contracts
+  - verification-tests
+  - ui-states-a11y
+  - memorybank-docs
+estimated_minutes: 25
+notes: "Clean feature slice over v3-cp-03-task-priority: tests query validation, SQL ranking tie-breakers, native select UI states, and 390px layout without schema changes."
 repo: ../../../dd-tasks
 base_ref: a6b543d0ad3c33a024ef4786b73fe632d4201174
 flow: sdlc-free

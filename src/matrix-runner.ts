@@ -10,8 +10,9 @@ import {
   removeWorktree,
   type EffortLevel,
   type HarnessAdapter,
+  type HarnessProfile,
 } from "@deksden-com/dd-flow-cli";
-import { loadAssessmentFile, resolveHitlAnswer } from "./case-loader.js";
+import { loadAssessmentFile, loadEvalCase, resolveHitlAnswer } from "./case-loader.js";
 import { buildFailedStageJudgment, judgeStage, runGrandJudge, selectEvaluatedStages } from "./judge.js";
 import { renderMarkdownReport } from "./report.js";
 import { extractFlowMetrics, rankCells, summarizeCellScores } from "./scoring.js";
@@ -34,6 +35,7 @@ export interface RunMatrixOptions {
   judgeHarness: string;
   judgeModel?: string;
   effort?: EffortLevel;
+  profiles?: Record<string, HarnessProfile>;
   adapters?: Record<string, HarnessAdapter>;
   concurrency?: number;
   maxHitlRounds?: number;
@@ -56,6 +58,9 @@ interface SavedEvalState {
   evalId: string;
   caseId: string;
   caseDir: string;
+  caseTier?: string | null;
+  caseComplexity?: number | null;
+  caseFlow?: string;
   expectedCheckCount?: number;
   taskPrompt: string;
   createdAt: string;
@@ -144,6 +149,7 @@ async function runSubjectCell(
   cell: MatrixCellSpec,
   opts: RunMatrixOptions,
   adapters: Record<string, HarnessAdapter>,
+  profile?: HarnessProfile,
 ): Promise<CellEvalArtifact> {
   const cellRoot = path.join(opts.outDir, "cells", cell.id);
   const runHomeDir = path.join(cellRoot, "flow-home");
@@ -171,9 +177,10 @@ async function runSubjectCell(
       homeDir: runHomeDir,
       coordinator,
       adapters,
-      defaultHarness: cell.harness,
-      defaultModel: cell.model,
-      defaultEffort: cell.effort ?? opts.effort,
+      defaultHarness: profile?.harness ?? cell.harness,
+      defaultModel: profile?.model ?? cell.model,
+      defaultEffort: cell.effort ?? profile?.effort ?? opts.effort,
+      profile,
       libraryDir: opts.libraryDir,
       concurrency: 4,
     });
@@ -186,6 +193,7 @@ async function runSubjectCell(
       repoRoot: repoCheckoutDir,
       taskPrompt: opts.evalCase.taskPrompt,
       initialState: opts.evalCase.initialState,
+      profileName: profile?.name,
       stopAfterStage,
     });
     let run = started.run;
@@ -221,6 +229,36 @@ async function runSubjectCell(
     headCommit = run.headCommit;
     const flowMetrics = extractFlowMetrics(coordinator, runId, Date.now() - t0);
 
+    let diffPatchPath: string | undefined;
+    let resultBundlePath: string | undefined;
+    if (headCommit && baseCommit && headCommit !== baseCommit) {
+      diffPatchPath = path.join(cellRoot, "diff.patch");
+      resultBundlePath = path.join(cellRoot, "result.bundle");
+      const fullDiff = execFileSync("git", ["diff", `${baseCommit}..${headCommit}`], {
+        cwd: repoCheckoutDir,
+        encoding: "utf8",
+        maxBuffer: 50 * 1024 * 1024,
+      });
+      fs.writeFileSync(diffPatchPath, fullDiff, "utf8");
+      const bundleRef = "refs/dd-eval/result";
+      execFileSync("git", ["update-ref", bundleRef, headCommit], {
+        cwd: repoCheckoutDir,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      try {
+        execFileSync("git", ["bundle", "create", resultBundlePath, `${baseCommit}..${bundleRef}`], {
+          cwd: repoCheckoutDir,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+      } finally {
+        try {
+          execFileSync("git", ["update-ref", "-d", bundleRef], { cwd: repoCheckoutDir, stdio: "ignore" });
+        } catch {
+          // ignore
+        }
+      }
+    }
+
     // Run objective checks[] against `headCommit` in a clean worktree (re-hydrating setupCommands if needed)
     const checks: CheckResult[] = [];
     if (!hitlError && run.status === "completed" && opts.evalCase.checks.length > 0) {
@@ -244,6 +282,9 @@ async function runSubjectCell(
       runId,
       runHomeDir,
       repoCheckoutDir,
+      repoSource: opts.evalCase.repo,
+      diffPatchPath,
+      resultBundlePath,
       baseCommit,
       headCommit,
       flowMetrics,
@@ -271,6 +312,7 @@ async function runSubjectCell(
       runId: runId || "unregistered",
       runHomeDir,
       repoCheckoutDir,
+      repoSource: opts.evalCase.repo,
       baseCommit,
       headCommit,
       flowMetrics,
@@ -286,6 +328,9 @@ async function judgeAllCells(params: {
   evalId: string;
   caseId: string;
   caseDir: string;
+  caseTier?: string | null;
+  caseComplexity?: number | null;
+  caseFlow?: string;
   expectedCheckCount: number;
   taskPrompt: string;
   assessment: AssessmentSpec;
@@ -366,6 +411,9 @@ async function judgeAllCells(params: {
     evalId: params.evalId,
     caseId: params.caseId,
     caseDir: params.caseDir,
+    ...(params.caseTier !== undefined ? { caseTier: params.caseTier } : {}),
+    ...(params.caseComplexity !== undefined ? { caseComplexity: params.caseComplexity } : {}),
+    ...(params.caseFlow !== undefined ? { caseFlow: params.caseFlow } : {}),
     createdAt: new Date().toISOString(),
     judgeHarness: params.judgeAdapter.name,
     judgeModel: params.judgeModel ?? null,
@@ -408,17 +456,36 @@ export async function runMatrixEval(opts: RunMatrixOptions): Promise<MatrixEvalR
 
   await assertJudgePreflightAuth(judgeAdapter, opts.judgeHarness);
 
+  const resolvedCells = opts.cells.map((cell) => {
+    if (!cell.profileName) return { cell, profile: undefined };
+    const profile = opts.profiles?.[cell.profileName];
+    if (!profile) {
+      const avail = opts.profiles && Object.keys(opts.profiles).length > 0 ? Object.keys(opts.profiles).join(", ") : "(none loaded)";
+      throw new Error(`Harness profile "${cell.profileName}" for matrix cell "${cell.label}" not found (available: ${avail})`);
+    }
+    return {
+      cell: {
+        ...cell,
+        harness: profile.harness,
+        model: profile.model,
+        effort: profile.effort ?? opts.effort,
+      },
+      profile,
+    };
+  });
+
   const evalId = makeEvalId(opts.evalCase.id);
   fs.mkdirSync(opts.outDir, { recursive: true });
 
-  const artifacts: CellEvalArtifact[] = new Array<CellEvalArtifact>(opts.cells.length);
+  const artifacts: CellEvalArtifact[] = new Array<CellEvalArtifact>(resolvedCells.length);
   let cursor = 0;
 
   const workers = Array.from({ length: limit }, async () => {
     for (;;) {
       const idx = cursor++;
-      if (idx >= opts.cells.length) return;
-      artifacts[idx] = await runSubjectCell(opts.cells[idx]!, opts, adapters);
+      if (idx >= resolvedCells.length) return;
+      const entry = resolvedCells[idx]!;
+      artifacts[idx] = await runSubjectCell(entry.cell, opts, adapters, entry.profile);
     }
   });
   await Promise.all(workers);
@@ -428,6 +495,9 @@ export async function runMatrixEval(opts: RunMatrixOptions): Promise<MatrixEvalR
     evalId,
     caseId: opts.evalCase.id,
     caseDir: opts.evalCase.caseDir,
+    caseTier: opts.evalCase.tier ?? null,
+    caseComplexity: opts.evalCase.complexity ?? null,
+    caseFlow: opts.evalCase.flow,
     expectedCheckCount: opts.evalCase.checks.length,
     taskPrompt: opts.evalCase.taskPrompt,
     createdAt: new Date().toISOString(),
@@ -439,6 +509,9 @@ export async function runMatrixEval(opts: RunMatrixOptions): Promise<MatrixEvalR
     evalId,
     caseId: opts.evalCase.id,
     caseDir: opts.evalCase.caseDir,
+    caseTier: opts.evalCase.tier ?? null,
+    caseComplexity: opts.evalCase.complexity ?? null,
+    caseFlow: opts.evalCase.flow,
     expectedCheckCount: opts.evalCase.checks.length,
     taskPrompt: opts.evalCase.taskPrompt,
     assessment: opts.evalCase.assessment,
@@ -456,6 +529,14 @@ export async function runMatrixEval(opts: RunMatrixOptions): Promise<MatrixEvalR
  * Re-runs ONLY the read-only Judge + Grand Judge against previously saved cell artifacts
  * (zero re-execution of subject flows — handles moved evalDir via relative cell fallback).
  */
+function loadEvalCaseOptionalRepo(caseDir: string): string | undefined {
+  try {
+    return loadEvalCase(caseDir).repo;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function rejudgeMatrixEval(opts: RejudgeOptions): Promise<MatrixEvalReport> {
   const evalDir = path.resolve(opts.evalDir);
   const statePath = path.join(evalDir, "eval-state.json");
@@ -475,14 +556,29 @@ export async function rejudgeMatrixEval(opts: RejudgeOptions): Promise<MatrixEva
     : path.join(saved.caseDir, "assessment.yaml");
   const assessment = loadAssessmentFile(assessmentPath, saved.caseId);
 
-  // Relocate artifact paths if evalDir was moved/copied after the original run
+  // Prefer paths inside the target evalDir (critical for extracted archives & moved dirs) over stored host paths
   const relocatedArtifacts = saved.artifacts.map((a) => {
-    const localFlowHome = path.join(evalDir, "cells", a.cell.id, "flow-home");
-    const localRepo = path.join(evalDir, "cells", a.cell.id, "repo");
+    const cellRoot = path.join(evalDir, "cells", a.cell.id);
+    const localFlowHome = path.join(cellRoot, "flow-home");
+    const localRepo = path.join(cellRoot, "repo");
+    const localDiffPatch = path.join(cellRoot, "diff.patch");
+    const localResultBundle = path.join(cellRoot, "result.bundle");
+    const repoFallback = a.repoSource ?? (fs.existsSync(saved.caseDir) ? loadEvalCaseOptionalRepo(saved.caseDir) : undefined);
     return {
       ...a,
-      runHomeDir: fs.existsSync(a.runHomeDir) ? a.runHomeDir : fs.existsSync(localFlowHome) ? localFlowHome : a.runHomeDir,
-      repoCheckoutDir: fs.existsSync(a.repoCheckoutDir) ? a.repoCheckoutDir : fs.existsSync(localRepo) ? localRepo : a.repoCheckoutDir,
+      runHomeDir: fs.existsSync(localFlowHome) ? localFlowHome : fs.existsSync(a.runHomeDir) ? a.runHomeDir : localFlowHome,
+      repoCheckoutDir: fs.existsSync(localRepo) ? localRepo : fs.existsSync(a.repoCheckoutDir) ? a.repoCheckoutDir : localRepo,
+      repoSource: a.repoSource ?? repoFallback,
+      diffPatchPath: fs.existsSync(localDiffPatch)
+        ? localDiffPatch
+        : a.diffPatchPath && fs.existsSync(a.diffPatchPath)
+          ? a.diffPatchPath
+          : undefined,
+      resultBundlePath: fs.existsSync(localResultBundle)
+        ? localResultBundle
+        : a.resultBundlePath && fs.existsSync(a.resultBundlePath)
+          ? a.resultBundlePath
+          : undefined,
     };
   });
 
@@ -490,6 +586,9 @@ export async function rejudgeMatrixEval(opts: RejudgeOptions): Promise<MatrixEva
     evalId: saved.evalId,
     caseId: saved.caseId,
     caseDir: saved.caseDir,
+    caseTier: saved.caseTier,
+    caseComplexity: saved.caseComplexity,
+    caseFlow: saved.caseFlow,
     expectedCheckCount: saved.expectedCheckCount ?? 0,
     taskPrompt: saved.taskPrompt,
     assessment,

@@ -1,4 +1,20 @@
 id: task-priority
+title: "Legacy baseline: 5-level task priority (deprecated)"
+tier: L1
+complexity: 1
+tags:
+  - legacy
+  - api
+  - web
+  - e2e
+target_aspects:
+  - simplicity-yagni
+  - spec-contracts
+  - verification-tests
+  - ui-states-a11y
+  - memorybank-docs
+estimated_minutes: 15
+notes: "Superseded by v3 cases (baseline ref had 5 priorities none..urgent before v3 3-value model)."
 repo: ../../../dd-tasks
 base_ref: 6aa33cf459f2e8df3dededd13668b313b0d36de2
 flow: sdlc-free

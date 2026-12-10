@@ -1,16 +1,36 @@
 #!/usr/bin/env node
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { EffortLevel } from "@deksden-com/dd-flow-cli";
-import { loadEvalCase, parseMatrixSpec } from "./case-loader.js";
+import { loadHarnessProfiles, type EffortLevel, type HarnessProfile } from "@deksden-com/dd-flow-cli";
+import {
+  archiveEvalDir,
+  buildBenchmarkEntries,
+  extractEvalArchive,
+  isEvalArchivePath,
+  recordBenchmarkEntries,
+} from "./archive.js";
+import { loadCaseCatalog, loadEvalCase, parseMatrixSpec } from "./case-loader.js";
 import { rejudgeMatrixEval, runMatrixEval } from "./matrix-runner.js";
 import { renderMarkdownReport } from "./report.js";
 import type { MatrixEvalReport } from "./types.js";
 
 const EFFORT_LEVELS = new Set<EffortLevel>(["low", "medium", "high", "xhigh", "max"]);
-const BOOLEAN_FLAGS = new Set(["json", "help", "skip-grand-judge"]);
-const VALUE_FLAGS = new Set(["matrix", "judge", "effort", "until", "out", "library-dir", "concurrency", "assessment"]);
+const BOOLEAN_FLAGS = new Set(["json", "help", "skip-grand-judge", "prune-repos"]);
+const VALUE_FLAGS = new Set([
+  "matrix",
+  "judge",
+  "effort",
+  "until",
+  "out",
+  "library-dir",
+  "concurrency",
+  "assessment",
+  "archive-dir",
+  "benchmarks-file",
+  "profiles",
+]);
 
 function parseFlags(args: string[]): { positional: string[]; flags: Record<string, string | boolean> } {
   const positional: string[] = [];
@@ -75,15 +95,37 @@ function defaultLibraryDir(): string {
   return path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "dd-memorybank");
 }
 
+function defaultCasesDir(): string {
+  return path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "cases");
+}
+
+function defaultProfilesFile(): string {
+  return path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "profiles", "hybrid-benchmarks.json");
+}
+
+function loadMatrixProfiles(repoRoot: string, explicitProfilesPath?: string): Record<string, HarnessProfile> | undefined {
+  if (explicitProfilesPath) {
+    const resolved = path.resolve(explicitProfilesPath);
+    if (!fs.existsSync(resolved)) {
+      throw new Error(`Profiles file not found: ${resolved}`);
+    }
+    return loadHarnessProfiles(path.join(os.homedir(), ".dd-flow"), repoRoot, [defaultProfilesFile(), resolved]);
+  }
+  const defaults = [defaultProfilesFile()].filter((p) => fs.existsSync(p));
+  return loadHarnessProfiles(path.join(os.homedir(), ".dd-flow"), repoRoot, defaults);
+}
+
 function usage(): string {
   return [
     "dd-eval (v3) — orthogonal 2-axis golden-standard evaluation harness over dd-flow-cli",
     "",
     "Commands:",
+    "  dd-eval list [<casesDir>] [--json]",
     "  dd-eval validate <caseDir> [--json]",
-    "  dd-eval run <caseDir> --matrix <spec> [--judge <harness[:model]>] [--effort <low|medium|high|xhigh|max>] [--until <stage>] [--out <dir>] [--library-dir <dir>] [--concurrency <n>] [--skip-grand-judge] [--json]",
-    "  dd-eval rejudge <evalDir> [--assessment <file>] [--judge <harness[:model]>] [--skip-grand-judge] [--json]",
-    "  dd-eval report <evalDir>",
+    "  dd-eval run <caseDir> --matrix <spec> [--profiles <file>] [--judge <harness[:model]>] [--effort <low|medium|high|xhigh|max>] [--until <stage>] [--out <dir>] [--archive-dir <dir>] [--prune-repos] [--benchmarks-file <file>] [--library-dir <dir>] [--concurrency <n>] [--skip-grand-judge] [--json]",
+    "  dd-eval archive <evalDir> [--out <file.tar.zst>] [--prune-repos] [--json]",
+    "  dd-eval rejudge <evalDir|archive.tar.zst> [--assessment <file>] [--judge <harness[:model]>] [--benchmarks-file <file>] [--skip-grand-judge] [--json]",
+    "  dd-eval report <evalDir|archive.tar.zst>",
   ].join("\n");
 }
 
@@ -97,6 +139,39 @@ async function main(): Promise<void> {
   const { positional, flags } = parseFlags(argv);
   const asJson = flags.json === true;
   const cmd = positional[0];
+
+  if (cmd === "list") {
+    const casesDir = positional[1] ? path.resolve(positional[1]) : defaultCasesDir();
+    const cases = loadCaseCatalog(casesDir);
+    if (asJson) {
+      console.log(
+        JSON.stringify(
+          cases.map((c) => ({
+            id: c.id,
+            title: c.title ?? null,
+            tier: c.tier ?? null,
+            complexity: c.complexity ?? null,
+            tags: c.tags ?? [],
+            targetAspects: c.targetAspects ?? [],
+            estimatedMinutes: c.estimatedMinutes ?? null,
+            checks: c.checks.length,
+            scopes: Object.keys(c.assessment.scopes),
+          })),
+          null,
+          2,
+        ),
+      );
+    } else {
+      console.log("| Tier | Complexity | Case ID | Title | Est. Min | Tags |");
+      console.log("|---|---:|---|---|---:|---|");
+      for (const c of cases) {
+        console.log(
+          `| ${c.tier ?? "-"} | ${c.complexity ?? "-"} | ${c.id} | ${c.title ?? "-"} | ${c.estimatedMinutes ?? "-"} | ${(c.tags ?? []).join(", ")} |`,
+        );
+      }
+    }
+    return;
+  }
 
   if (cmd === "validate") {
     const caseDir = positional[1];
@@ -134,6 +209,11 @@ async function main(): Promise<void> {
     const ts = new Date().toISOString().replace(/[-:T.Z]/g, "").slice(0, 14);
     const outDir = path.resolve(strFlag(flags, "out") ?? path.join(process.cwd(), "results", `${evalCase.id}-${ts}`));
     const concurrency = parsePositiveIntFlag(strFlag(flags, "concurrency"), "concurrency");
+    const explicitProfiles = strFlag(flags, "profiles");
+    const profiles =
+      explicitProfiles || cells.some((c) => Boolean(c.profileName))
+        ? loadMatrixProfiles(evalCase.caseDir, explicitProfiles)
+        : undefined;
 
     const report = await runMatrixEval({
       evalCase,
@@ -143,16 +223,39 @@ async function main(): Promise<void> {
       judgeHarness: judge.harness,
       judgeModel: judge.model,
       effort,
+      profiles,
       concurrency,
       stopAfterStage: strFlag(flags, "until"),
       skipGrandJudge: flags["skip-grand-judge"] === true,
     });
 
+    const archiveDir = strFlag(flags, "archive-dir");
+    const pruneRepos = flags["prune-repos"] === true;
+    let savedArchivePath: string | null = null;
+    if (archiveDir) {
+      const arch = archiveEvalDir(outDir, {
+        outDir: path.resolve(archiveDir),
+        pruneRepos,
+      });
+      savedArchivePath = arch.archivePath;
+    } else if (pruneRepos) {
+      const arch = archiveEvalDir(outDir, { pruneRepos: true });
+      savedArchivePath = arch.archivePath;
+    }
+
+    const benchmarksFile = strFlag(flags, "benchmarks-file");
+    if (benchmarksFile) {
+      recordBenchmarkEntries(benchmarksFile, buildBenchmarkEntries(report, evalCase, savedArchivePath));
+    }
+
     if (asJson) {
-      console.log(JSON.stringify({ outDir, report }, null, 2));
+      console.log(JSON.stringify({ outDir, archivePath: savedArchivePath, report }, null, 2));
     } else {
       console.log(renderMarkdownReport(report));
       console.log(`Saved report to ${path.join(outDir, "report.md")} and ${path.join(outDir, "report.json")}`);
+      if (savedArchivePath) {
+        console.log(`Archived eval to ${savedArchivePath}`);
+      }
     }
     if (report.cells.length > 0 && report.cells.every((c) => Boolean(c.error))) {
       process.exitCode = 1;
@@ -160,17 +263,58 @@ async function main(): Promise<void> {
     return;
   }
 
-  if (cmd === "rejudge") {
+  if (cmd === "archive") {
     const evalDir = positional[1];
-    if (!evalDir) throw new Error("Usage: dd-eval rejudge <evalDir> [--assessment <file>] [--judge <harness[:model]>]");
-    const judge = parseJudgeFlag(strFlag(flags, "judge"));
-    const report = await rejudgeMatrixEval({
-      evalDir,
-      assessmentPath: strFlag(flags, "assessment"),
-      judgeHarness: judge.harness,
-      judgeModel: judge.model,
-      skipGrandJudge: flags["skip-grand-judge"] === true,
+    if (!evalDir) throw new Error("Usage: dd-eval archive <evalDir> [--out <file>] [--prune-repos] [--json]");
+    const res = archiveEvalDir(evalDir, {
+      outPath: strFlag(flags, "out"),
+      pruneRepos: flags["prune-repos"] === true,
     });
+    if (asJson) {
+      console.log(JSON.stringify(res, null, 2));
+    } else {
+      console.log(`Archived ${evalDir} -> ${res.archivePath} (${res.codec}, ${(res.sizeBytes / 1024).toFixed(1)} KB)`);
+    }
+    return;
+  }
+
+  if (cmd === "rejudge") {
+    const target = positional[1];
+    if (!target) {
+      throw new Error("Usage: dd-eval rejudge <evalDir|archive.tar.zst> [--assessment <file>] [--judge <harness[:model]>]");
+    }
+    const judge = parseJudgeFlag(strFlag(flags, "judge"));
+    const isArchive = isEvalArchivePath(target);
+    const extracted = isArchive ? extractEvalArchive(target) : null;
+    const evalDir = extracted ? extracted.evalDir : target;
+    let report: MatrixEvalReport;
+    try {
+      report = await rejudgeMatrixEval({
+        evalDir,
+        assessmentPath: strFlag(flags, "assessment"),
+        judgeHarness: judge.harness,
+        judgeModel: judge.model,
+        skipGrandJudge: flags["skip-grand-judge"] === true,
+      });
+      if (isArchive) {
+        archiveEvalDir(evalDir, { outPath: path.resolve(target) });
+      }
+    } finally {
+      extracted?.cleanup();
+    }
+    const benchmarksFile = strFlag(flags, "benchmarks-file");
+    if (benchmarksFile) {
+      let evalCase = null;
+      try {
+        evalCase = loadEvalCase(report.caseDir);
+      } catch {
+        // ignore if moved
+      }
+      recordBenchmarkEntries(
+        benchmarksFile,
+        buildBenchmarkEntries(report, evalCase, isArchive ? path.resolve(target) : null),
+      );
+    }
     if (asJson) {
       console.log(JSON.stringify(report, null, 2));
     } else {
@@ -180,12 +324,18 @@ async function main(): Promise<void> {
   }
 
   if (cmd === "report") {
-    const evalDir = positional[1];
-    if (!evalDir) throw new Error("Usage: dd-eval report <evalDir>");
-    const reportPath = path.join(path.resolve(evalDir), "report.json");
-    if (!fs.existsSync(reportPath)) throw new Error(`Missing report.json in ${evalDir}`);
-    const report = JSON.parse(fs.readFileSync(reportPath, "utf8")) as MatrixEvalReport;
-    console.log(renderMarkdownReport(report));
+    const target = positional[1];
+    if (!target) throw new Error("Usage: dd-eval report <evalDir|archive.tar.zst>");
+    const extracted = isEvalArchivePath(target) ? extractEvalArchive(target) : null;
+    const evalDir = extracted ? extracted.evalDir : path.resolve(target);
+    try {
+      const reportPath = path.join(evalDir, "report.json");
+      if (!fs.existsSync(reportPath)) throw new Error(`Missing report.json in ${target}`);
+      const report = JSON.parse(fs.readFileSync(reportPath, "utf8")) as MatrixEvalReport;
+      console.log(renderMarkdownReport(report));
+    } finally {
+      extracted?.cleanup();
+    }
     return;
   }
 

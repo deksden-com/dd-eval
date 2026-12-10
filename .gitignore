@@ -1,5 +1,6 @@
 node_modules/
 dist/
-results/
+results/*
+!results/benchmarks.jsonl
 .eval-runs/
 *.log

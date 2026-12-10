@@ -74,6 +74,13 @@ export interface EvalCase {
   baseRef: string;
   flow: string;
   stopAfterStage?: string;
+  title?: string;
+  tier?: "L1" | "L2" | "L3" | "L4";
+  complexity?: number;
+  tags?: string[];
+  targetAspects?: string[];
+  estimatedMinutes?: number;
+  notes?: string;
   setupCommands: string[];
   checks: CheckDef[];
   initialState: Record<string, unknown>;
@@ -89,6 +96,7 @@ export interface MatrixCellSpec {
   model?: string;
   flow?: string;
   effort?: EffortLevel;
+  profileName?: string;
 }
 
 export interface CheckResult {
@@ -156,6 +164,9 @@ export interface CellEvalArtifact {
   runId: string;
   runHomeDir: string;
   repoCheckoutDir: string;
+  repoSource?: string;
+  diffPatchPath?: string;
+  resultBundlePath?: string;
   baseCommit: string;
   headCommit: string;
   flowMetrics: FlowMetrics;
@@ -187,6 +198,9 @@ export interface MatrixEvalReport {
   evalId: string;
   caseId: string;
   caseDir: string;
+  caseTier?: string | null;
+  caseComplexity?: number | null;
+  caseFlow?: string;
   createdAt: string;
   judgeHarness: string;
   judgeModel: string | null;

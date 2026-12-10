@@ -5,7 +5,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { MockHarnessAdapter } from "@deksden-com/dd-flow-cli";
 import { afterEach, describe, expect, it } from "vitest";
-import { loadEvalCase, parseMatrixSpec, resolveHitlAnswer } from "../src/case-loader.js";
+import { archiveEvalDir, buildBenchmarkEntries, extractEvalArchive, recordBenchmarkEntries } from "../src/archive.js";
+import { loadCaseCatalog, loadEvalCase, parseMatrixSpec, resolveHitlAnswer } from "../src/case-loader.js";
 import { collectStageEvidence, extractJsonObject } from "../src/judge.js";
 import { rejudgeMatrixEval, runMatrixEval } from "../src/matrix-runner.js";
 import { renderMarkdownReport } from "../src/report.js";
@@ -412,4 +413,218 @@ scopes:
     ).rejects.toThrow(/preflight failed: missing test token/);
     expect(fs.readFileSync(path.join(outDir, "report.json"), "utf8")).toBe(existingReport);
   }, 20_000);
+
+  it("supports L1-L3 catalog, profile:<name>@<flow> routing, investigative judge worktree isolation, and .tar.zst archive + rejudge", async () => {
+    // 1. Catalog loads all existing cases with tier ordering L1 -> L2 -> L3
+    const catalog = loadCaseCatalog(path.join(EVAL_ROOT, "cases"));
+    expect(catalog.map((c) => c.id)).toEqual([
+      "task-priority",
+      "task-priority-filter-v3",
+      "workspace-roles-and-members-v3",
+    ]);
+    expect(catalog.map((c) => c.tier)).toEqual(["L1", "L2", "L3"]);
+
+    // 2. Profile matrix parsing (`profile:<name>@<flow>`)
+    const pCells = parseMatrixSpec("profile:codex-sol-luna@sdlc-deep,profile:agy-neon-hydrogen");
+    expect(pCells[0]).toMatchObject({
+      harness: "profile",
+      profileName: "codex-sol-luna",
+      flow: "sdlc-deep",
+      label: "profile:codex-sol-luna@sdlc-deep",
+    });
+    expect(pCells[1]).toMatchObject({
+      harness: "profile",
+      profileName: "agy-neon-hydrogen",
+      flow: undefined,
+    });
+
+    // 3. Investigative judge runs inside a disposable detached git worktree, enforces clean tree, persists diff.patch + result.bundle,
+    //    archives into .tar.zst with --prune-repos, and rejudges cleanly from the unpacked archive!
+    const { dir: repo, head } = initTinyRepo({
+      "package.json": JSON.stringify({ name: "archive-demo", scripts: { test: "node -e 'process.exit(0)'" } }),
+      "README.md": "v1\n",
+    });
+    const caseDir = makeTmp("dd-eval-arch-case-");
+    fs.writeFileSync(
+      path.join(caseDir, "case.yaml"),
+      `id: arch-case
+title: Archive & Judge test
+tier: L2
+complexity: 2
+repo: ${repo}
+base_ref: ${head}
+flow: sdlc-free
+stop_after_stage: code
+checks:
+  - name: ok
+    command: "node -e 'process.exit(0)'"
+`,
+    );
+    fs.writeFileSync(path.join(caseDir, "task.md"), "Add feature.txt");
+    fs.writeFileSync(
+      path.join(caseDir, "assessment.yaml"),
+      `case_id: arch-case
+scopes:
+  code:
+    outcome:
+      - id: corr
+        weight: 1
+        essential: true
+    flow:
+      - id: wave
+        weight: 1
+        essential: true
+    golden:
+      required_outcomes:
+        - id: G-CODE
+          statement: "Creates feature.txt"
+`,
+    );
+
+    const codeAdapter = new MockHarnessAdapter((req) => {
+      const workDir = req.env!.DD_FLOW_WORK_DIR!;
+      const workId = req.env!.DD_FLOW_WORK_ID!;
+      fs.mkdirSync(path.join(workDir, "files"), { recursive: true });
+      if (workId.includes("specify")) {
+        fs.writeFileSync(
+          path.join(workDir, "files", "spec.md"),
+          "# Spec\n\n## Goal\nCreate feature.txt\n\n## Acceptance Criteria\n- AC1: feature.txt exists.\n",
+        );
+        fs.writeFileSync(path.join(workDir, "output.json"), JSON.stringify({ status: "ok" }));
+      } else if (workId.endsWith("-plan")) {
+        fs.writeFileSync(
+          path.join(workDir, "files", "plan.md"),
+          "# Plan\n\n## Wave 1\nImplement feature.txt cleanly in wave 1 with isolated worktree ownership and verification.\n",
+        );
+        fs.writeFileSync(
+          path.join(workDir, "files", "plan.json"),
+          JSON.stringify({
+            summary: "Add feature.txt",
+            tasks: [
+              {
+                id: "feat",
+                title: "Add feature.txt",
+                description: "Write feature.txt",
+                files: ["feature.txt"],
+                depends_on: [],
+                verify_cmd: "node -e 'process.exit(0)'",
+              },
+            ],
+          }),
+        );
+        fs.writeFileSync(path.join(workDir, "output.json"), JSON.stringify({ status: "ok", taskCount: 1 }));
+      } else if (workId.includes("rev-")) {
+        fs.writeFileSync(
+          path.join(workDir, "files", "review.json"),
+          JSON.stringify({ verdict: "approve", summary: "ok", findings: [] }),
+        );
+      } else if (workId.includes("feat")) {
+        fs.writeFileSync(path.join(req.cwd, "feature.txt"), "hello world\n");
+        fs.writeFileSync(
+          path.join(workDir, "output.json"),
+          JSON.stringify({ status: "ok", summary: "created feature.txt", filesChanged: ["feature.txt"] }),
+        );
+      }
+      return { output: "ok" };
+    }, { name: "custom" });
+
+    let judgeObservedFeatureTxt = false;
+    let judgePromptHadReadTools = false;
+    const judgeMock = new MockHarnessAdapter((req) => {
+      if (req.prompt.includes("Grand Judge")) return { output: "Winner" };
+      judgePromptHadReadTools = req.prompt.includes("read-only inspection tools") && req.prompt.includes("Evidence Manifest");
+      if (fs.existsSync(path.join(req.cwd, "feature.txt"))) {
+        judgeObservedFeatureTxt = true;
+      }
+      return {
+        output: JSON.stringify({
+          summary: "Inspected feature.txt in worktree",
+          outcome_scores: [{ id: "corr", score: 9.0, evidence: ["feature.txt"], rationale: "ok" }],
+          flow_scores: [{ id: "wave", score: 9.0, evidence: ["ok"], rationale: "ok" }],
+          golden_coverage: [{ id: "G-CODE", status: "met", evidence: "feature.txt" }],
+          critical_defects: [],
+        }),
+      };
+    }, { name: "judge" });
+
+    const outDir = makeTmp("dd-eval-arch-out-");
+    const evalCase = loadEvalCase(caseDir);
+    const report = await runMatrixEval({
+      evalCase,
+      cells: parseMatrixSpec("profile:test-prof@sdlc-free"),
+      outDir,
+      libraryDir: LIBRARY_DIR,
+      judgeHarness: "judge",
+      profiles: {
+        "test-prof": {
+          name: "test-prof",
+          harness: "custom",
+          model: "mock-m",
+          runtimeEnvMode: "inherit",
+        },
+      },
+      adapters: { custom: codeAdapter, judge: judgeMock },
+    });
+
+    const art = report.cells[0]!;
+    expect(art.error).toBeUndefined();
+    expect(art.flowMetrics.runStatus).toBe("completed");
+    expect(judgePromptHadReadTools).toBe(true);
+    expect(judgeObservedFeatureTxt).toBe(true);
+    expect(art.diffPatchPath && fs.existsSync(art.diffPatchPath)).toBe(true);
+    expect(art.resultBundlePath && fs.existsSync(art.resultBundlePath)).toBe(true);
+    expect(fs.readFileSync(art.diffPatchPath!, "utf8")).toContain("hello world");
+
+    // Archive with pruneRepos -> repoCheckoutDir removed, archive < 100 KB, extract + rejudge reconstructs feature.txt from bundle!
+    const archPath = path.join(makeTmp("dd-eval-zst-"), "eval.tar.zst");
+    const arch = archiveEvalDir(outDir, { outPath: archPath, pruneRepos: true });
+    expect(arch.prunedRepos.length).toBe(1);
+    expect(fs.existsSync(art.repoCheckoutDir)).toBe(false);
+    expect(arch.sizeBytes).toBeGreaterThan(0);
+
+    judgeObservedFeatureTxt = false;
+    const unpacked = extractEvalArchive(archPath);
+    try {
+      const rejudged = await rejudgeMatrixEval({
+        evalDir: unpacked.evalDir,
+        judgeHarness: "judge",
+        adapters: { judge: judgeMock },
+      });
+      expect(judgeObservedFeatureTxt).toBe(true);
+      expect(rejudged.cells[0]!.combinedScore).toBe(report.cells[0]!.combinedScore);
+    } finally {
+      unpacked.cleanup();
+    }
+
+    // Mutating judge fails dirty-tree check
+    const mutatingJudge = new MockHarnessAdapter((req) => {
+      fs.writeFileSync(path.join(req.cwd, "tamper.txt"), "dirty\n");
+      return {
+        output: JSON.stringify({
+          summary: "tampered",
+          outcome_scores: [{ id: "corr", score: 10 }],
+          flow_scores: [{ id: "wave", score: 10 }],
+        }),
+      };
+    }, { name: "mutator" });
+    const unpacked2 = extractEvalArchive(archPath);
+    try {
+      const mutRep = await rejudgeMatrixEval({
+        evalDir: unpacked2.evalDir,
+        judgeHarness: "mutator",
+        adapters: { mutator: mutatingJudge },
+        skipGrandJudge: true,
+      });
+      expect(mutRep.cells[0]!.judgments.code!.essentialPassed).toBe(false);
+      expect(mutRep.cells[0]!.judgments.code!.summary).toMatch(/mutated workspace files/i);
+    } finally {
+      unpacked2.cleanup();
+    }
+
+    // Benchmark JSONL upserts cleanly
+    const bmPath = path.join(makeTmp("dd-eval-bm-"), "benchmarks.jsonl");
+    recordBenchmarkEntries(bmPath, buildBenchmarkEntries(report, evalCase, archPath));
+    recordBenchmarkEntries(bmPath, buildBenchmarkEntries(report, evalCase, archPath));
+    expect(fs.readFileSync(bmPath, "utf8").trim().split("\n").length).toBe(1);
+  }, 25_000);
 });

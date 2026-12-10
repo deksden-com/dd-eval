@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import type { HarnessAdapter } from "@deksden-com/dd-flow-cli";
+import { createWorktree, removeWorktree, type HarnessAdapter, type HarnessProfile } from "@deksden-com/dd-flow-cli";
 import { scoreAxis } from "./scoring.js";
 import type {
   AssessmentSpec,
@@ -16,9 +16,9 @@ import type {
   StageJudgment,
 } from "./types.js";
 
-const MAX_ARTIFACT_BYTES = 18_000;
-const MAX_ATTEMPT_BYTES = 8_000;
-const MAX_DIFF_BYTES = 24_000;
+const MAX_ARTIFACT_BYTES = 24_000;
+const MAX_ATTEMPT_BYTES = 10_000;
+const MAX_DIFF_INLINE_BYTES = 60_000;
 
 /**
  * String-aware balanced `{ ... }` scanner that handles backticks and braces inside JSON strings
@@ -137,12 +137,30 @@ function readHitlAndFailureEvents(runHomeDir: string, runId: string): string[] {
   }
 }
 
+function collectFilesList(dir: string, runDir: string, maxFiles = 60): string[] {
+  const out: string[] = [];
+  const walk = (cur: string, depth: number): void => {
+    if (depth > 5 || out.length >= maxFiles) return;
+    for (const entry of fs.readdirSync(cur, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      const full = path.join(cur, entry.name);
+      if (entry.isDirectory()) {
+        walk(full, depth + 1);
+      } else if (entry.isFile() && entry.name !== "code.bundle") {
+        out.push(`- \`${path.relative(runDir, full).split(path.sep).join("/")}\` -> \`${full}\``);
+        if (out.length >= maxFiles) return;
+      }
+    }
+  };
+  if (fs.existsSync(dir)) walk(dir, 0);
+  return out;
+}
+
 /**
- * Collects bounded, verifiable candidate evidence from a completed dd-flow run directory,
- * including historical `_attempts/<nnn>/output.json` & `context-pack.md` (preserving original `need_human` questions!)
- * plus coordinator HITL events and `git diff`.
+ * Collects bounded, verifiable candidate evidence + an explicit Evidence Manifest
+ * from a completed dd-flow run directory, including historical `_attempts/<nnn>/output.json` & `context-pack.md`,
+ * coordinator HITL events, `git diff --stat`, and exact paths to full diff/artifacts for investigative tools.
  */
-export function collectStageEvidence(artifact: CellEvalArtifact, stage: string): string {
+export function collectStageEvidence(artifact: CellEvalArtifact, stage: string, worktreeCwd?: string): string {
   const runDir = path.join(artifact.runHomeDir, "runs", artifact.runId);
   const parts: string[] = [
     "## Run & Flow Metrics",
@@ -162,6 +180,17 @@ export function collectStageEvidence(artifact: CellEvalArtifact, stage: string):
     parts.push(`## Coordinator HITL & Lifecycle Events\n\`\`\`\n${events.join("\n")}\n\`\`\``);
   }
 
+  // Manifest of inspectable locations for read-only tools
+  const manifestLines: string[] = [
+    `- Run directory: \`${runDir}\``,
+    ...(worktreeCwd ? [`- Disposable read-only git worktree (HEAD=${artifact.headCommit || artifact.baseCommit}, base=${artifact.baseCommit}): \`${worktreeCwd}\``] : []),
+    ...(artifact.diffPatchPath && fs.existsSync(artifact.diffPatchPath)
+      ? [`- Complete untruncated diff patch (${fs.statSync(artifact.diffPatchPath).size} bytes): \`${artifact.diffPatchPath}\``]
+      : []),
+    ...collectFilesList(path.join(runDir, "shared"), runDir),
+  ];
+  parts.push(`## Evidence Manifest (Read-Only Paths)\n${manifestLines.join("\n")}`);
+
   // Collect shared artifacts (portable cross-stage handoffs)
   const sharedDir = path.join(runDir, "shared");
   if (fs.existsSync(sharedDir)) {
@@ -172,7 +201,9 @@ export function collectStageEvidence(artifact: CellEvalArtifact, stage: string):
           walkShared(full);
         } else if (entry.isFile() && /\.(md|json|yaml|yml|txt)$/i.test(entry.name)) {
           const rel = path.relative(runDir, full).split(path.sep).join("/");
-          parts.push(`### Artifact \`${rel}\`\n\`\`\`\n${readTruncated(full)}\n\`\`\``);
+          const rawLen = fs.statSync(full).size;
+          const note = rawLen > MAX_ARTIFACT_BYTES ? ` *(truncated inline; read full file at \`${full}\`)*` : "";
+          parts.push(`### Artifact \`${rel}\`${note}\n\`\`\`\n${readTruncated(full)}\n\`\`\``);
         }
       }
     };
@@ -201,7 +232,9 @@ export function collectStageEvidence(artifact: CellEvalArtifact, stage: string):
                 parts.push(`### Historical Attempt File \`${rel}\`\n\`\`\`\n${readTruncated(full, MAX_ATTEMPT_BYTES)}\n\`\`\``);
               }
             } else if (/\.(md|json|patch)$/i.test(entry.name)) {
-              parts.push(`### Stage File \`${rel}\`\n\`\`\`\n${readTruncated(full, 12_000)}\n\`\`\``);
+              const rawLen = fs.statSync(full).size;
+              const note = rawLen > 12_000 ? ` *(truncated inline; full file at \`${full}\`)*` : "";
+              parts.push(`### Stage File \`${rel}\`${note}\n\`\`\`\n${readTruncated(full, 12_000)}\n\`\`\``);
             }
           }
         }
@@ -210,29 +243,40 @@ export function collectStageEvidence(artifact: CellEvalArtifact, stage: string):
     }
   }
 
-  // Collect git diff if code changed
+  // Collect git diff stat + inline preview (and tell investigative Judge how to inspect omitted chunks cleanly!)
   if (artifact.headCommit && artifact.baseCommit && artifact.headCommit !== artifact.baseCommit) {
-    if (fs.existsSync(artifact.repoCheckoutDir)) {
+    const gitCwd =
+      worktreeCwd && fs.existsSync(path.join(worktreeCwd, ".git"))
+        ? worktreeCwd
+        : fs.existsSync(artifact.repoCheckoutDir)
+          ? artifact.repoCheckoutDir
+          : null;
+    if (gitCwd) {
       try {
         const stat = execFileSync("git", ["diff", "--stat", `${artifact.baseCommit}..${artifact.headCommit}`], {
-          cwd: artifact.repoCheckoutDir,
+          cwd: gitCwd,
           encoding: "utf8",
         });
         const diff = execFileSync("git", ["diff", `${artifact.baseCommit}..${artifact.headCommit}`], {
-          cwd: artifact.repoCheckoutDir,
+          cwd: gitCwd,
           encoding: "utf8",
+          maxBuffer: 25 * 1024 * 1024,
         });
-        const diffBody =
-          diff.length > MAX_DIFF_BYTES
-            ? `${diff.slice(0, MAX_DIFF_BYTES)}\n...[truncated ${diff.length - MAX_DIFF_BYTES} chars]`
-            : diff;
+        const truncated = diff.length > MAX_DIFF_INLINE_BYTES;
+        const diffBody = truncated
+          ? `${diff.slice(0, MAX_DIFF_INLINE_BYTES)}\n...[truncated ${diff.length - MAX_DIFF_INLINE_BYTES} chars — run \`git diff ${artifact.baseCommit.slice(0, 10)}..${artifact.headCommit.slice(0, 10)} -- <path>\` or Read files directly in cwd / \`${artifact.diffPatchPath ?? ""}\`]`
+          : diff;
         parts.push(
           `### Git Diff Stat (${artifact.baseCommit.slice(0, 10)}..${artifact.headCommit.slice(0, 10)})\n\`\`\`\n${stat.trim()}\n\`\`\``,
-          `### Git Diff\n\`\`\`diff\n${diffBody}\n\`\`\``,
+          `### Git Diff${truncated ? " (Inline Preview — Use Read-Only Tools for Full Inspection)" : ""}\n\`\`\`diff\n${diffBody}\n\`\`\``,
         );
       } catch (err) {
         parts.push(`### Git Diff\n(unavailable: ${err instanceof Error ? err.message : String(err)})`);
       }
+    } else if (artifact.diffPatchPath && fs.existsSync(artifact.diffPatchPath)) {
+      parts.push(
+        `### Git Diff\n(read full patch directly at \`${artifact.diffPatchPath}\`):\n\`\`\`diff\n${readTruncated(artifact.diffPatchPath, MAX_DIFF_INLINE_BYTES)}\n\`\`\``,
+      );
     } else {
       parts.push(`### Git Diff\n(repo checkout not found at ${artifact.repoCheckoutDir} during detached rejudge)`);
     }
@@ -247,9 +291,10 @@ export function buildStageJudgePrompt(
   taskPrompt: string,
 ): string {
   return [
-    `You are an independent, strict, read-only evaluation Judge for stage \`${spec.stage}\`.`,
-    `Evaluate ONLY the provided candidate evidence against the stage's golden standard and criteria.`,
-    `Do NOT modify files or run tools. Do NOT penalize valid \`accepted_alternatives\`.`,
+    `You are an independent, strict, read-only investigative evaluation Judge for stage \`${spec.stage}\`.`,
+    `Evaluate the candidate against the stage's golden standard and criteria.`,
+    `You are in a disposable read-only git worktree at the candidate's HEAD commit (when code/repo applies). You MAY use read-only inspection tools (\`Read\`, \`Grep\`, \`Glob\`, \`git diff\`, \`git show\`, \`git log\`, \`ls\`, \`cat\`) to inspect source files, migrations, tests, \`diff.patch\`, and \`<runDir>\` artifacts whenever inline previews are incomplete or whenever you need line-by-line proof.`,
+    `STRICT SAFETY RULE: NEVER create, modify, edit, or delete any file, never run mutating commands, and never alter git state or external databases. Do NOT penalize valid \`accepted_alternatives\`.`,
     `When a defect occurs in \`plan\` or \`code\`, distinguish \`attribution\`:`,
     `- "planner" (missing/wrong decision in plan itself),`,
     `- "flow_projection" (knowledge existed in plan/spec but was lost in Context Pack projection),`,
@@ -376,6 +421,106 @@ export function buildFailedStageJudgment(spec: StageAssessmentSpec, errorMessage
   };
 }
 
+function prepareJudgeWorkspace(artifact: CellEvalArtifact): {
+  cwd: string;
+  isGitWorktree: boolean;
+  cleanup: () => void;
+} {
+  const hostTmp = fs.mkdtempSync(path.join(os.tmpdir(), "dd-eval-judge-"));
+  const targetCommit = artifact.headCommit || artifact.baseCommit;
+  const hasCheckoutGit =
+    Boolean(artifact.repoCheckoutDir) &&
+    fs.existsSync(path.join(artifact.repoCheckoutDir, ".git")) &&
+    Boolean(targetCommit);
+
+  if (hasCheckoutGit) {
+    const wtDir = path.join(hostTmp, "wt-checkout");
+    try {
+      createWorktree(artifact.repoCheckoutDir, wtDir, targetCommit);
+      return {
+        cwd: wtDir,
+        isGitWorktree: true,
+        cleanup: () => {
+          try {
+            removeWorktree(artifact.repoCheckoutDir, wtDir);
+          } catch {
+            // best effort
+          }
+          fs.rmSync(hostTmp, { recursive: true, force: true });
+        },
+      };
+    } catch {
+      // fall through to bundle / empty dir
+    }
+  }
+
+  const isRemoteRepoUrl =
+    Boolean(artifact.repoSource) && /^(https?:\/\/|ssh:\/\/|file:\/\/|git@)/i.test(artifact.repoSource!);
+  const hasBundleSource =
+    Boolean(artifact.repoSource) &&
+    (isRemoteRepoUrl || fs.existsSync(artifact.repoSource!)) &&
+    Boolean(artifact.baseCommit);
+
+  if (hasBundleSource) {
+    const wtDir = path.join(hostTmp, "wt-bundle");
+    try {
+      execFileSync("git", ["clone", "--no-hardlinks", artifact.repoSource!, wtDir], {
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      execFileSync("git", ["checkout", "--detach", artifact.baseCommit], {
+        cwd: wtDir,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      if (
+        artifact.headCommit &&
+        artifact.headCommit !== artifact.baseCommit &&
+        artifact.resultBundlePath &&
+        fs.existsSync(artifact.resultBundlePath)
+      ) {
+        execFileSync(
+          "git",
+          ["fetch", artifact.resultBundlePath, "refs/dd-eval/result:refs/dd-eval/result"],
+          { cwd: wtDir, stdio: ["ignore", "pipe", "pipe"] },
+        );
+        execFileSync("git", ["checkout", "--detach", "refs/dd-eval/result"], {
+          cwd: wtDir,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+      }
+      return {
+        cwd: wtDir,
+        isGitWorktree: true,
+        cleanup: () => fs.rmSync(hostTmp, { recursive: true, force: true }),
+      };
+    } catch {
+      // fall through to empty dir
+    }
+  }
+
+  return {
+    cwd: hostTmp,
+    isGitWorktree: false,
+    cleanup: () => fs.rmSync(hostTmp, { recursive: true, force: true }),
+  };
+}
+
+function buildReadOnlyJudgeProfile(adapterName: string, artifact: CellEvalArtifact): HarnessProfile | undefined {
+  if (adapterName !== "claude") return undefined;
+  const runDir = path.join(artifact.runHomeDir, "runs", artifact.runId);
+  const cellRoot = path.dirname(artifact.runHomeDir);
+  const extraDirs = [runDir, cellRoot].filter((d) => fs.existsSync(d));
+  const extraArgs: string[] = ["--disallowedTools", "Edit,Write,NotebookEdit"];
+  for (const dir of extraDirs) {
+    extraArgs.push("--add-dir", dir);
+  }
+  return {
+    name: "dd-eval-read-only-judge",
+    harness: "claude",
+    runtimeEnvMode: "inherit",
+    extraArgs,
+  };
+}
+
 export async function judgeStage(params: {
   adapter: HarnessAdapter;
   model?: string;
@@ -384,17 +529,35 @@ export async function judgeStage(params: {
   taskPrompt: string;
   timeoutMs?: number;
 }): Promise<StageJudgment> {
-  const evidence = collectStageEvidence(params.artifact, params.spec.stage);
+  const ws = prepareJudgeWorkspace(params.artifact);
+  const evidence = collectStageEvidence(params.artifact, params.spec.stage, ws.isGitWorktree ? ws.cwd : undefined);
   const prompt = buildStageJudgePrompt(params.spec, evidence, params.taskPrompt);
-  const scratchDir = fs.mkdtempSync(path.join(os.tmpdir(), "dd-eval-judge-"));
+  const readOnlyProfile = buildReadOnlyJudgeProfile(params.adapter.name, params.artifact);
+
+  const startHead = ws.isGitWorktree
+    ? execFileSync("git", ["rev-parse", "HEAD"], { cwd: ws.cwd, encoding: "utf8" }).trim()
+    : "";
 
   try {
     const res = await params.adapter.start({
       prompt,
-      cwd: scratchDir,
+      cwd: ws.cwd,
       model: params.model,
+      profile: readOnlyProfile,
       timeoutMs: params.timeoutMs ?? 300_000,
     });
+    if (ws.isGitWorktree) {
+      const dirty = execFileSync("git", ["status", "--porcelain"], {
+        cwd: ws.cwd,
+        encoding: "utf8",
+      }).trim();
+      const endHead = execFileSync("git", ["rev-parse", "HEAD"], { cwd: ws.cwd, encoding: "utf8" }).trim();
+      if (dirty.length > 0 || endHead !== startHead) {
+        throw new Error(
+          `Judge (${params.adapter.name}) mutated workspace files in read-only mode (HEAD ${startHead} -> ${endHead}):\n${dirty}`,
+        );
+      }
+    }
     if (res.exitCode !== 0) {
       throw new Error(`Judge (${params.adapter.name}) failed with exit ${res.exitCode}: ${res.error ?? res.output}`);
     }
@@ -452,7 +615,7 @@ export async function judgeStage(params: {
       summary: typeof parsed.summary === "string" ? parsed.summary.trim() : "",
     };
   } finally {
-    fs.rmSync(scratchDir, { recursive: true, force: true });
+    ws.cleanup();
   }
 }
 
