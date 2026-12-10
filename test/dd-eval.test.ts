@@ -414,15 +414,16 @@ scopes:
     expect(fs.readFileSync(path.join(outDir, "report.json"), "utf8")).toBe(existingReport);
   }, 20_000);
 
-  it("supports L1-L3 catalog, profile:<name>@<flow> routing, investigative judge worktree isolation, and .tar.zst archive + rejudge", async () => {
-    // 1. Catalog loads all existing cases with tier ordering L1 -> L2 -> L3
+  it("supports L1-L4 catalog, profile:<name>@<flow> routing, investigative judge worktree isolation, and .tar.zst archive + rejudge", async () => {
+    // 1. Catalog loads all existing cases with tier ordering L1 -> L2 -> L3 -> L4
     const catalog = loadCaseCatalog(path.join(EVAL_ROOT, "cases"));
     expect(catalog.map((c) => c.id)).toEqual([
       "task-priority",
       "task-priority-filter-v3",
       "workspace-roles-and-members-v3",
+      "workspace-invitations-v3",
     ]);
-    expect(catalog.map((c) => c.tier)).toEqual(["L1", "L2", "L3"]);
+    expect(catalog.map((c) => c.tier)).toEqual(["L1", "L2", "L3", "L4"]);
 
     // 2. Profile matrix parsing (`profile:<name>@<flow>`)
     const pCells = parseMatrixSpec("profile:codex-sol-luna@sdlc-deep,profile:agy-neon-hydrogen");
@@ -530,8 +531,10 @@ scopes:
 
     let judgeObservedFeatureTxt = false;
     let judgePromptHadReadTools = false;
+    let judgeExtraArgs: string[] | undefined;
     const judgeMock = new MockHarnessAdapter((req) => {
       if (req.prompt.includes("Grand Judge")) return { output: "Winner" };
+      judgeExtraArgs = req.profile?.extraArgs;
       judgePromptHadReadTools = req.prompt.includes("read-only inspection tools") && req.prompt.includes("Evidence Manifest");
       if (fs.existsSync(path.join(req.cwd, "feature.txt"))) {
         judgeObservedFeatureTxt = true;
@@ -545,7 +548,7 @@ scopes:
           critical_defects: [],
         }),
       };
-    }, { name: "judge" });
+    }, { name: "claude" });
 
     const outDir = makeTmp("dd-eval-arch-out-");
     const evalCase = loadEvalCase(caseDir);
@@ -554,7 +557,7 @@ scopes:
       cells: parseMatrixSpec("profile:test-prof@sdlc-free"),
       outDir,
       libraryDir: LIBRARY_DIR,
-      judgeHarness: "judge",
+      judgeHarness: "claude",
       profiles: {
         "test-prof": {
           name: "test-prof",
@@ -563,7 +566,7 @@ scopes:
           runtimeEnvMode: "inherit",
         },
       },
-      adapters: { custom: codeAdapter, judge: judgeMock },
+      adapters: { custom: codeAdapter, claude: judgeMock },
     });
 
     const art = report.cells[0]!;
@@ -571,6 +574,10 @@ scopes:
     expect(art.flowMetrics.runStatus).toBe("completed");
     expect(judgePromptHadReadTools).toBe(true);
     expect(judgeObservedFeatureTxt).toBe(true);
+    // Prompt-only restriction: claude judge gets --add-dir for evidence access, NO --disallowedTools
+    expect(judgeExtraArgs).toBeDefined();
+    expect(judgeExtraArgs).toContain("--add-dir");
+    expect(judgeExtraArgs).not.toContain("--disallowedTools");
     expect(art.diffPatchPath && fs.existsSync(art.diffPatchPath)).toBe(true);
     expect(art.resultBundlePath && fs.existsSync(art.resultBundlePath)).toBe(true);
     expect(fs.readFileSync(art.diffPatchPath!, "utf8")).toContain("hello world");
@@ -587,8 +594,8 @@ scopes:
     try {
       const rejudged = await rejudgeMatrixEval({
         evalDir: unpacked.evalDir,
-        judgeHarness: "judge",
-        adapters: { judge: judgeMock },
+        judgeHarness: "claude",
+        adapters: { claude: judgeMock },
       });
       expect(judgeObservedFeatureTxt).toBe(true);
       expect(rejudged.cells[0]!.combinedScore).toBe(report.cells[0]!.combinedScore);
@@ -626,5 +633,16 @@ scopes:
     recordBenchmarkEntries(bmPath, buildBenchmarkEntries(report, evalCase, archPath));
     recordBenchmarkEntries(bmPath, buildBenchmarkEntries(report, evalCase, archPath));
     expect(fs.readFileSync(bmPath, "utf8").trim().split("\n").length).toBe(1);
+
+    // Validates L4 case workspace-invitations-v3 fields & assessment scopes
+    const l4Dir = path.resolve(EVAL_ROOT, "cases", "workspace-invitations-v3");
+    const l4Case = loadEvalCase(l4Dir);
+    expect(l4Case.id).toBe("workspace-invitations-v3");
+    expect(l4Case.tier).toBe("L4");
+    expect(l4Case.complexity).toBe(4);
+    expect(l4Case.checks.length).toBe(8);
+    expect(l4Case.assessment.scopes.specify).toBeDefined();
+    expect(l4Case.assessment.scopes.plan).toBeDefined();
+    expect(l4Case.assessment.scopes.code).toBeDefined();
   }, 25_000);
 });

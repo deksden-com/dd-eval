@@ -509,7 +509,8 @@ function buildReadOnlyJudgeProfile(adapterName: string, artifact: CellEvalArtifa
   const runDir = path.join(artifact.runHomeDir, "runs", artifact.runId);
   const cellRoot = path.dirname(artifact.runHomeDir);
   const extraDirs = [runDir, cellRoot].filter((d) => fs.existsSync(d));
-  const extraArgs: string[] = ["--disallowedTools", "Edit,Write,NotebookEdit"];
+  if (extraDirs.length === 0) return undefined;
+  const extraArgs: string[] = [];
   for (const dir of extraDirs) {
     extraArgs.push("--add-dir", dir);
   }

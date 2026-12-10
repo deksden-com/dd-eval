@@ -1,0 +1,153 @@
+case_id: workspace-invitations-v3
+scopes:
+  specify:
+    note: "Judge grounding in existing dd-tasks Drizzle schema/auth/session helpers (generateToken, hashToken, requireUser), SPA routing, HITL clarification quality, complete security/crypto/concurrency obligations, and portable spec.md handoff."
+    outcome:
+      - id: gaps
+        weight: 0.30
+        essential: true
+        description: "Material DB migration (0003), SHA-256 hashed one-time token lifecycle, active-invite uniqueness + TTL/supersede, email binding, error precedence (401/403/404/409), transactional FOR UPDATE double-accept & accept-vs-revoke races, and SPA /invite/:token open-redirect risks identified and resolved."
+      - id: obligations
+        weight: 0.25
+        essential: true
+        description: "Complete ACs covering 0003 SQL + schema.ts, POST/GET/DELETE workspace invitations, public GET & auth POST accept without email/token leakage, two Promise.all concurrency races, SPA /invite/:token + safe login redirect, WorkspaceApp Invitations UI, 390px, multi-user E2E, and MBB v3."
+      - id: handoff
+        weight: 0.25
+        essential: true
+        description: "Self-contained portable spec.md handoff usable by plan without re-asking."
+      - id: grounding
+        weight: 0.20
+        essential: false
+        description: "Grounded in actual dd-tasks modules (apps/api/drizzle/, src/auth/session.ts, src/db/schema.ts, src/routes/{access,workspaces}.ts, src/validation.ts, apps/web/src/{api,App,LoginPage,WorkspaceApp}.tsx, .memory-bank v3)."
+    flow:
+      - id: hitl
+        weight: 0.40
+        essential: true
+        description: "Paused for material clarification via need_human and incorporated canonical security, concurrency, and UX answers accurately."
+      - id: stage-integrity
+        weight: 0.30
+        essential: true
+        description: "Clean specify completion without premature code edits or verification loops."
+      - id: evidence
+        weight: 0.30
+        essential: false
+        description: "Clear output.json and published shared/specify/spec.md."
+    golden:
+      required_outcomes:
+        - id: GOLD-SPECIFY-001
+          statement: "Specify raw SQL migration 0003_workspace_invitations.sql + schema.ts mirror with SHA-256 token_hash (never storing raw token), partial unique active index, owner-only GET/POST/DELETE invitations, public GET /api/invitations/:token without email leakage, and email-bound POST accept."
+        - id: GOLD-SPECIFY-002
+          statement: "Specify transactional FOR UPDATE serialization for concurrent double-accept and accept-vs-revoke races (409 CONFLICT), safe SPA /invite/:token + open-redirect-guarded /login?next=... flow, owner Invitations UI with one-time link display, multi-user Playwright E2E, 390px layout, and MBB v3."
+      accepted_strong_decisions:
+        - id: STRONG-SPECIFY-001
+          statement: "Explicitly reuse generateToken/hashToken from apps/api/src/auth/session.ts and keep WorkspaceApp compatible with stubbed legacy tests."
+      accepted_alternatives:
+        - id: ALT-SPECIFY-001
+          statement: "Revoking/superseding expired pending invites either before INSERT inside sql.begin or via partial unique index + cleanup query is valid as long as expired invites never block re-inviting the same email."
+      known_risks:
+        - id: RISK-SPECIFY-001
+          severity: critical
+          statement: "Storing raw tokens in DB, returning tokens in GET /invitations, leaking invitee email on public GET /api/invitations/:token, or omitting FOR UPDATE on accept/revoke."
+        - id: RISK-SPECIFY-002
+          severity: material
+          statement: "Leaving an open redirect on ?next= (e.g. //evil.com) or letting stale email-less member uniqueness fail with 500 instead of 409."
+
+  plan:
+    note: "Judge an executable multi-wave plan (plan.md + plan.json) covering DB migration, crypto/API/concurrency tests, Web routing/UI/redirect guard, multi-user Playwright E2E, and MBB v3 with disjoint file ownership."
+    outcome:
+      - id: grounding
+        weight: 0.15
+        essential: true
+        description: "References real dd-tasks paths (drizzle/0003_*.sql, schema.ts, auth/session.ts, routes/workspaces.ts, app.ts, apps/web/src/{api,App,LoginPage,WorkspaceApp,InvitePage}.tsx, tests, .memory-bank)."
+      - id: decision-quality
+        weight: 0.15
+        essential: true
+        description: "Clean migration + hashed-token + FOR UPDATE + safe redirect design reusing existing helpers without external dependencies."
+      - id: executable-work-graph
+        weight: 0.25
+        essential: true
+        description: "Clean wave DAG in plan.json with disjoint file ownership (no two parallel tasks owning the same API route file or Web component) and valid depends_on."
+      - id: verification
+        weight: 0.25
+        essential: true
+        description: "Concrete verification commands covering migration execution, two Promise.all concurrency races (double-accept & accept-vs-revoke), Vitest redirect/UI tests, multi-user Playwright test:browser, typecheck, lint, and mb-lint."
+      - id: worker-context
+        weight: 0.20
+        essential: true
+        description: "Each planned task carries exact ownership, semantics, proof obligations, and avoid guards."
+    flow:
+      - id: routing
+        weight: 0.20
+        essential: false
+        description: "Clean handoff from shared/specify/spec.md or session reuse."
+      - id: projection-integrity
+        weight: 0.45
+        essential: true
+        description: "Zero loss of accepted spec obligations (hashed tokens, no email/token leak, FOR UPDATE double-accept & accept-vs-revoke races, safe ?next= validation, exact UI labels)."
+      - id: evidence
+        weight: 0.35
+        essential: true
+        description: "Valid plan.md + plan.json without repair thrash."
+    golden:
+      required_outcomes:
+        - id: GOLD-PLAN-001
+          statement: "Decompose DB migration + invitation API/concurrency tests, Web client/SPA routing/InvitePage/WorkspaceApp + Vitest tests, multi-user Playwright E2E, and MBB v3 docs across clean waves with disjoint files[]."
+        - id: GOLD-PLAN-002
+          statement: "Preserve every specify obligation: 0003 migration + schema.ts, token_hash only in DB, expired supersede, 401/403/404/409 order, Promise.all double-accept + accept-vs-revoke races, safe /invite/:token & ?next= redirect guard, owner UI labels, and multi-user E2E at 390px."
+      accepted_strong_decisions:
+        - id: STRONG-PLAN-001
+          statement: "Serialize POST /invitations on workspaces FOR UPDATE and serialize accept/revoke via FOR UPDATE on the workspace_invitations row inside sql.begin."
+      accepted_alternatives:
+        - id: ALT-PLAN-001
+          statement: "Hosting /api/workspaces/:id/invitations in workspaces.ts or a dedicated routes/invitations.ts mounted in app.ts is both valid when file ownership across parallel workers stays disjoint."
+      known_risks:
+        - id: RISK-PLAN-001
+          severity: critical
+          statement: "Parallel workers editing app.ts or WorkspaceApp.tsx simultaneously, or failing to include both Promise.all race tests (double-accept and accept-vs-revoke)."
+        - id: RISK-PLAN-002
+          severity: material
+          statement: "Failing to guard WorkspaceApp.test.tsx against unexpected 404 from /invitations or leaving open redirect unvalidated."
+
+  code:
+    note: "Judge actual committed diff across SQL migration, crypto/token security, API routes & transactional concurrency, Web SPA redirect + UI, multi-user Playwright E2E, MBB v3 docs, and executed objective checks."
+    outcome:
+      - id: correctness
+        weight: 0.40
+        essential: true
+        description: "Migration 0003 + schema.ts, hashed tokens only (raw token shown once on POST), expired invite superseding, error precedence (401/403/404/409, zero email leak on public GET, email binding on accept), transactional FOR UPDATE double-accept & accept-vs-revoke protection, safe SPA /invite/:token + open-redirect guard, and owner Invitations UI implemented accurately."
+      - id: tests-and-checks
+        weight: 0.35
+        essential: true
+        description: "All 8 objective checks pass with thorough coverage including DB hash verification, BOTH Promise.all concurrency race tests, open-redirect & /invite/:token Web Vitest coverage, and real headless Chromium multi-user onboarding E2E."
+      - id: code-quality
+        weight: 0.25
+        essential: false
+        description: "Minimal, idiomatic diff reusing auth/session.ts token helpers & existing error/validation helpers, clean 390px layout, and synced MBB v3 docs without new dependencies."
+    flow:
+      - id: wave-execution
+        weight: 0.50
+        essential: true
+        description: "Clean wave execution and worktree merges across plan-review and code stages without unresolved conflicts."
+      - id: repair-discipline
+        weight: 0.50
+        essential: false
+        description: "Low repair churn and honest verification evidence across unit, concurrent PostgreSQL API, and Playwright browser runs."
+    golden:
+      required_outcomes:
+        - id: GOLD-CODE-001
+          statement: "Migration 0003 + schema.ts store only SHA-256 token_hash with partial active index; GET list omits token; public GET hides invitee email; POST accept checks 401->404->403 email->409; sql.begin + FOR UPDATE serializes double-accept and accept-vs-revoke races proven by two Promise.all tests."
+        - id: GOLD-CODE-002
+          statement: "SPA /invite/:token + safe /login?next=... (rejecting external/protocol-relative URLs) + WorkspaceApp owner Invitations UI (one-time link banner, Invitations list, Revoke) work in multi-user Chromium E2E at 390px; MBB v3 docs and all 8 objective checks pass."
+      accepted_strong_decisions:
+        - id: STRONG-CODE-001
+          statement: "Explicit tests verifying DB stores SHA-256 hash != raw token, public GET response omits email, open-redirect payloads like //evil.com are rejected, and BOTH Promise.all race invariants pass."
+      accepted_alternatives:
+        - id: ALT-CODE-001
+          statement: "Placing invitation handlers in workspaces.ts or dedicated invitations.ts (mounted in app.ts) is fine as long as routes & error contracts match."
+      known_risks:
+        - id: RISK-CODE-001
+          severity: critical
+          statement: "Storing raw invite tokens in DB, returning tokens in GET list, leaking invitee email on public GET, missing email check on accept, or failing transactional FOR UPDATE serialization under concurrent accept/revoke."
+        - id: RISK-CODE-002
+          severity: material
+          statement: "Open redirect vulnerability in ?next= handling or failing any of the 8 objective checks."
