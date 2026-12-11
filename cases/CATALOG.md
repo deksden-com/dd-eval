@@ -33,7 +33,16 @@
 
 ### L4: `workspace-invitations-v3` (Judge: `claude`)
 
-Кейс подготовлен в [`workspace-invitations-v3/`](workspace-invitations-v3/case.yaml) (`L4`, complexity `4/5`, base `a6b543d0`). Эталонные прогоны ещё не запускались.
+| Дата | Eval ID | Конфигурация | Flow | Combined | Outcome | Flow | Checks | Repairs | Works | Total Tokens* | Uncached In | Output | Время |
+|---|---|---|---|---:|---:|---:|:---:|---:|---:|---:|---:|---:|---:|
+| 2026-12-11 | `eval_workspace-invitations-v3_20261211133501_b90f1f` | `profile:codex-sol-luna` (`sol-xhigh/low` + `luna-high`) | `sdlc-deep` v3 (`shared-fork`) | **92.5** | 92.3 | 92.9 | 8/8 | 1 | 25 | 20,270,007* | 2,219,603 | 220,004 | 2349.8s |
+| 2026-12-11 | `eval_workspace-invitations-v3_20261211104138_23c768` | `profile:agy-hydrogen-only` (`hydrogen-high/low`) | `sdlc-free` (`per-work-reuse`) | **89.4** | 88.2 | 91.3 | 8/8 | 0 | 13 | 1,429,647* | 1,176,388** | 253,259 | 2410.7s |
+| 2026-12-11 | `eval_workspace-invitations-v3_20261211133501_b90f1f` | `profile:codex-luna-only` (`luna-high/low`) | `sdlc-free` (`shared-fork`) | **88.4** | 87.5 | 89.7 | 8/8 | 0 | 16 | 7,807,898* | 649,769 | 97,009 | 1464.6s |
+| 2026-12-11 | `eval_workspace-invitations-v3_20261211133501_b90f1f` | `profile:codex-sol-luna` (`sol-xhigh/low` + `luna-high`) | `sdlc-free` (`shared-fork`) | **88.4** | 87.4 | 90.0 | 8/8 | 0 | 22 | 30,773,713* | 1,717,554 | 285,087 | 3551.8s |
+| 2026-12-11 | `eval_workspace-invitations-v3_20261211104138_23c768` | `profile:agy-neon-hydrogen` (`neon-high` + `hydrogen-low/high`) | `sdlc-deep` v3 (`per-work-reuse`) | **86.9** | 88.5 | 84.5 | 8/8 | 1 | 28 | 2,115,247* | 1,797,742** | 317,505 | 2069.8s**** |
+| 2026-12-11 | `eval_workspace-invitations-v3_20261211104138_23c768` | `profile:agy-hydrogen-only` (`hydrogen-high/low`) | `sdlc-deep` v3 (`per-work-reuse`) | **86.9** | 88.3 | 84.7 | 8/8 | 2 | 42 | n/a**** | n/a**** | n/a**** | 3776.3s**** |
+| 2026-12-11 | `eval_workspace-invitations-v3_20261211133501_b90f1f` | `profile:codex-luna-only` (`luna-high/low`) | `sdlc-deep` v3 (`shared-fork`) | **86.7** | 85.9 | 88.0 | 8/8 | 2 | 20 | 23,930,171* | 1,531,246 | 176,333 | 2425.5s |
+| 2026-12-11 | `eval_workspace-invitations-v3_20261211104138_23c768` | `profile:agy-neon-hydrogen` (`neon-high` + `hydrogen-low/high`) | `sdlc-free` (`per-work-reuse`) | **82.2** | 82.9 | 81.2 | 6/8 | 1 | 11 | n/a**** | n/a**** | n/a**** | 4217.9s**** |
 
 ### L3: `workspace-roles-and-members-v3` (Judge: `claude`)
 
@@ -48,3 +57,4 @@ _Примечания:_
 - _`*` `UsageSnapshot.completeness === "partial"`._
 - _`**` Для `agy` CLI `input_tokens` (`3,130,411`) отражает uncached input отдельно от `cache_read_tokens` (`17,418,963`)._
 - _`***` `codex-sol-luna` доведён через два возобновления (`0002-plan` и `0024-browser-workspace-roles`); на `49` измеренных ходах из `51` зафиксировано `53,635,572` total (`5,667,449` uncached in, `47,582,080` cached, `386,043` out), а `n/a` в строгом агрегате — из-за 2 таймаут-попыток без usage._
+- _`****` На `L4` три ячейки Agy доведены последовательным `retryFailedRun` после таймаутов `exit 124`: `agy-neon-hydrogen@sdlc-deep` (5s `preflightAuth` в `0021`/`0023`; все `28/28` ходов с usage), `agy-hydrogen-only@sdlc-deep` (wall timeout в `0038-web-routing-workspace`; на `42/43` измеренных ходах `3,182,240` total: `2,805,054**` uncached in, `23,546,889` cached, `377,186` out) и `agy-neon-hydrogen@sdlc-free` (idle timeout в `0011-e2e-and-memory-bank`; на `11/12` измеренных ходах `1,766,319` total: `1,494,536**` uncached in, `18,887,533` cached, `271,783` out). Все 4 ячейки Codex выполнены с первой попытки._

@@ -57,5 +57,47 @@
         "prime": { "mode": "off" }
       }
     }
+  },
+  "agy-hydrogen-only": {
+    "harness": "agy",
+    "model": "gemini-4-hydrogen-high",
+    "runtimeEnvMode": "inherit",
+    "stages": {
+      "plan-review": {
+        "model": "gemini-4-hydrogen-high",
+        "prime": { "mode": "per-work-reuse", "model": "gemini-4-hydrogen-low" }
+      },
+      "code-review": {
+        "model": "gemini-4-hydrogen-high",
+        "prime": { "mode": "per-work-reuse", "model": "gemini-4-hydrogen-low" }
+      },
+      "code": {
+        "model": "gemini-4-hydrogen-high",
+        "prime": { "mode": "per-work-reuse", "model": "gemini-4-hydrogen-low" }
+      }
+    }
+  },
+  "codex-luna-only": {
+    "harness": "codex",
+    "model": "gpt-6-luna",
+    "effort": "high",
+    "runtimeEnvMode": "inherit",
+    "stages": {
+      "plan-review": {
+        "model": "gpt-6-luna",
+        "effort": "high",
+        "prime": { "mode": "shared-fork", "effort": "low" }
+      },
+      "code-review": {
+        "model": "gpt-6-luna",
+        "effort": "high",
+        "prime": { "mode": "shared-fork", "effort": "low" }
+      },
+      "code": {
+        "model": "gpt-6-luna",
+        "effort": "high",
+        "prime": { "mode": "shared-fork", "effort": "low" }
+      }
+    }
   }
 }
