@@ -19,5 +19,5 @@ status: active
 ## Этап 4. Первые эталонные кейсы на `dd-tasks` (выполнен)
 - Перенесён эталонный кейс `cases/task-priority/` на `dd-tasks` с `hitl-answers.yaml` и поэтапным `assessment.yaml`, выполнен живой матричный прогон на упряжках Волны 1.
 
-## Этап 5. Конкурентное судейство и безопасная запись разделяемых ресурсов (запланирован)
-- Межпроцессный лок с TTL-лизом (`withFileLock`) для `recordBenchmarkEntries` (`benchmarks.jsonl`) и разделяемых архивов; изоляция `--out` без мутации входных артефактов; мульти-судейский фан-аут (`--judges`) и пакетное конкурентное судейство внутри одного типа судьи (`--concurrency`). Подробнее: [План доработки](concurrent-judging-and-shared-writes.md).
+## Этап 5. Конкурентное судейство и безопасная запись разделяемых ресурсов (выполнен)
+- Реализованы межпроцессный лок с TTL-лизом (`withFileLock` / `withFileLockSync` в `src/file-lock.ts`) для `recordBenchmarkEntries`, `archiveEvalDir` и `withRepoLock`; изоляция `--out` без мутации входных архивов (`--update-archive` по явному запросу); мульти-судейский фан-аут (`--judges`) и пакетное конкурентное судейство (`--targets-dir`, `--concurrency`, `--provider-concurrency`). Подробнее: [План доработки](concurrent-judging-and-shared-writes.md).

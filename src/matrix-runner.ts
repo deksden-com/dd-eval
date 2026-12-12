@@ -12,6 +12,13 @@ import {
   type HarnessAdapter,
   type HarnessProfile,
 } from "@deksden-com/dd-flow-cli";
+import {
+  archiveEvalDirAsync,
+  buildBenchmarkEntries,
+  extractEvalArchive,
+  isEvalArchivePath,
+  recordBenchmarkEntriesAsync,
+} from "./archive.js";
 import { loadAssessmentFile, loadEvalCase, resolveHitlAnswer } from "./case-loader.js";
 import { buildFailedStageJudgment, judgeStage, runGrandJudge, selectEvaluatedStages } from "./judge.js";
 import { renderMarkdownReport } from "./report.js";
@@ -27,6 +34,43 @@ import type {
   MatrixEvalReport,
 } from "./types.js";
 
+export interface JudgeTargetSpec {
+  harness: string;
+  model?: string;
+  effort?: EffortLevel;
+}
+
+export interface BatchRejudgeOptions {
+  targets: string[];
+  judges: JudgeTargetSpec[];
+  assessmentPath?: string;
+  outDir?: string;
+  updateArchive?: boolean;
+  benchmarksFile?: string;
+  concurrency?: number;
+  providerConcurrency?: number;
+  adapters?: Record<string, HarnessAdapter>;
+  skipGrandJudge?: boolean;
+}
+
+export interface BatchRejudgeItemResult {
+  target: string;
+  evalId: string | null;
+  judge: JudgeTargetSpec;
+  judgeSlug: string;
+  outDir: string | null;
+  report: MatrixEvalReport | null;
+  error: string | null;
+  durationMs: number;
+}
+
+export interface BatchRejudgeResult {
+  totalJobs: number;
+  succeeded: number;
+  failed: number;
+  items: BatchRejudgeItemResult[];
+}
+
 export interface RunMatrixOptions {
   evalCase: EvalCase;
   cells: MatrixCellSpec[];
@@ -34,6 +78,9 @@ export interface RunMatrixOptions {
   libraryDir: string;
   judgeHarness: string;
   judgeModel?: string;
+  judgeEffort?: EffortLevel;
+  additionalJudges?: JudgeTargetSpec[];
+  onAdditionalJudgeResult?: (item: BatchRejudgeItemResult) => void;
   effort?: EffortLevel;
   profiles?: Record<string, HarnessProfile>;
   adapters?: Record<string, HarnessAdapter>;
@@ -46,6 +93,7 @@ export interface RunMatrixOptions {
 
 export interface RejudgeOptions {
   evalDir: string;
+  outDir?: string;
   assessmentPath?: string;
   judgeHarness: string;
   judgeModel?: string;
@@ -352,11 +400,102 @@ async function judgeStageWithRetry(params: {
   }
 }
 
+const EFFORT_LEVEL_SET = new Set<EffortLevel>(["low", "medium", "high", "xhigh", "max"]);
+
+export function parseJudgeSpec(raw: string, fallbackEffort?: EffortLevel): JudgeTargetSpec {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new Error("Judge spec cannot be empty");
+  }
+  let base = trimmed;
+  let effort = fallbackEffort;
+  const atIdx = trimmed.lastIndexOf("@");
+  if (atIdx !== -1) {
+    base = trimmed.slice(0, atIdx).trim();
+    const effortRaw = trimmed.slice(atIdx + 1).trim();
+    if (!EFFORT_LEVEL_SET.has(effortRaw as EffortLevel)) {
+      throw new Error(`Invalid judge effort "${effortRaw}" in "${raw}": expected low | medium | high | xhigh | max`);
+    }
+    effort = effortRaw as EffortLevel;
+  }
+  const colonIdx = base.indexOf(":");
+  if (colonIdx === -1) {
+    if (!base) throw new Error(`Invalid judge spec "${raw}": missing harness`);
+    return { harness: base, ...(effort ? { effort } : {}) };
+  }
+  const harness = base.slice(0, colonIdx).trim();
+  const model = base.slice(colonIdx + 1).trim();
+  if (!harness) {
+    throw new Error(`Invalid judge spec "${raw}": missing harness`);
+  }
+  return {
+    harness,
+    ...(model ? { model } : {}),
+    ...(effort ? { effort } : {}),
+  };
+}
+
+export function parseJudgesSpec(raw: string, fallbackEffort?: EffortLevel): JudgeTargetSpec[] {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new Error("Flag --judges requires at least one judge spec");
+  }
+  const seen = new Set<string>();
+  const specs: JudgeTargetSpec[] = [];
+  for (const part of trimmed.split(",")) {
+    if (!part.trim()) {
+      throw new Error(`Empty judge entry in --judges "${raw}"`);
+    }
+    const spec = parseJudgeSpec(part, fallbackEffort);
+    const key = `${spec.harness}::${spec.model ?? ""}::${spec.effort ?? ""}`;
+    if (seen.has(key)) {
+      throw new Error(`Duplicate judge spec in --judges: "${part.trim()}"`);
+    }
+    seen.add(key);
+    specs.push(spec);
+  }
+  return specs;
+}
+
+export function formatJudgeSlug(spec: JudgeTargetSpec): string {
+  return [spec.harness, spec.model, spec.effort]
+    .filter((v): v is string => Boolean(v && v.trim()))
+    .join("_")
+    .replace(/[^a-zA-Z0-9._-]+/g, "_");
+}
+
 function validatePositiveInt(raw: number, label: string): number {
   if (!Number.isInteger(raw) || raw < 1) {
     throw new RangeError(`Invalid ${label} "${raw}": must be a positive integer`);
   }
   return raw;
+}
+
+class AsyncSemaphore {
+  private readonly max: number;
+  private active = 0;
+  private readonly queue: Array<() => void> = [];
+
+  constructor(limit: number) {
+    this.max = validatePositiveInt(limit, "semaphore limit");
+  }
+
+  async run<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.active < this.max) {
+      this.active += 1;
+    } else {
+      await new Promise<void>((resolve) => {
+        this.queue.push(resolve);
+      });
+    }
+    try {
+      return await fn();
+    } finally {
+      const next = this.queue.shift();
+      if (next) next();
+      else this.active -= 1;
+    }
+  }
 }
 
 async function judgeAllCells(params: {
@@ -374,9 +513,11 @@ async function judgeAllCells(params: {
   judgeModel?: string;
   judgeEffort?: EffortLevel;
   concurrency?: number;
+  semaphore?: AsyncSemaphore;
   skipGrandJudge?: boolean;
 }): Promise<MatrixEvalReport> {
   const limitRaw = validatePositiveInt(params.concurrency ?? 1, "judge concurrency");
+  const runWithGate = <T>(fn: () => Promise<T>): Promise<T> => (params.semaphore ? params.semaphore.run(fn) : fn());
 
   const stagesPerCell = params.artifacts.map((artifact) =>
     selectEvaluatedStages(params.assessment, artifact.flowMetrics.stagesVisited),
@@ -397,14 +538,16 @@ async function judgeAllCells(params: {
       const idx = cursor++;
       if (idx >= tasks.length) return;
       const task = tasks[idx]!;
-      const judgment = await judgeStageWithRetry({
-        adapter: params.judgeAdapter,
-        model: params.judgeModel,
-        effort: params.judgeEffort,
-        spec: task.spec,
-        artifact: task.artifact,
-        taskPrompt: params.taskPrompt,
-      });
+      const judgment = await runWithGate(() =>
+        judgeStageWithRetry({
+          adapter: params.judgeAdapter,
+          model: params.judgeModel,
+          effort: params.judgeEffort,
+          spec: task.spec,
+          artifact: task.artifact,
+          taskPrompt: params.taskPrompt,
+        }),
+      );
       judgmentMaps[task.cellIdx]!.set(task.spec.stage, judgment);
     }
   });
@@ -441,13 +584,15 @@ async function judgeAllCells(params: {
   const ranking = rankCells(cellReports);
   const grandJudgeSummary = params.skipGrandJudge
     ? null
-    : await runGrandJudge({
-        adapter: params.judgeAdapter,
-        model: params.judgeModel,
-        effort: params.judgeEffort,
-        caseId: params.caseId,
-        cells: cellReports,
-      });
+    : await runWithGate(() =>
+        runGrandJudge({
+          adapter: params.judgeAdapter,
+          model: params.judgeModel,
+          effort: params.judgeEffort,
+          caseId: params.caseId,
+          cells: cellReports,
+        }),
+      );
 
   return {
     evalId: params.evalId,
@@ -496,7 +641,27 @@ export async function runMatrixEval(opts: RunMatrixOptions): Promise<MatrixEvalR
     validatePositiveInt(opts.judgeConcurrency, "judge concurrency");
   }
 
-  await assertJudgePreflightAuth(judgeAdapter, opts.judgeHarness);
+  const additionalJudges = opts.additionalJudges ?? [];
+  const allJudgeSpecs: JudgeTargetSpec[] = [
+    { harness: opts.judgeHarness, model: opts.judgeModel, effort: opts.judgeEffort },
+    ...additionalJudges,
+  ];
+  const uniqueSlugs = new Set<string>();
+  const uniqueHarnesses = new Set<string>();
+  for (const jSpec of allJudgeSpecs) {
+    const slug = formatJudgeSlug(jSpec);
+    if (uniqueSlugs.has(slug)) {
+      throw new Error(`Duplicate judge slug "${slug}" across primary and additional judges`);
+    }
+    uniqueSlugs.add(slug);
+    if (!adapters[jSpec.harness]) {
+      throw new Error(`Judge harness "${jSpec.harness}" is not registered (available: ${Object.keys(adapters).join(", ")})`);
+    }
+    uniqueHarnesses.add(jSpec.harness);
+  }
+  for (const h of uniqueHarnesses) {
+    await assertJudgePreflightAuth(adapters[h]!, h);
+  }
 
   const resolvedCells = opts.cells.map((cell) => {
     if (!cell.profileName) return { cell, profile: undefined };
@@ -547,7 +712,15 @@ export async function runMatrixEval(opts: RunMatrixOptions): Promise<MatrixEvalR
   };
   fs.writeFileSync(path.join(opts.outDir, "eval-state.json"), `${JSON.stringify(savedState, null, 2)}\n`, "utf8");
 
-  const report = await judgeAllCells({
+  const judgeConc = opts.judgeConcurrency ?? 1;
+  const semaphores = new Map<string, AsyncSemaphore>();
+  for (const jSpec of allJudgeSpecs) {
+    if (!semaphores.has(jSpec.harness)) {
+      semaphores.set(jSpec.harness, new AsyncSemaphore(judgeConc));
+    }
+  }
+
+  const primaryPromise = judgeAllCells({
     evalId,
     caseId: opts.evalCase.id,
     caseDir: opts.evalCase.caseDir,
@@ -560,12 +733,69 @@ export async function runMatrixEval(opts: RunMatrixOptions): Promise<MatrixEvalR
     artifacts,
     judgeAdapter,
     judgeModel: opts.judgeModel,
-    concurrency: opts.judgeConcurrency,
+    judgeEffort: opts.judgeEffort,
+    concurrency: judgeConc,
+    semaphore: semaphores.get(opts.judgeHarness),
     skipGrandJudge: opts.skipGrandJudge,
+  }).then((rep) => {
+    writeReportFiles(opts.outDir, rep);
+    return rep;
   });
 
-  writeReportFiles(opts.outDir, report);
-  return report;
+  const additionalPromises = additionalJudges.map(async (jSpec) => {
+    const t0 = Date.now();
+    const slug = formatJudgeSlug(jSpec);
+    const judgeOutDir = path.join(opts.outDir, "reports", slug);
+    try {
+      const rep = await judgeAllCells({
+        evalId,
+        caseId: opts.evalCase.id,
+        caseDir: opts.evalCase.caseDir,
+        caseTier: opts.evalCase.tier ?? null,
+        caseComplexity: opts.evalCase.complexity ?? null,
+        caseFlow: opts.evalCase.flow,
+        expectedCheckCount: opts.evalCase.checks.length,
+        taskPrompt: opts.evalCase.taskPrompt,
+        assessment: opts.evalCase.assessment,
+        artifacts,
+        judgeAdapter: adapters[jSpec.harness]!,
+        judgeModel: jSpec.model,
+        judgeEffort: jSpec.effort,
+        concurrency: judgeConc,
+        semaphore: semaphores.get(jSpec.harness),
+        skipGrandJudge: opts.skipGrandJudge,
+      });
+      writeReportFiles(judgeOutDir, rep);
+      opts.onAdditionalJudgeResult?.({
+        target: opts.outDir,
+        evalId: rep.evalId,
+        judge: jSpec,
+        judgeSlug: slug,
+        outDir: judgeOutDir,
+        report: rep,
+        error: null,
+        durationMs: Date.now() - t0,
+      });
+    } catch (err) {
+      opts.onAdditionalJudgeResult?.({
+        target: opts.outDir,
+        evalId,
+        judge: jSpec,
+        judgeSlug: slug,
+        outDir: judgeOutDir,
+        report: null,
+        error: err instanceof Error ? err.message : String(err),
+        durationMs: Date.now() - t0,
+      });
+    }
+  });
+
+  const settled = await Promise.allSettled([primaryPromise, ...additionalPromises]);
+  const primarySettled = settled[0]!;
+  if (primarySettled.status === "rejected") {
+    throw primarySettled.reason;
+  }
+  return primarySettled.value;
 }
 
 /**
@@ -580,7 +810,9 @@ function loadEvalCaseOptionalRepo(caseDir: string): string | undefined {
   }
 }
 
-export async function rejudgeMatrixEval(opts: RejudgeOptions): Promise<MatrixEvalReport> {
+async function rejudgeEvalDirInternal(
+  opts: RejudgeOptions & { semaphore?: AsyncSemaphore; skipPreflight?: boolean; writeDiskReport?: boolean },
+): Promise<MatrixEvalReport> {
   if (opts.concurrency !== undefined) {
     validatePositiveInt(opts.concurrency, "judge concurrency");
   }
@@ -595,7 +827,9 @@ export async function rejudgeMatrixEval(opts: RejudgeOptions): Promise<MatrixEva
   if (!judgeAdapter) {
     throw new Error(`Judge harness "${opts.judgeHarness}" is not registered`);
   }
-  await assertJudgePreflightAuth(judgeAdapter, opts.judgeHarness);
+  if (!opts.skipPreflight) {
+    await assertJudgePreflightAuth(judgeAdapter, opts.judgeHarness);
+  }
 
   const assessmentPath = opts.assessmentPath
     ? path.resolve(opts.assessmentPath)
@@ -643,9 +877,275 @@ export async function rejudgeMatrixEval(opts: RejudgeOptions): Promise<MatrixEva
     judgeModel: opts.judgeModel,
     judgeEffort: opts.effort,
     concurrency: opts.concurrency,
+    semaphore: opts.semaphore,
     skipGrandJudge: opts.skipGrandJudge,
   });
 
-  writeReportFiles(evalDir, report);
+  if (opts.writeDiskReport !== false) {
+    const reportDestDir = opts.outDir ? path.resolve(opts.outDir) : evalDir;
+    writeReportFiles(reportDestDir, report);
+  }
   return report;
+}
+
+export async function rejudgeMatrixEval(opts: RejudgeOptions): Promise<MatrixEvalReport> {
+  return rejudgeEvalDirInternal(opts);
+}
+
+function stripArchiveExtension(name: string): string {
+  return name.replace(/\.(tar\.zst|tzst|tar\.gz|tgz)$/i, "");
+}
+
+function buildUniqueTargetSlugs(targets: string[]): string[] {
+  const used = new Set<string>();
+  return targets.map((t) => {
+    const rawBase = stripArchiveExtension(path.basename(path.resolve(t)));
+    const safeBase = (rawBase || "target").replace(/[^a-zA-Z0-9._-]+/g, "_");
+    let candidate = safeBase;
+    let suffix = 2;
+    while (used.has(candidate)) {
+      candidate = `${safeBase}-${suffix}`;
+      suffix += 1;
+    }
+    used.add(candidate);
+    return candidate;
+  });
+}
+
+export function assertDistinctBenchmarkJudgeKeys(judges: JudgeTargetSpec[]): void {
+  const seen = new Set<string>();
+  for (const j of judges) {
+    const bmKey = `${j.harness}:${j.model ?? ""}`;
+    if (seen.has(bmKey)) {
+      throw new Error(
+        `Multiple judges share benchmark key "${j.harness}${j.model ? `:${j.model}` : ""}" (differing only by effort), which would collide in --benchmarks-file`,
+      );
+    }
+    seen.add(bmKey);
+  }
+}
+
+function resolveBatchItemOutDir(params: {
+  baseOutDir?: string;
+  target: string;
+  targetSlug: string;
+  judgeSlug: string;
+  isArchive: boolean;
+  totalTargets: number;
+  totalJudges: number;
+}): string | undefined {
+  if (params.baseOutDir) {
+    const root = path.resolve(params.baseOutDir);
+    if (params.totalTargets === 1 && params.totalJudges === 1) return root;
+    if (params.totalTargets === 1) return path.join(root, params.judgeSlug);
+    if (params.totalJudges === 1) return path.join(root, params.targetSlug);
+    return path.join(root, params.judgeSlug, params.targetSlug);
+  }
+  if (!params.isArchive) {
+    if (params.totalJudges === 1) return path.resolve(params.target);
+    return path.join(path.resolve(params.target), "reports", params.judgeSlug);
+  }
+  return undefined;
+}
+
+function loadEvalCaseOptionalForBenchmarks(caseDir: string): EvalCase | null {
+  try {
+    return loadEvalCase(caseDir);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Concurrently executes rejudge across one or more targets (directories or `.tar.zst`/`.tar.gz` archives)
+ * and one or more independent judges. Runs different judge harnesses in parallel, bounds per-provider
+ * concurrency via semaphores, isolates outputs so input archives stay immutable by default, and writes
+ * shared `--benchmarks-file` entries safely under a cross-process lease lock.
+ */
+export async function rejudgeBatch(opts: BatchRejudgeOptions): Promise<BatchRejudgeResult> {
+  if (opts.targets.length === 0) {
+    throw new Error("rejudgeBatch requires at least one target");
+  }
+  if (opts.judges.length === 0) {
+    throw new Error("rejudgeBatch requires at least one judge");
+  }
+  if (opts.updateArchive && opts.judges.length > 1) {
+    throw new Error("Cannot combine --update-archive with multiple judges (use --out <dir> instead)");
+  }
+  if (opts.concurrency !== undefined) {
+    validatePositiveInt(opts.concurrency, "concurrency");
+  }
+  if (opts.providerConcurrency !== undefined) {
+    validatePositiveInt(opts.providerConcurrency, "provider concurrency");
+  }
+  if (opts.benchmarksFile) {
+    assertDistinctBenchmarkJudgeKeys(opts.judges);
+  }
+
+  const dedupedTargets: string[] = [];
+  const seenTargets = new Set<string>();
+  for (const t of opts.targets) {
+    const resolved = path.resolve(t);
+    if (!seenTargets.has(resolved)) {
+      seenTargets.add(resolved);
+      dedupedTargets.push(t);
+    }
+  }
+
+  const judgeSlugs = opts.judges.map((j) => formatJudgeSlug(j));
+  if (new Set(judgeSlugs).size !== judgeSlugs.length) {
+    throw new Error("Duplicate judge slugs in batch judges list");
+  }
+
+  const adapters = opts.adapters ?? createDefaultAdapters();
+  const uniqueHarnesses = new Set<string>();
+  for (const judge of opts.judges) {
+    if (!adapters[judge.harness]) {
+      throw new Error(`Judge harness "${judge.harness}" is not registered (available: ${Object.keys(adapters).join(", ")})`);
+    }
+    uniqueHarnesses.add(judge.harness);
+  }
+  for (const harness of uniqueHarnesses) {
+    await assertJudgePreflightAuth(adapters[harness]!, harness);
+  }
+
+  const targetLimit = opts.concurrency ?? opts.providerConcurrency ?? 1;
+  const providerLimit = opts.providerConcurrency ?? opts.concurrency ?? 1;
+  const targetPoolLimit = Math.min(targetLimit, Math.max(1, dedupedTargets.length));
+  const semaphores = new Map<string, AsyncSemaphore>();
+  for (const harness of uniqueHarnesses) {
+    semaphores.set(harness, new AsyncSemaphore(providerLimit));
+  }
+
+  const targetSlugs = buildUniqueTargetSlugs(dedupedTargets);
+  const targetStates = dedupedTargets.map((rawTarget, tIdx) => {
+    const resolved = path.resolve(rawTarget);
+    const isArchive = isEvalArchivePath(resolved);
+    let extractedPromise: Promise<{ evalDir: string; cleanup: () => void } | null> | null = null;
+    let remainingJudges = opts.judges.length;
+    return {
+      target: rawTarget,
+      resolved,
+      targetSlug: targetSlugs[tIdx]!,
+      isArchive,
+      acquireWorkspace(): Promise<{ evalDir: string } | null> {
+        if (!isArchive) {
+          return Promise.resolve({ evalDir: resolved });
+        }
+        if (!extractedPromise) {
+          extractedPromise = Promise.resolve().then(() => extractEvalArchive(resolved));
+        }
+        return extractedPromise;
+      },
+      async releaseWorkspace(): Promise<void> {
+        remainingJudges -= 1;
+        if (remainingJudges <= 0 && extractedPromise) {
+          try {
+            const ext = await extractedPromise;
+            ext?.cleanup();
+          } catch {
+            // already failed during extraction
+          }
+        }
+      },
+    };
+  });
+
+  const results: BatchRejudgeItemResult[] = new Array<BatchRejudgeItemResult>(
+    dedupedTargets.length * opts.judges.length,
+  );
+  const benchmarksPath = opts.benchmarksFile ? path.resolve(opts.benchmarksFile) : undefined;
+
+  await Promise.all(
+    opts.judges.map(async (judge, jIdx) => {
+      const judgeSlug = judgeSlugs[jIdx]!;
+      const harnessSem = semaphores.get(judge.harness)!;
+      let cursor = 0;
+
+      const workers = Array.from({ length: targetPoolLimit }, async () => {
+        for (;;) {
+          const tIdx = cursor++;
+          if (tIdx >= targetStates.length) return;
+          const tState = targetStates[tIdx]!;
+          const resultIdx = tIdx * opts.judges.length + jIdx;
+          const t0 = Date.now();
+          const itemOutDir = resolveBatchItemOutDir({
+            baseOutDir: opts.outDir,
+            target: tState.resolved,
+            targetSlug: tState.targetSlug,
+            judgeSlug,
+            isArchive: tState.isArchive,
+            totalTargets: dedupedTargets.length,
+            totalJudges: opts.judges.length,
+          });
+
+          try {
+            const ws = await tState.acquireWorkspace();
+            const evalDir = ws?.evalDir ?? tState.resolved;
+            const shouldUpdateArchive = Boolean(opts.updateArchive && tState.isArchive);
+            const writeDiskReport = Boolean(itemOutDir || !tState.isArchive);
+            const report = await rejudgeEvalDirInternal({
+              evalDir,
+              outDir: itemOutDir,
+              assessmentPath: opts.assessmentPath,
+              judgeHarness: judge.harness,
+              judgeModel: judge.model,
+              effort: judge.effort,
+              concurrency: targetLimit,
+              semaphore: harnessSem,
+              adapters,
+              skipGrandJudge: opts.skipGrandJudge,
+              skipPreflight: true,
+              writeDiskReport,
+            });
+            if (shouldUpdateArchive) {
+              // Ensure the archive receives the freshly judged report even when --out diverted itemOutDir
+              writeReportFiles(evalDir, report);
+              await archiveEvalDirAsync(evalDir, { outPath: tState.resolved });
+            }
+            if (benchmarksPath) {
+              const evalCase = loadEvalCaseOptionalForBenchmarks(report.caseDir);
+              await recordBenchmarkEntriesAsync(
+                benchmarksPath,
+                buildBenchmarkEntries(report, evalCase, tState.isArchive ? tState.resolved : null),
+              );
+            }
+            results[resultIdx] = {
+              target: tState.target,
+              evalId: report.evalId,
+              judge,
+              judgeSlug,
+              outDir: itemOutDir ?? null,
+              report,
+              error: null,
+              durationMs: Date.now() - t0,
+            };
+          } catch (err) {
+            results[resultIdx] = {
+              target: tState.target,
+              evalId: null,
+              judge,
+              judgeSlug,
+              outDir: itemOutDir ?? null,
+              report: null,
+              error: err instanceof Error ? err.message : String(err),
+              durationMs: Date.now() - t0,
+            };
+          } finally {
+            await tState.releaseWorkspace();
+          }
+        }
+      });
+
+      await Promise.all(workers);
+    }),
+  );
+
+  const succeeded = results.filter((r) => r.error === null).length;
+  return {
+    totalJobs: results.length,
+    succeeded,
+    failed: results.length - succeeded,
+    items: results,
+  };
 }
