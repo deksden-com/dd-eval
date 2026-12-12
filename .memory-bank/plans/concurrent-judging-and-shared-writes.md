@@ -1,12 +1,14 @@
 ---
 summary: "План доработки конкурентности раннера dd-eval: параллельный запуск разных судей, пакетное судейство внутри одного судьи и безопасная запись в разделяемые ресурсы под локом с лизом."
 kind: plan
-status: active
+status: completed
 code:
+  - src/file-lock.ts
   - src/archive.ts
   - src/cli.ts
   - src/matrix-runner.ts
   - src/judge.ts
+  - test/file-lock.test.ts
   - test/dd-eval.test.ts
 ---
 
@@ -73,3 +75,11 @@ code:
   - Параллельный мульти-судейский запуск на одном `.tar.zst`: исходный архив побайтово не изменён, оба `report.json` разложены по `--out/<judgeSlug>/`, в `benchmarks.jsonl` записаны оба вердикта.
   - Пакетное конкурентное судейство списка архивов одним типом судьи с `--concurrency > 1` и проверка сохранения частичного прогресса при ошибке на одном элементе.
 - Обязательная проверка перед завершением: `pnpm run check` (`build`, `typecheck`, `eslint --max-warnings=0`, `vitest run`).
+
+---
+
+## 4. Итоги реализации (выполнено)
+
+- **Трек 1 (`src/file-lock.ts`, `src/archive.ts`, `src/judge.ts`):** реализованы `withFileLock` / `withFileLockSync` с атомарным созданием лока (`write+linkSync`, fallback `wx`), TTL-лизом, race-safe `.recover`-гардом и token-verified удалением; защищены `recordBenchmarkEntries`/`recordBenchmarkEntriesAsync`, `archiveEvalDir`/`archiveEvalDirAsync` и `withRepoLock`.
+- **Треки 2–3 (`src/matrix-runner.ts`, `src/cli.ts`):** добавлены `rejudgeBatch`, `--judges`, `--targets-dir`, `--out`, `--concurrency`, `--provider-concurrency` и явный `--update-archive` (архивы не мутируются по умолчанию), сохранена обратная совместимость `--benchmarks-file` (запрет коллизий effort на одном `harness:model`).
+- **Трек 4 (`test/file-lock.test.ts`, `test/dd-eval.test.ts`):** добавлены тесты межпроцессного лока (в т.ч. 8 параллельных OS-процессов на `benchmarks.jsonl`), изоляции архивов и пакетной/мульти-судейской конкурентности.

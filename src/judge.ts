@@ -10,6 +10,7 @@ import {
   type HarnessAdapter,
   type HarnessProfile,
 } from "@deksden-com/dd-flow-cli";
+import { withFileLock } from "./file-lock.js";
 import { scoreAxis } from "./scoring.js";
 import type {
   AssessmentSpec,
@@ -456,6 +457,21 @@ async function withRepoLock<T>(repoDir: string, fn: () => T | Promise<T>): Promi
   repoWorktreeLocks.set(key, gate);
   await prev;
   try {
+    const gitEntry = path.join(key, ".git");
+    if (fs.existsSync(gitEntry)) {
+      const st = fs.statSync(gitEntry);
+      if (st.isDirectory()) {
+        return await withFileLock(path.join(gitEntry, "dd-eval-worktree"), { leaseMs: 15_000 }, fn);
+      }
+      if (st.isFile()) {
+        const line = fs.readFileSync(gitEntry, "utf8").trim();
+        const match = /^gitdir:\s*(.+)$/i.exec(line);
+        if (match?.[1]) {
+          const resolvedGitDir = path.resolve(key, match[1].trim());
+          return await withFileLock(path.join(resolvedGitDir, "dd-eval-worktree"), { leaseMs: 15_000 }, fn);
+        }
+      }
+    }
     return await fn();
   } finally {
     if (repoWorktreeLocks.get(key) === gate) {

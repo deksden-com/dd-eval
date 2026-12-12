@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -7,9 +8,16 @@ import { MockHarnessAdapter } from "@deksden-com/dd-flow-cli";
 import { afterEach, describe, expect, it } from "vitest";
 import { archiveEvalDir, buildBenchmarkEntries, extractEvalArchive, recordBenchmarkEntries } from "../src/archive.js";
 import { loadCaseCatalog, loadEvalCase, parseMatrixSpec, resolveHitlAnswer } from "../src/case-loader.js";
-import { parseFlags } from "../src/cli.js";
+import { parseFlags, resolveRejudgeTargets, validateCommandFlags } from "../src/cli.js";
 import { collectStageEvidence, extractJsonObject, runGrandJudge } from "../src/judge.js";
-import { rejudgeMatrixEval, runMatrixEval } from "../src/matrix-runner.js";
+import {
+  formatJudgeSlug,
+  parseJudgeSpec,
+  parseJudgesSpec,
+  rejudgeBatch,
+  rejudgeMatrixEval,
+  runMatrixEval,
+} from "../src/matrix-runner.js";
 import { renderMarkdownReport } from "../src/report.js";
 import { aggregateRunUsage, rankCells, scoreAxis } from "../src/scoring.js";
 
@@ -797,5 +805,310 @@ scopes:
     expect(l4Case.assessment.scopes.specify).toBeDefined();
     expect(l4Case.assessment.scopes.plan).toBeDefined();
     expect(l4Case.assessment.scopes.code).toBeDefined();
+  }, 60_000);
+
+  it("supports multi-judge parallel rejudge, bounded batch concurrency, immutable archives, and flag validation", async () => {
+    const tmpBase = makeTmp("dd-eval-batch-");
+    const evalDir1 = path.join(tmpBase, "eval-1");
+    const caseDir = path.join(tmpBase, "case");
+    const repoInfo = initTinyRepo({ "app.txt": "base\n" });
+
+    fs.mkdirSync(caseDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(caseDir, "case.yaml"),
+      `id: batch-case
+title: Batch Rejudge Case
+tier: L2
+complexity: 2
+repo: ${repoInfo.dir}
+base_ref: ${repoInfo.head}
+flow: sdlc-free
+stop_after_stage: code
+checks:
+  - name: ok
+    command: "node -e 'process.exit(0)'"
+`,
+    );
+    fs.writeFileSync(path.join(caseDir, "task.md"), "Add batch.txt");
+    fs.writeFileSync(
+      path.join(caseDir, "assessment.yaml"),
+      `case_id: batch-case
+scopes:
+  code:
+    outcome:
+      - id: corr
+        weight: 1
+        essential: true
+    flow:
+      - id: wave
+        weight: 1
+        essential: true
+    golden:
+      required_outcomes:
+        - id: G-CODE
+          statement: "Creates batch.txt"
+`,
+    );
+
+    const makeSavedState = (evalId: string, dir: string): void => {
+      const cellRoot = path.join(dir, "cells", "codex");
+      const flowHome = path.join(cellRoot, "flow-home");
+      fs.mkdirSync(path.join(flowHome, "runs", `run_${evalId}`), { recursive: true });
+      fs.writeFileSync(
+        path.join(cellRoot, "diff.patch"),
+        "diff --git a/batch.txt b/batch.txt\n--- /dev/null\n+++ b/batch.txt\n@@ -0,0 +1 @@\n+hello\n",
+      );
+      fs.writeFileSync(
+        path.join(dir, "eval-state.json"),
+        JSON.stringify(
+          {
+            version: 1,
+            evalId,
+            caseId: "batch-case",
+            caseDir,
+            caseTier: "L2",
+            caseComplexity: 2,
+            caseFlow: "sdlc-free",
+            expectedCheckCount: 1,
+            taskPrompt: "Add batch.txt",
+            createdAt: new Date().toISOString(),
+            artifacts: [
+              {
+                cell: { id: "codex", label: "codex", harness: "codex", flow: "sdlc-free" },
+                runId: `run_${evalId}`,
+                runHomeDir: flowHome,
+                repoCheckoutDir: path.join(cellRoot, "repo"),
+                repoSource: repoInfo.dir,
+                baseCommit: repoInfo.head,
+                headCommit: repoInfo.head,
+                diffPatchPath: path.join(cellRoot, "diff.patch"),
+                checks: [{ name: "ok", command: "node -e 'process.exit(0)'", ok: true, exitCode: 0, durationMs: 5, outputTail: "" }],
+                flowMetrics: {
+                  runStatus: "completed",
+                  durationMs: 1000,
+                  totalWorks: 4,
+                  completedWorks: 4,
+                  failedWorks: 0,
+                  repairRounds: 0,
+                  hitlTurns: 0,
+                  stagesVisited: ["code"],
+                  usage: { totalTokens: 500, inputTokens: 400, cacheReadTokens: 100, outputTokens: 100, cacheHitRate: 0.25 },
+                },
+              },
+            ],
+          },
+          null,
+          2,
+        ),
+      );
+    };
+
+    makeSavedState("eval_batch_1", evalDir1);
+    const evalDir2 = path.join(tmpBase, "eval-2");
+    makeSavedState("eval_batch_2", evalDir2);
+    const evalDir3 = path.join(tmpBase, "eval-3");
+    makeSavedState("eval_batch_3", evalDir3);
+
+    const archDir = path.join(tmpBase, "archives");
+    const arch1 = archiveEvalDir(evalDir1, { outDir: archDir }).archivePath;
+    const arch2 = archiveEvalDir(evalDir2, { outDir: archDir }).archivePath;
+    const arch3 = archiveEvalDir(evalDir3, { outDir: archDir }).archivePath;
+    const brokenDir = path.join(tmpBase, "broken-eval");
+    fs.mkdirSync(brokenDir, { recursive: true });
+
+    const shaBefore = crypto.createHash("sha256").update(fs.readFileSync(arch1)).digest("hex");
+
+    // 1. Multi-judge parallel fan-out against a single immutable .tar.zst
+    let crossInFlight = 0;
+    let crossMaxInFlight = 0;
+    const mkParallelJudge = (name: string, score: number) =>
+      new MockHarnessAdapter(
+        async () => {
+          crossInFlight += 1;
+          crossMaxInFlight = Math.max(crossMaxInFlight, crossInFlight);
+          await new Promise((r) => setTimeout(r, 40));
+          crossInFlight -= 1;
+          return {
+            output: JSON.stringify({
+              summary: `Judged by ${name}`,
+              outcome_scores: [{ id: "corr", score, evidence: ["ok"], rationale: "ok" }],
+              flow_scores: [{ id: "wave", score, evidence: ["ok"], rationale: "ok" }],
+              golden_coverage: [{ id: "G-CODE", status: "met", evidence: "ok" }],
+              critical_defects: [],
+            }),
+          };
+        },
+        { name },
+      );
+
+    const judges = parseJudgesSpec("claude,codex:mock-sol@xhigh");
+    expect(judges.map(formatJudgeSlug)).toEqual(["claude", "codex_mock-sol_xhigh"]);
+
+    const fanoutOut = path.join(tmpBase, "fanout-out");
+    const bmPath = path.join(tmpBase, "benchmarks.jsonl");
+    const fanoutRes = await rejudgeBatch({
+      targets: [arch1],
+      judges,
+      outDir: fanoutOut,
+      benchmarksFile: bmPath,
+      skipGrandJudge: true,
+      adapters: {
+        claude: mkParallelJudge("claude", 8.5),
+        codex: mkParallelJudge("codex", 9.5),
+      },
+    });
+
+    expect(fanoutRes.totalJobs).toBe(2);
+    expect(fanoutRes.succeeded).toBe(2);
+    expect(fanoutRes.failed).toBe(0);
+    expect(crossMaxInFlight).toBeGreaterThanOrEqual(2);
+    expect(crypto.createHash("sha256").update(fs.readFileSync(arch1)).digest("hex")).toBe(shaBefore);
+    expect(fs.existsSync(path.join(fanoutOut, "claude", "report.json"))).toBe(true);
+    expect(fs.existsSync(path.join(fanoutOut, "codex_mock-sol_xhigh", "report.json"))).toBe(true);
+
+    const bmRows = fs
+      .readFileSync(bmPath, "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as { judge: string; evalId: string });
+    expect(bmRows.map((r) => r.judge).sort()).toEqual(["claude", "codex:mock-sol"]);
+
+    // 2. Single-judge concurrent batch over 3 archives + 1 broken dir (concurrency: 2)
+    let batchInFlight = 0;
+    let batchMaxInFlight = 0;
+    const claudeBatchMock = new MockHarnessAdapter(
+      async () => {
+        batchInFlight += 1;
+        batchMaxInFlight = Math.max(batchMaxInFlight, batchInFlight);
+        await new Promise((r) => setTimeout(r, 35));
+        batchInFlight -= 1;
+        return {
+          output: JSON.stringify({
+            summary: "Batch judge ok",
+            outcome_scores: [{ id: "corr", score: 9.0, evidence: ["ok"], rationale: "ok" }],
+            flow_scores: [{ id: "wave", score: 9.0, evidence: ["ok"], rationale: "ok" }],
+            golden_coverage: [{ id: "G-CODE", status: "met", evidence: "ok" }],
+            critical_defects: [],
+          }),
+        };
+      },
+      { name: "claude" },
+    );
+
+    const batchOut = path.join(tmpBase, "batch-out");
+    const batchBm = path.join(tmpBase, "batch-benchmarks.jsonl");
+    const batchRes = await rejudgeBatch({
+      targets: [arch1, arch2, arch3, brokenDir],
+      judges: [parseJudgeSpec("claude")],
+      outDir: batchOut,
+      benchmarksFile: batchBm,
+      concurrency: 2,
+      skipGrandJudge: true,
+      adapters: { claude: claudeBatchMock },
+    });
+
+    expect(batchRes.totalJobs).toBe(4);
+    expect(batchRes.succeeded).toBe(3);
+    expect(batchRes.failed).toBe(1);
+    expect(batchMaxInFlight).toBe(2);
+    expect(batchRes.items[3]!.error).toMatch(/Missing eval-state\.json/);
+    const batchRows = fs
+      .readFileSync(batchBm, "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as { evalId: string });
+    expect(batchRows.map((r) => r.evalId).sort()).toEqual(["eval_batch_1", "eval_batch_2", "eval_batch_3"]);
+
+    // 3. Target resolution & validation checks
+    expect(resolveRejudgeTargets([arch1], archDir)).toEqual([
+      path.resolve(arch1),
+      path.resolve(arch2),
+      path.resolve(arch3),
+    ]);
+    await expect(
+      rejudgeBatch({
+        targets: [arch1],
+        judges,
+        updateArchive: true,
+        adapters: { claude: claudeBatchMock, codex: mkParallelJudge("codex", 9) },
+      }),
+    ).rejects.toThrow(/--update-archive/);
+    expect(() => parseJudgesSpec("claude,claude")).toThrow(/Duplicate judge spec/);
+    expect(() => parseJudgeSpec("claude@bogus")).toThrow(/Invalid judge effort/);
+    expect(() => parseFlags(["run", "--judges", "claude,codex", "--targets-dir", archDir, "--update-archive"])).not.toThrow();
+
+    // 4. --update-archive + --out updates BOTH --out AND repacks the archive with the new report
+    const updOutDir = path.join(tmpBase, "upd-out");
+    const updRes = await rejudgeBatch({
+      targets: [arch1],
+      judges: [parseJudgeSpec("codex:repack-check@high")],
+      outDir: updOutDir,
+      updateArchive: true,
+      skipGrandJudge: true,
+      adapters: { codex: mkParallelJudge("codex", 7.5) },
+    });
+    expect(updRes.succeeded).toBe(1);
+    expect(fs.existsSync(path.join(updOutDir, "report.json"))).toBe(true);
+    const reUnpacked = extractEvalArchive(arch1);
+    try {
+      const archivedReport = JSON.parse(fs.readFileSync(path.join(reUnpacked.evalDir, "report.json"), "utf8")) as {
+        judgeHarness: string;
+        judgeModel: string;
+      };
+      expect(archivedReport.judgeHarness).toBe("codex");
+      expect(archivedReport.judgeModel).toBe("repack-check");
+    } finally {
+      reUnpacked.cleanup();
+    }
+
+    // 5. --provider-concurrency=1 strictly serializes shared-harness --judges even with --concurrency=3
+    let sharedInFlight = 0;
+    let sharedMaxInFlight = 0;
+    const sharedHarnessMock = new MockHarnessAdapter(
+      async () => {
+        sharedInFlight += 1;
+        sharedMaxInFlight = Math.max(sharedMaxInFlight, sharedInFlight);
+        await new Promise((r) => setTimeout(r, 25));
+        sharedInFlight -= 1;
+        return {
+          output: JSON.stringify({
+            summary: "Shared cap ok",
+            outcome_scores: [{ id: "corr", score: 9.0, evidence: ["ok"], rationale: "ok" }],
+            flow_scores: [{ id: "wave", score: 9.0, evidence: ["ok"], rationale: "ok" }],
+            golden_coverage: [{ id: "G-CODE", status: "met", evidence: "ok" }],
+            critical_defects: [],
+          }),
+        };
+      },
+      { name: "claude" },
+    );
+    const sharedOutDir = path.join(tmpBase, "shared-cap-out");
+    const sharedRes = await rejudgeBatch({
+      targets: [arch1, arch2],
+      judges: parseJudgesSpec("claude:m1,claude:m2"),
+      outDir: sharedOutDir,
+      concurrency: 3,
+      providerConcurrency: 1,
+      skipGrandJudge: true,
+      adapters: { claude: sharedHarnessMock },
+    });
+    expect(sharedRes.succeeded).toBe(4);
+    expect(sharedMaxInFlight).toBe(1);
+
+    // 6. Benchmark key collision across same (harness,model) with different efforts rejected when benchmarksFile set
+    await expect(
+      rejudgeBatch({
+        targets: [arch1],
+        judges: parseJudgesSpec("claude@low,claude@xhigh"),
+        benchmarksFile: bmPath,
+        adapters: { claude: sharedHarnessMock },
+      }),
+    ).rejects.toThrow(/collide in --benchmarks-file/);
+
+    // 7. Disjoint command flag validation rejects mismatched flags and --unknown=val
+    expect(() => validateCommandFlags("rejudge", parseFlags(["rejudge", arch1, "--judge-concurrency", "2"]).flags)).toThrow(
+      /--judge-concurrency is not supported for command "rejudge"/,
+    );
+    expect(() => parseFlags(["rejudge", arch1, "--bogus=1"])).toThrow(/Unknown flag: --bogus/);
   }, 60_000);
 });

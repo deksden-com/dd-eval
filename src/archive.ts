@@ -1,7 +1,9 @@
 import { execFileSync, spawnSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { withFileLock, withFileLockSync } from "./file-lock.js";
 import type { EvalCase, MatrixEvalReport } from "./types.js";
 
 export interface ArchiveResult {
@@ -78,14 +80,16 @@ function resolveEvalId(evalDir: string): string {
   return path.basename(evalDir);
 }
 
-/**
- * Compresses an eval run directory (report.*, eval-state.json, coordinator.sqlite, runs/**, diff.patch, result.bundle)
- * while excluding disposable `cells/<id>/repo` checkouts (~99% of size). Defaults to `zstd -19` (`.tar.zst`).
- */
-export function archiveEvalDir(
+function prepareArchiveStage(
   evalDirInput: string,
-  opts?: { outPath?: string; outDir?: string; pruneRepos?: boolean },
-): ArchiveResult {
+  opts?: { outPath?: string; outDir?: string },
+): {
+  evalDir: string;
+  archivePath: string;
+  codec: "zstd" | "gzip";
+  destTmp: string;
+  cleanupStage: () => void;
+} {
   const evalDir = path.resolve(evalDirInput);
   if (!fs.existsSync(evalDir) || !fs.statSync(evalDir).isDirectory()) {
     throw new Error(`Eval directory not found: ${evalDir}`);
@@ -102,7 +106,10 @@ export function archiveEvalDir(
 
   const tmpStage = fs.mkdtempSync(path.join(os.tmpdir(), "dd-eval-pack-"));
   const tmpTar = path.join(tmpStage, "archive.tar");
-  const destTmp = path.join(archiveDir, `.${path.basename(archivePath)}.tmp-${process.pid}-${Date.now()}`);
+  const destTmp = path.join(
+    archiveDir,
+    `.${path.basename(archivePath)}.tmp-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`,
+  );
   try {
     execFileSync(
       "tar",
@@ -145,18 +152,37 @@ export function archiveEvalDir(
     if (!tmpStat.isFile() || tmpStat.size === 0) {
       throw new Error(`Created archive is empty: ${destTmp}`);
     }
-    fs.renameSync(destTmp, archivePath);
-  } finally {
+  } catch (err) {
     fs.rmSync(tmpStage, { recursive: true, force: true });
     if (fs.existsSync(destTmp)) {
       fs.rmSync(destTmp, { force: true });
     }
+    throw err;
   }
 
-  const stat = fs.statSync(archivePath);
+  return {
+    evalDir,
+    archivePath,
+    codec,
+    destTmp,
+    cleanupStage: () => {
+      fs.rmSync(tmpStage, { recursive: true, force: true });
+      if (fs.existsSync(destTmp)) {
+        fs.rmSync(destTmp, { force: true });
+      }
+    },
+  };
+}
 
+function finalizeArchivePrune(
+  evalDir: string,
+  archivePath: string,
+  codec: ArchiveResult["codec"],
+  pruneRepos?: boolean,
+): ArchiveResult {
+  const stat = fs.statSync(archivePath);
   const prunedRepos: string[] = [];
-  if (opts?.pruneRepos) {
+  if (pruneRepos) {
     const cellsDir = path.join(evalDir, "cells");
     if (fs.existsSync(cellsDir)) {
       for (const entry of fs.readdirSync(cellsDir, { withFileTypes: true })) {
@@ -169,8 +195,42 @@ export function archiveEvalDir(
       }
     }
   }
-
   return { archivePath, codec, sizeBytes: stat.size, prunedRepos };
+}
+
+/**
+ * Compresses an eval run directory (report.*, eval-state.json, coordinator.sqlite, runs/**, diff.patch, result.bundle)
+ * while excluding disposable `cells/<id>/repo` checkouts (~99% of size). Defaults to `zstd -19` (`.tar.zst`).
+ */
+export function archiveEvalDir(
+  evalDirInput: string,
+  opts?: { outPath?: string; outDir?: string; pruneRepos?: boolean },
+): ArchiveResult {
+  const staged = prepareArchiveStage(evalDirInput, opts);
+  try {
+    withFileLockSync(staged.archivePath, { leaseMs: 60_000 }, () => {
+      fs.renameSync(staged.destTmp, staged.archivePath);
+    });
+  } finally {
+    staged.cleanupStage();
+  }
+  return finalizeArchivePrune(staged.evalDir, staged.archivePath, staged.codec, opts?.pruneRepos);
+}
+
+/** Async variant of `archiveEvalDir` that waits for any lock without blocking the Node event loop. */
+export async function archiveEvalDirAsync(
+  evalDirInput: string,
+  opts?: { outPath?: string; outDir?: string; pruneRepos?: boolean },
+): Promise<ArchiveResult> {
+  const staged = prepareArchiveStage(evalDirInput, opts);
+  try {
+    await withFileLock(staged.archivePath, { leaseMs: 60_000 }, () => {
+      fs.renameSync(staged.destTmp, staged.archivePath);
+    });
+  } finally {
+    staged.cleanupStage();
+  }
+  return finalizeArchivePrune(staged.evalDir, staged.archivePath, staged.codec, opts?.pruneRepos);
 }
 
 export function extractEvalArchive(archivePathInput: string): {
@@ -257,11 +317,8 @@ export function buildBenchmarkEntries(
   });
 }
 
-/** Upserts benchmark rows keyed by `(evalId, cellId, judge)` into a JSONL ledger atomically. */
-export function recordBenchmarkEntries(benchmarksPath: string, entries: BenchmarkEntry[]): void {
-  const abs = path.resolve(benchmarksPath);
+function upsertBenchmarkEntriesUnsafe(abs: string, entries: BenchmarkEntry[]): void {
   const dir = path.dirname(abs);
-  fs.mkdirSync(dir, { recursive: true });
   const existing: BenchmarkEntry[] = [];
   if (fs.existsSync(abs)) {
     const lines = fs.readFileSync(abs, "utf8").split("\n");
@@ -279,7 +336,10 @@ export function recordBenchmarkEntries(benchmarksPath: string, entries: Benchmar
   const entryKey = (e: BenchmarkEntry): string => `${e.evalId}::${e.cellId}::${e.judge}`;
   const incomingKeys = new Set(entries.map(entryKey));
   const merged = [...existing.filter((e) => !incomingKeys.has(entryKey(e))), ...entries];
-  const tmpFile = path.join(dir, `.${path.basename(abs)}.tmp-${process.pid}-${Date.now()}`);
+  const tmpFile = path.join(
+    dir,
+    `.${path.basename(abs)}.tmp-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`,
+  );
   try {
     fs.writeFileSync(tmpFile, merged.map((e) => JSON.stringify(e)).join("\n") + "\n", "utf8");
     fs.renameSync(tmpFile, abs);
@@ -288,4 +348,18 @@ export function recordBenchmarkEntries(benchmarksPath: string, entries: Benchmar
       fs.rmSync(tmpFile, { force: true });
     }
   }
+}
+
+/** Upserts benchmark rows keyed by `(evalId, cellId, judge)` into a JSONL ledger atomically under a lease lock. */
+export function recordBenchmarkEntries(benchmarksPath: string, entries: BenchmarkEntry[]): void {
+  const abs = path.resolve(benchmarksPath);
+  fs.mkdirSync(path.dirname(abs), { recursive: true });
+  withFileLockSync(abs, undefined, () => upsertBenchmarkEntriesUnsafe(abs, entries));
+}
+
+/** Async variant of `recordBenchmarkEntries` that yields to the event loop while waiting on lock contention. */
+export async function recordBenchmarkEntriesAsync(benchmarksPath: string, entries: BenchmarkEntry[]): Promise<void> {
+  const abs = path.resolve(benchmarksPath);
+  fs.mkdirSync(path.dirname(abs), { recursive: true });
+  await withFileLock(abs, undefined, () => upsertBenchmarkEntriesUnsafe(abs, entries));
 }
