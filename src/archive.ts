@@ -257,7 +257,7 @@ export function buildBenchmarkEntries(
   });
 }
 
-/** Upserts benchmark rows keyed by `(evalId, cellId)` into a JSONL ledger atomically. */
+/** Upserts benchmark rows keyed by `(evalId, cellId, judge)` into a JSONL ledger atomically. */
 export function recordBenchmarkEntries(benchmarksPath: string, entries: BenchmarkEntry[]): void {
   const abs = path.resolve(benchmarksPath);
   const dir = path.dirname(abs);
@@ -276,8 +276,9 @@ export function recordBenchmarkEntries(benchmarksPath: string, entries: Benchmar
       }
     }
   }
-  const incomingKeys = new Set(entries.map((e) => `${e.evalId}::${e.cellId}`));
-  const merged = [...existing.filter((e) => !incomingKeys.has(`${e.evalId}::${e.cellId}`)), ...entries];
+  const entryKey = (e: BenchmarkEntry): string => `${e.evalId}::${e.cellId}::${e.judge}`;
+  const incomingKeys = new Set(entries.map(entryKey));
+  const merged = [...existing.filter((e) => !incomingKeys.has(entryKey(e))), ...entries];
   const tmpFile = path.join(dir, `.${path.basename(abs)}.tmp-${process.pid}-${Date.now()}`);
   try {
     fs.writeFileSync(tmpFile, merged.map((e) => JSON.stringify(e)).join("\n") + "\n", "utf8");

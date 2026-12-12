@@ -99,5 +99,91 @@
         "prime": { "mode": "shared-fork", "effort": "low" }
       }
     }
+  },
+  "agy-neon-only": {
+    "harness": "agy",
+    "model": "gemini-4-neon-high",
+    "runtimeEnvMode": "inherit",
+    "stages": {
+      "plan-review": {
+        "model": "gemini-4-neon-high",
+        "prime": { "mode": "per-work-reuse", "model": "gemini-4-hydrogen-low" }
+      },
+      "code-review": {
+        "model": "gemini-4-neon-high",
+        "prime": { "mode": "per-work-reuse", "model": "gemini-4-hydrogen-low" }
+      },
+      "code": {
+        "model": "gemini-4-neon-high",
+        "prime": { "mode": "per-work-reuse", "model": "gemini-4-hydrogen-low" }
+      }
+    }
+  },
+  "codex-sol-only": {
+    "harness": "codex",
+    "model": "gpt-6.2-sol",
+    "effort": "xhigh",
+    "runtimeEnvMode": "inherit",
+    "stages": {
+      "plan-review": {
+        "model": "gpt-6.2-sol",
+        "prime": { "mode": "shared-fork", "effort": "low" }
+      },
+      "code-review": {
+        "model": "gpt-6.2-sol",
+        "prime": { "mode": "shared-fork", "effort": "low" }
+      },
+      "code": {
+        "model": "gpt-6.2-sol",
+        "effort": "high",
+        "prime": { "mode": "shared-fork", "effort": "low" }
+      }
+    }
+  },
+  "codex-astra-xhigh": {
+    "harness": "codex",
+    "model": "gpt-6.2-astra",
+    "effort": "xhigh",
+    "runtimeEnvMode": "inherit",
+    "stages": {
+      "plan-review": {
+        "model": "gpt-6.2-astra",
+        "effort": "xhigh",
+        "prime": { "mode": "shared-fork", "effort": "low" }
+      },
+      "code-review": {
+        "model": "gpt-6.2-astra",
+        "effort": "xhigh",
+        "prime": { "mode": "shared-fork", "effort": "low" }
+      },
+      "code": {
+        "model": "gpt-6.2-astra",
+        "effort": "xhigh",
+        "prime": { "mode": "shared-fork", "effort": "low" }
+      }
+    }
+  },
+  "codex-astra-63-high": {
+    "harness": "codex",
+    "model": "gpt-6.3-astra",
+    "effort": "high",
+    "runtimeEnvMode": "inherit",
+    "stages": {
+      "plan-review": {
+        "model": "gpt-6.3-astra",
+        "effort": "high",
+        "prime": { "mode": "shared-fork", "effort": "low" }
+      },
+      "code-review": {
+        "model": "gpt-6.3-astra",
+        "effort": "high",
+        "prime": { "mode": "shared-fork", "effort": "low" }
+      },
+      "code": {
+        "model": "gpt-6.3-astra",
+        "effort": "high",
+        "prime": { "mode": "shared-fork", "effort": "low" }
+      }
+    }
   }
 }

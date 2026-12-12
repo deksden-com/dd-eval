@@ -17,7 +17,7 @@
     "build": "tsc -p tsconfig.json && chmod +x dist/cli.js",
     "typecheck": "tsc --noEmit",
     "lint": "eslint src test --max-warnings=0",
-    "test": "vitest run",
+    "test": "vitest run --dir test",
     "check": "pnpm run build && pnpm run typecheck && pnpm run lint && pnpm run test"
   },
   "dependencies": {

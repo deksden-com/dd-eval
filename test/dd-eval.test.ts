@@ -7,7 +7,8 @@ import { MockHarnessAdapter } from "@deksden-com/dd-flow-cli";
 import { afterEach, describe, expect, it } from "vitest";
 import { archiveEvalDir, buildBenchmarkEntries, extractEvalArchive, recordBenchmarkEntries } from "../src/archive.js";
 import { loadCaseCatalog, loadEvalCase, parseMatrixSpec, resolveHitlAnswer } from "../src/case-loader.js";
-import { collectStageEvidence, extractJsonObject } from "../src/judge.js";
+import { parseFlags } from "../src/cli.js";
+import { collectStageEvidence, extractJsonObject, runGrandJudge } from "../src/judge.js";
 import { rejudgeMatrixEval, runMatrixEval } from "../src/matrix-runner.js";
 import { renderMarkdownReport } from "../src/report.js";
 import { aggregateRunUsage, rankCells, scoreAxis } from "../src/scoring.js";
@@ -304,7 +305,63 @@ scopes:
       adapters: { judge: judgeMock },
     });
     expect(movedRejudge.ranking[0]!.cellId).toBe("alpha");
-  }, 20_000);
+    // Concurrent rejudge runs stage judgments in parallel with safe worktree locking & deterministic output + judgment key order
+    const parsedCli = parseFlags(["run", "cases/x", "--matrix", "a,b", "--judge-concurrency", "4", "--concurrency", "2"]);
+    expect(parsedCli.flags["judge-concurrency"]).toBe("4");
+    expect(parsedCli.flags.concurrency).toBe("2");
+
+    let activeJudges = 0;
+    let maxConcurrentJudges = 0;
+    const concurrentJudge = new MockHarnessAdapter(async (req) => {
+      if (req.prompt.includes("Grand Judge")) return { output: "Winner" };
+      activeJudges += 1;
+      maxConcurrentJudges = Math.max(maxConcurrentJudges, activeJudges);
+      try {
+        const isSpec = req.prompt.includes("for stage `specify`");
+        // Delay `specify` longer than `plan` to prove Object.keys(judgments) stays ["specify", "plan"]
+        await new Promise((r) => setTimeout(r, isSpec ? 60 : 10));
+        const isAlpha = req.prompt.includes("Spec (alpha)") || req.prompt.includes("Plan (alpha)");
+        const score = isAlpha ? 9.2 : 7.0;
+        const payload = isSpec
+          ? {
+              summary: "concurrent spec",
+              outcome_scores: [
+                { id: "gaps", score, evidence: ["shared/specify/spec.md"], rationale: "ok", attribution: "none" },
+                { id: "obligations", score, evidence: ["shared/specify/spec.md"], rationale: "ok", attribution: "none" },
+              ],
+              flow_scores: [{ id: "hitl", score: isAlpha ? 9.5 : 5.0, evidence: ["e"], rationale: "ok", attribution: "none" }],
+            }
+          : {
+              summary: "concurrent plan",
+              outcome_scores: [{ id: "dag", score, evidence: ["shared/plan/plan.json"], rationale: "ok", attribution: "none" }],
+              flow_scores: [{ id: "integrity", score: 9.0, evidence: ["e"], rationale: "ok", attribution: "none" }],
+            };
+        return { output: JSON.stringify(payload) };
+      } finally {
+        activeJudges -= 1;
+      }
+    }, { name: "conc-judge" });
+    const concRejudge = await rejudgeMatrixEval({
+      evalDir: movedDir,
+      judgeHarness: "conc-judge",
+      concurrency: 3,
+      adapters: { "conc-judge": concurrentJudge },
+    });
+    expect(maxConcurrentJudges).toBeGreaterThanOrEqual(2);
+    expect(concRejudge.cells.map((c) => c.cell.id)).toEqual(movedRejudge.cells.map((c) => c.cell.id));
+    expect(Object.keys(concRejudge.cells[0]!.judgments)).toEqual(["specify", "plan"]);
+    expect(concRejudge.ranking[0]!.cellId).toBe("alpha");
+    for (const badConc of [0, 1.5]) {
+      await expect(
+        rejudgeMatrixEval({
+          evalDir: movedDir,
+          judgeHarness: "conc-judge",
+          concurrency: badConc,
+          adapters: { "conc-judge": concurrentJudge },
+        }),
+      ).rejects.toThrow(RangeError);
+    }
+  }, 40_000);
 
   it("handles review edge cases: matrix ID dedup, brace/backtick JSON extraction, crashed cell ranking, bad concurrency, and judge resilience", async () => {
     // 1. Matrix ID collision dedup ("codex,codex_2,codex")
@@ -412,7 +469,7 @@ scopes:
       }),
     ).rejects.toThrow(/preflight failed: missing test token/);
     expect(fs.readFileSync(path.join(outDir, "report.json"), "utf8")).toBe(existingReport);
-  }, 20_000);
+  }, 40_000);
 
   it("supports L1-L4 catalog, profile:<name>@<flow> routing, investigative judge worktree isolation, and .tar.zst archive + rejudge", async () => {
     // 1. Catalog loads all existing cases with tier ordering L1 -> L2 -> L3 -> L4
@@ -532,7 +589,9 @@ scopes:
     let judgeObservedFeatureTxt = false;
     let judgePromptHadReadTools = false;
     let judgeExtraArgs: string[] | undefined;
+    const judgeEfforts: Array<string | undefined> = [];
     const judgeMock = new MockHarnessAdapter((req) => {
+      judgeEfforts.push(req.effort);
       if (req.prompt.includes("Grand Judge")) return { output: "Winner" };
       judgeExtraArgs = req.profile?.extraArgs;
       judgePromptHadReadTools = req.prompt.includes("read-only inspection tools") && req.prompt.includes("Evidence Manifest");
@@ -558,6 +617,7 @@ scopes:
       outDir,
       libraryDir: LIBRARY_DIR,
       judgeHarness: "claude",
+      effort: "low",
       profiles: {
         "test-prof": {
           name: "test-prof",
@@ -572,6 +632,7 @@ scopes:
     const art = report.cells[0]!;
     expect(art.error).toBeUndefined();
     expect(art.flowMetrics.runStatus).toBe("completed");
+    expect(judgeEfforts).toEqual([undefined]);
     expect(judgePromptHadReadTools).toBe(true);
     expect(judgeObservedFeatureTxt).toBe(true);
     // Prompt-only restriction: claude judge gets --add-dir for evidence access, NO --disallowedTools
@@ -590,18 +651,98 @@ scopes:
     expect(arch.sizeBytes).toBeGreaterThan(0);
 
     judgeObservedFeatureTxt = false;
+    judgeEfforts.length = 0;
     const unpacked = extractEvalArchive(archPath);
+    let rejudgedReport!: typeof report;
     try {
       const rejudged = await rejudgeMatrixEval({
         evalDir: unpacked.evalDir,
         judgeHarness: "claude",
+        effort: "xhigh",
         adapters: { claude: judgeMock },
       });
+      rejudgedReport = rejudged;
       expect(judgeObservedFeatureTxt).toBe(true);
+      expect(judgeEfforts).toEqual(["xhigh"]);
       expect(rejudged.cells[0]!.combinedScore).toBe(report.cells[0]!.combinedScore);
     } finally {
       unpacked.cleanup();
     }
+
+    // agy judge gets --add-dir AND valid --json-schema extraArgs without --disallowedTools
+    let agyExtraArgs: string[] | undefined;
+    let agyGrandProfile: unknown = "unset";
+    const agyJudgeMock = new MockHarnessAdapter((req) => {
+      if (req.prompt.includes("Grand Judge")) {
+        agyGrandProfile = req.profile;
+        return { output: "Winner" };
+      }
+      agyExtraArgs = req.profile?.extraArgs;
+      return {
+        output: JSON.stringify({
+          summary: "Schema-enforced agy judgment",
+          outcome_scores: [{ id: "corr", score: 9.0, evidence: ["feature.txt"], rationale: "ok", attribution: "none" }],
+          flow_scores: [{ id: "wave", score: 9.0, evidence: ["ok"], rationale: "ok", attribution: "none" }],
+          golden_coverage: [{ id: "G-CODE", status: "met", evidence: "feature.txt" }],
+          critical_defects: [{ severity: "medium", attribution: "worker", message: "minor test nit" }],
+        }),
+      };
+    }, { name: "agy" });
+    const unpackedAgy = extractEvalArchive(archPath);
+    try {
+      const agyRep = await rejudgeMatrixEval({
+        evalDir: unpackedAgy.evalDir,
+        judgeHarness: "agy",
+        adapters: { agy: agyJudgeMock },
+        skipGrandJudge: true,
+      });
+      expect(agyRep.cells[0]!.combinedScore).toBe(report.cells[0]!.combinedScore);
+      expect(agyRep.cells[0]!.judgments.code!.criticalDefects[0]?.attribution).toBe("worker");
+      expect(agyExtraArgs).toBeDefined();
+      expect(agyExtraArgs).toContain("--add-dir");
+      expect(agyExtraArgs).not.toContain("--disallowedTools");
+      const schemaIdx = agyExtraArgs!.indexOf("--json-schema");
+      expect(schemaIdx).toBeGreaterThanOrEqual(0);
+      const schemaObj = JSON.parse(agyExtraArgs![schemaIdx + 1]!) as {
+        required?: string[];
+        additionalProperties?: boolean;
+        properties?: {
+          outcome_scores?: { items?: { properties?: { score?: { minimum?: number; maximum?: number } } } };
+          flow_scores?: { items?: { properties?: { score?: { minimum?: number; maximum?: number } } } };
+          critical_defects?: { items?: { properties?: { attribution?: { enum?: string[] } } } };
+        };
+      };
+      expect(schemaObj.required).toEqual(["summary", "outcome_scores", "flow_scores", "golden_coverage", "critical_defects"]);
+      expect(schemaObj.additionalProperties).toBe(false);
+      expect(schemaObj.properties?.outcome_scores?.items?.properties?.score).toMatchObject({ minimum: 0, maximum: 10 });
+      expect(schemaObj.properties?.flow_scores?.items?.properties?.score).toMatchObject({ minimum: 0, maximum: 10 });
+      expect(schemaObj.properties?.critical_defects?.items?.properties?.attribution?.enum).toEqual([
+        "none",
+        "planner",
+        "flow_projection",
+        "worker",
+      ]);
+      const grandRes = await runGrandJudge({
+        adapter: agyJudgeMock,
+        caseId: report.caseId,
+        cells: [agyRep.cells[0]!, agyRep.cells[0]!],
+      });
+      expect(grandRes).toBe("Winner");
+      expect(agyGrandProfile).toBeUndefined();
+    } finally {
+      unpackedAgy.cleanup();
+    }
+
+    // runGrandJudge forwards explicit effort on multi-cell runs
+    judgeEfforts.length = 0;
+    const grandSummary = await runGrandJudge({
+      adapter: judgeMock,
+      effort: "xhigh",
+      caseId: report.caseId,
+      cells: [rejudgedReport.cells[0]!, rejudgedReport.cells[0]!],
+    });
+    expect(grandSummary).toBe("Winner");
+    expect(judgeEfforts).toEqual(["xhigh"]);
 
     // Mutating judge fails dirty-tree check
     const mutatingJudge = new MockHarnessAdapter((req) => {
@@ -628,11 +769,23 @@ scopes:
       unpacked2.cleanup();
     }
 
-    // Benchmark JSONL upserts cleanly
+    // Benchmark JSONL upserts cleanly per (evalId, cellId, judge)
     const bmPath = path.join(makeTmp("dd-eval-bm-"), "benchmarks.jsonl");
     recordBenchmarkEntries(bmPath, buildBenchmarkEntries(report, evalCase, archPath));
     recordBenchmarkEntries(bmPath, buildBenchmarkEntries(report, evalCase, archPath));
-    expect(fs.readFileSync(bmPath, "utf8").trim().split("\n").length).toBe(1);
+    const codexEntries = buildBenchmarkEntries(
+      { ...rejudgedReport, judgeHarness: "codex", judgeModel: "gpt-6.2-sol" },
+      evalCase,
+      archPath,
+    );
+    recordBenchmarkEntries(bmPath, codexEntries);
+    recordBenchmarkEntries(bmPath, codexEntries);
+    const parsedRows = fs
+      .readFileSync(bmPath, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { judge: string; combinedScore: number });
+    expect(parsedRows.map((r) => r.judge)).toEqual(["claude", "codex:gpt-6.2-sol"]);
 
     // Validates L4 case workspace-invitations-v3 fields & assessment scopes
     const l4Dir = path.resolve(EVAL_ROOT, "cases", "workspace-invitations-v3");
@@ -644,5 +797,5 @@ scopes:
     expect(l4Case.assessment.scopes.specify).toBeDefined();
     expect(l4Case.assessment.scopes.plan).toBeDefined();
     expect(l4Case.assessment.scopes.code).toBeDefined();
-  }, 25_000);
+  }, 60_000);
 });

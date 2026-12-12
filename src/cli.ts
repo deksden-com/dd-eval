@@ -26,13 +26,14 @@ const VALUE_FLAGS = new Set([
   "out",
   "library-dir",
   "concurrency",
+  "judge-concurrency",
   "assessment",
   "archive-dir",
   "benchmarks-file",
   "profiles",
 ]);
 
-function parseFlags(args: string[]): { positional: string[]; flags: Record<string, string | boolean> } {
+export function parseFlags(args: string[]): { positional: string[]; flags: Record<string, string | boolean> } {
   const positional: string[] = [];
   const flags: Record<string, string | boolean> = {};
   for (let i = 0; i < args.length; i++) {
@@ -83,6 +84,14 @@ function parsePositiveIntFlag(raw: string | undefined, name: string): number | u
   return Number(raw.trim());
 }
 
+function parseEffortFlag(flags: Record<string, string | boolean>): EffortLevel | undefined {
+  const raw = strFlag(flags, "effort")?.trim();
+  if (raw !== undefined && !EFFORT_LEVELS.has(raw as EffortLevel)) {
+    throw new Error(`Invalid --effort "${raw}": expected low | medium | high | xhigh | max`);
+  }
+  return raw as EffortLevel | undefined;
+}
+
 function parseJudgeFlag(raw: string | undefined): { harness: string; model?: string } {
   const val = (raw ?? "claude").trim();
   const idx = val.indexOf(":");
@@ -122,9 +131,9 @@ function usage(): string {
     "Commands:",
     "  dd-eval list [<casesDir>] [--json]",
     "  dd-eval validate <caseDir> [--json]",
-    "  dd-eval run <caseDir> --matrix <spec> [--profiles <file>] [--judge <harness[:model]>] [--effort <low|medium|high|xhigh|max>] [--until <stage>] [--out <dir>] [--archive-dir <dir>] [--prune-repos] [--benchmarks-file <file>] [--library-dir <dir>] [--concurrency <n>] [--skip-grand-judge] [--json]",
+    "  dd-eval run <caseDir> --matrix <spec> [--profiles <file>] [--judge <harness[:model]>] [--effort <low|medium|high|xhigh|max>] [--until <stage>] [--out <dir>] [--archive-dir <dir>] [--prune-repos] [--benchmarks-file <file>] [--library-dir <dir>] [--concurrency <n>] [--judge-concurrency <n>] [--skip-grand-judge] [--json]",
     "  dd-eval archive <evalDir> [--out <file.tar.zst>] [--prune-repos] [--json]",
-    "  dd-eval rejudge <evalDir|archive.tar.zst> [--assessment <file>] [--judge <harness[:model]>] [--benchmarks-file <file>] [--skip-grand-judge] [--json]",
+    "  dd-eval rejudge <evalDir|archive.tar.zst> [--assessment <file>] [--judge <harness[:model]>] [--effort <low|medium|high|xhigh|max>] [--concurrency <n>] [--benchmarks-file <file>] [--skip-grand-judge] [--json]",
     "  dd-eval report <evalDir|archive.tar.zst>",
   ].join("\n");
 }
@@ -201,14 +210,11 @@ async function main(): Promise<void> {
     const evalCase = loadEvalCase(caseDir);
     const cells = parseMatrixSpec(matrixRaw);
     const judge = parseJudgeFlag(strFlag(flags, "judge"));
-    const effortRaw = strFlag(flags, "effort");
-    if (effortRaw !== undefined && !EFFORT_LEVELS.has(effortRaw as EffortLevel)) {
-      throw new Error(`Invalid --effort "${effortRaw}": expected low | medium | high | xhigh | max`);
-    }
-    const effort = effortRaw as EffortLevel | undefined;
+    const effort = parseEffortFlag(flags);
     const ts = new Date().toISOString().replace(/[-:T.Z]/g, "").slice(0, 14);
     const outDir = path.resolve(strFlag(flags, "out") ?? path.join(process.cwd(), "results", `${evalCase.id}-${ts}`));
     const concurrency = parsePositiveIntFlag(strFlag(flags, "concurrency"), "concurrency");
+    const judgeConcurrency = parsePositiveIntFlag(strFlag(flags, "judge-concurrency"), "judge-concurrency");
     const explicitProfiles = strFlag(flags, "profiles");
     const profiles =
       explicitProfiles || cells.some((c) => Boolean(c.profileName))
@@ -225,6 +231,7 @@ async function main(): Promise<void> {
       effort,
       profiles,
       concurrency,
+      judgeConcurrency,
       stopAfterStage: strFlag(flags, "until"),
       skipGrandJudge: flags["skip-grand-judge"] === true,
     });
@@ -281,9 +288,13 @@ async function main(): Promise<void> {
   if (cmd === "rejudge") {
     const target = positional[1];
     if (!target) {
-      throw new Error("Usage: dd-eval rejudge <evalDir|archive.tar.zst> [--assessment <file>] [--judge <harness[:model]>]");
+      throw new Error(
+        "Usage: dd-eval rejudge <evalDir|archive.tar.zst> [--assessment <file>] [--judge <harness[:model]>] [--effort <low|medium|high|xhigh|max>] [--concurrency <n>] [--benchmarks-file <file>] [--skip-grand-judge] [--json]",
+      );
     }
     const judge = parseJudgeFlag(strFlag(flags, "judge"));
+    const effort = parseEffortFlag(flags);
+    const concurrency = parsePositiveIntFlag(strFlag(flags, "concurrency"), "concurrency");
     const isArchive = isEvalArchivePath(target);
     const extracted = isArchive ? extractEvalArchive(target) : null;
     const evalDir = extracted ? extracted.evalDir : target;
@@ -294,6 +305,8 @@ async function main(): Promise<void> {
         assessmentPath: strFlag(flags, "assessment"),
         judgeHarness: judge.harness,
         judgeModel: judge.model,
+        effort,
+        concurrency,
         skipGrandJudge: flags["skip-grand-judge"] === true,
       });
       if (isArchive) {
@@ -342,7 +355,19 @@ async function main(): Promise<void> {
   throw new Error(`Unknown command: ${positional.join(" ")}`);
 }
 
-main().catch((err) => {
-  console.error(err instanceof Error ? err.message : String(err));
-  process.exit(1);
-});
+function isDirectEntrypoint(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return fs.realpathSync(entry) === fs.realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return path.resolve(entry) === path.resolve(fileURLToPath(import.meta.url));
+  }
+}
+
+if (isDirectEntrypoint()) {
+  main().catch((err) => {
+    console.error(err instanceof Error ? err.message : String(err));
+    process.exit(1);
+  });
+}

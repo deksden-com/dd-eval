@@ -3,7 +3,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { createWorktree, removeWorktree, type HarnessAdapter, type HarnessProfile } from "@deksden-com/dd-flow-cli";
+import {
+  createWorktree,
+  removeWorktree,
+  type EffortLevel,
+  type HarnessAdapter,
+  type HarnessProfile,
+} from "@deksden-com/dd-flow-cli";
 import { scoreAxis } from "./scoring.js";
 import type {
   AssessmentSpec,
@@ -295,6 +301,7 @@ export function buildStageJudgePrompt(
     `Evaluate the candidate against the stage's golden standard and criteria.`,
     `You are in a disposable read-only git worktree at the candidate's HEAD commit (when code/repo applies). You MAY use read-only inspection tools (\`Read\`, \`Grep\`, \`Glob\`, \`git diff\`, \`git show\`, \`git log\`, \`ls\`, \`cat\`) to inspect source files, migrations, tests, \`diff.patch\`, and \`<runDir>\` artifacts whenever inline previews are incomplete or whenever you need line-by-line proof.`,
     `STRICT SAFETY RULE: NEVER create, modify, edit, or delete any file, never run mutating commands, and never alter git state or external databases. Do NOT penalize valid \`accepted_alternatives\`.`,
+    `SCORING SCALE (MANDATORY): Every numeric \`score\` in \`outcome_scores\` and \`flow_scores\` MUST be on a \`0.0\` to \`10.0\` scale (0.0 = missing/failed, 6.0 = minimum passing threshold for essential criteria, 8.0-9.0 = strong, 10.0 = flawless). NEVER use \`0.0-1.0\` fractions and NEVER use \`0-100\` percentages.`,
     `When a defect occurs in \`plan\` or \`code\`, distinguish \`attribution\`:`,
     `- "planner" (missing/wrong decision in plan itself),`,
     `- "flow_projection" (knowledge existed in plan/spec but was lost in Context Pack projection),`,
@@ -421,11 +428,48 @@ export function buildFailedStageJudgment(spec: StageAssessmentSpec, errorMessage
   };
 }
 
-function prepareJudgeWorkspace(artifact: CellEvalArtifact): {
+const repoWorktreeLocks = new Map<string, Promise<void>>();
+
+function repoLockKey(repoDir: string): string {
+  try {
+    return fs.realpathSync(repoDir);
+  } catch {
+    return path.resolve(repoDir);
+  }
+}
+
+function safeRmDir(dir: string): void {
+  try {
+    fs.rmSync(dir, { recursive: true, force: true });
+  } catch {
+    // best effort cleanup
+  }
+}
+
+async function withRepoLock<T>(repoDir: string, fn: () => T | Promise<T>): Promise<T> {
+  const key = repoLockKey(repoDir);
+  const prev = repoWorktreeLocks.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  repoWorktreeLocks.set(key, gate);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    if (repoWorktreeLocks.get(key) === gate) {
+      repoWorktreeLocks.delete(key);
+    }
+    release();
+  }
+}
+
+async function prepareJudgeWorkspace(artifact: CellEvalArtifact): Promise<{
   cwd: string;
   isGitWorktree: boolean;
-  cleanup: () => void;
-} {
+  cleanup: () => Promise<void>;
+}> {
   const hostTmp = fs.mkdtempSync(path.join(os.tmpdir(), "dd-eval-judge-"));
   const targetCommit = artifact.headCommit || artifact.baseCommit;
   const hasCheckoutGit =
@@ -436,20 +480,26 @@ function prepareJudgeWorkspace(artifact: CellEvalArtifact): {
   if (hasCheckoutGit) {
     const wtDir = path.join(hostTmp, "wt-checkout");
     try {
-      createWorktree(artifact.repoCheckoutDir, wtDir, targetCommit);
+      await withRepoLock(artifact.repoCheckoutDir, () => createWorktree(artifact.repoCheckoutDir, wtDir, targetCommit));
       return {
         cwd: wtDir,
         isGitWorktree: true,
-        cleanup: () => {
+        cleanup: async () => {
           try {
-            removeWorktree(artifact.repoCheckoutDir, wtDir);
+            await withRepoLock(artifact.repoCheckoutDir, () => removeWorktree(artifact.repoCheckoutDir, wtDir));
           } catch {
             // best effort
           }
-          fs.rmSync(hostTmp, { recursive: true, force: true });
+          safeRmDir(hostTmp);
         },
       };
     } catch {
+      try {
+        await withRepoLock(artifact.repoCheckoutDir, () => removeWorktree(artifact.repoCheckoutDir, wtDir));
+      } catch {
+        // best effort
+      }
+      safeRmDir(wtDir);
       // fall through to bundle / empty dir
     }
   }
@@ -490,9 +540,12 @@ function prepareJudgeWorkspace(artifact: CellEvalArtifact): {
       return {
         cwd: wtDir,
         isGitWorktree: true,
-        cleanup: () => fs.rmSync(hostTmp, { recursive: true, force: true }),
+        cleanup: async () => {
+          safeRmDir(hostTmp);
+        },
       };
     } catch {
+      safeRmDir(wtDir);
       // fall through to empty dir
     }
   }
@@ -500,23 +553,105 @@ function prepareJudgeWorkspace(artifact: CellEvalArtifact): {
   return {
     cwd: hostTmp,
     isGitWorktree: false,
-    cleanup: () => fs.rmSync(hostTmp, { recursive: true, force: true }),
+    cleanup: async () => {
+      safeRmDir(hostTmp);
+    },
   };
 }
 
+const ATTRIBUTION_ENUM = ["none", "planner", "flow_projection", "worker"] as const;
+
+const STAGE_JUDGMENT_JSON_SCHEMA = JSON.stringify({
+  type: "object",
+  properties: {
+    summary: { type: "string" },
+    outcome_scores: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          id: { type: "string" },
+          score: { type: "number", minimum: 0, maximum: 10 },
+          evidence: { type: "array", items: { type: "string" } },
+          rationale: { type: "string" },
+          attribution: {
+            type: "string",
+            enum: [...ATTRIBUTION_ENUM],
+          },
+        },
+        required: ["id", "score", "evidence", "rationale", "attribution"],
+        additionalProperties: false,
+      },
+    },
+    flow_scores: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          id: { type: "string" },
+          score: { type: "number", minimum: 0, maximum: 10 },
+          evidence: { type: "array", items: { type: "string" } },
+          rationale: { type: "string" },
+          attribution: {
+            type: "string",
+            enum: [...ATTRIBUTION_ENUM],
+          },
+        },
+        required: ["id", "score", "evidence", "rationale", "attribution"],
+        additionalProperties: false,
+      },
+    },
+    golden_coverage: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          id: { type: "string" },
+          status: { type: "string", enum: ["met", "partial", "missed"] },
+          evidence: { type: "string" },
+        },
+        required: ["id", "status", "evidence"],
+        additionalProperties: false,
+      },
+    },
+    critical_defects: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          severity: { type: "string", enum: ["critical", "high", "medium"] },
+          attribution: {
+            type: "string",
+            enum: [...ATTRIBUTION_ENUM],
+          },
+          message: { type: "string" },
+          evidence: { type: "string" },
+        },
+        required: ["severity", "attribution", "message"],
+        additionalProperties: false,
+      },
+    },
+  },
+  required: ["summary", "outcome_scores", "flow_scores", "golden_coverage", "critical_defects"],
+  additionalProperties: false,
+});
+
 function buildReadOnlyJudgeProfile(adapterName: string, artifact: CellEvalArtifact): HarnessProfile | undefined {
-  if (adapterName !== "claude") return undefined;
+  if (adapterName !== "claude" && adapterName !== "agy") return undefined;
   const runDir = path.join(artifact.runHomeDir, "runs", artifact.runId);
   const cellRoot = path.dirname(artifact.runHomeDir);
   const extraDirs = [runDir, cellRoot].filter((d) => fs.existsSync(d));
-  if (extraDirs.length === 0) return undefined;
   const extraArgs: string[] = [];
   for (const dir of extraDirs) {
     extraArgs.push("--add-dir", dir);
   }
+  if (adapterName === "agy") {
+    extraArgs.push("--json-schema", STAGE_JUDGMENT_JSON_SCHEMA);
+  }
+  if (extraArgs.length === 0) return undefined;
   return {
     name: "dd-eval-read-only-judge",
-    harness: "claude",
+    harness: adapterName,
     runtimeEnvMode: "inherit",
     extraArgs,
   };
@@ -525,27 +660,30 @@ function buildReadOnlyJudgeProfile(adapterName: string, artifact: CellEvalArtifa
 export async function judgeStage(params: {
   adapter: HarnessAdapter;
   model?: string;
+  effort?: EffortLevel;
   spec: StageAssessmentSpec;
   artifact: CellEvalArtifact;
   taskPrompt: string;
   timeoutMs?: number;
 }): Promise<StageJudgment> {
-  const ws = prepareJudgeWorkspace(params.artifact);
-  const evidence = collectStageEvidence(params.artifact, params.spec.stage, ws.isGitWorktree ? ws.cwd : undefined);
-  const prompt = buildStageJudgePrompt(params.spec, evidence, params.taskPrompt);
-  const readOnlyProfile = buildReadOnlyJudgeProfile(params.adapter.name, params.artifact);
-
-  const startHead = ws.isGitWorktree
-    ? execFileSync("git", ["rev-parse", "HEAD"], { cwd: ws.cwd, encoding: "utf8" }).trim()
-    : "";
-
+  const ws = await prepareJudgeWorkspace(params.artifact);
   try {
+    const evidence = collectStageEvidence(params.artifact, params.spec.stage, ws.isGitWorktree ? ws.cwd : undefined);
+    const prompt = buildStageJudgePrompt(params.spec, evidence, params.taskPrompt);
+    const readOnlyProfile = buildReadOnlyJudgeProfile(params.adapter.name, params.artifact);
+
+    const startHead = ws.isGitWorktree
+      ? execFileSync("git", ["rev-parse", "HEAD"], { cwd: ws.cwd, encoding: "utf8" }).trim()
+      : "";
+
     const res = await params.adapter.start({
       prompt,
       cwd: ws.cwd,
       model: params.model,
+      effort: params.effort,
       profile: readOnlyProfile,
-      timeoutMs: params.timeoutMs ?? 300_000,
+      timeoutMs: params.timeoutMs ?? 600_000,
+      idleTimeoutMs: params.timeoutMs ?? 600_000,
     });
     if (ws.isGitWorktree) {
       const dirty = execFileSync("git", ["status", "--porcelain"], {
@@ -616,13 +754,14 @@ export async function judgeStage(params: {
       summary: typeof parsed.summary === "string" ? parsed.summary.trim() : "",
     };
   } finally {
-    ws.cleanup();
+    await ws.cleanup();
   }
 }
 
 export async function runGrandJudge(params: {
   adapter: HarnessAdapter;
   model?: string;
+  effort?: EffortLevel;
   caseId: string;
   cells: CellEvalReport[];
   timeoutMs?: number;
@@ -675,7 +814,9 @@ export async function runGrandJudge(params: {
       prompt,
       cwd: scratchDir,
       model: params.model,
-      timeoutMs: params.timeoutMs ?? 120_000,
+      effort: params.effort,
+      timeoutMs: params.timeoutMs ?? 240_000,
+      idleTimeoutMs: params.timeoutMs ?? 240_000,
     });
     if (res.exitCode !== 0) {
       return `Grand Judge failed (exit ${res.exitCode}): ${res.error ?? "unknown error"}`;

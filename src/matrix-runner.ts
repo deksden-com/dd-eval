@@ -38,6 +38,7 @@ export interface RunMatrixOptions {
   profiles?: Record<string, HarnessProfile>;
   adapters?: Record<string, HarnessAdapter>;
   concurrency?: number;
+  judgeConcurrency?: number;
   maxHitlRounds?: number;
   stopAfterStage?: string;
   skipGrandJudge?: boolean;
@@ -49,6 +50,7 @@ export interface RejudgeOptions {
   judgeHarness: string;
   judgeModel?: string;
   effort?: EffortLevel;
+  concurrency?: number;
   adapters?: Record<string, HarnessAdapter>;
   skipGrandJudge?: boolean;
 }
@@ -324,6 +326,39 @@ async function runSubjectCell(
   }
 }
 
+async function judgeStageWithRetry(params: {
+  adapter: HarnessAdapter;
+  model?: string;
+  effort?: EffortLevel;
+  spec: AssessmentSpec["scopes"][string];
+  artifact: CellEvalArtifact;
+  taskPrompt: string;
+}): Promise<CellEvalReport["judgments"][string]> {
+  try {
+    return await judgeStage(params);
+  } catch (firstErr) {
+    // Retry once on transient/JSON parse errors, otherwise record a failed StageJudgment without crashing matrix
+    try {
+      return await judgeStage(params);
+    } catch (secondErr) {
+      const msg =
+        secondErr instanceof Error
+          ? secondErr.message
+          : firstErr instanceof Error
+            ? firstErr.message
+            : String(secondErr);
+      return buildFailedStageJudgment(params.spec, msg);
+    }
+  }
+}
+
+function validatePositiveInt(raw: number, label: string): number {
+  if (!Number.isInteger(raw) || raw < 1) {
+    throw new RangeError(`Invalid ${label} "${raw}": must be a positive integer`);
+  }
+  return raw;
+}
+
 async function judgeAllCells(params: {
   evalId: string;
   caseId: string;
@@ -337,45 +372,51 @@ async function judgeAllCells(params: {
   artifacts: CellEvalArtifact[];
   judgeAdapter: HarnessAdapter;
   judgeModel?: string;
+  judgeEffort?: EffortLevel;
+  concurrency?: number;
   skipGrandJudge?: boolean;
 }): Promise<MatrixEvalReport> {
-  const cellReports: CellEvalReport[] = [];
+  const limitRaw = validatePositiveInt(params.concurrency ?? 1, "judge concurrency");
 
-  for (const artifact of params.artifacts) {
-    const stagesToJudge = selectEvaluatedStages(params.assessment, artifact.flowMetrics.stagesVisited);
-    const judgments: Record<string, CellEvalReport["judgments"][string]> = {};
-
-    for (const spec of stagesToJudge) {
-      try {
-        judgments[spec.stage] = await judgeStage({
-          adapter: params.judgeAdapter,
-          model: params.judgeModel,
-          spec,
-          artifact,
-          taskPrompt: params.taskPrompt,
-        });
-      } catch (firstErr) {
-        // Retry once on transient/JSON parse errors, otherwise record a failed StageJudgment without crashing matrix
-        try {
-          judgments[spec.stage] = await judgeStage({
-            adapter: params.judgeAdapter,
-            model: params.judgeModel,
-            spec,
-            artifact,
-            taskPrompt: params.taskPrompt,
-          });
-        } catch (secondErr) {
-          const msg =
-            secondErr instanceof Error
-              ? secondErr.message
-              : firstErr instanceof Error
-                ? firstErr.message
-                : String(secondErr);
-          judgments[spec.stage] = buildFailedStageJudgment(spec, msg);
-        }
-      }
+  const stagesPerCell = params.artifacts.map((artifact) =>
+    selectEvaluatedStages(params.assessment, artifact.flowMetrics.stagesVisited),
+  );
+  const judgmentMaps: Array<Map<string, CellEvalReport["judgments"][string]>> = params.artifacts.map(() => new Map());
+  const tasks: Array<{ cellIdx: number; spec: AssessmentSpec["scopes"][string]; artifact: CellEvalArtifact }> = [];
+  for (let cellIdx = 0; cellIdx < params.artifacts.length; cellIdx++) {
+    const artifact = params.artifacts[cellIdx]!;
+    for (const spec of stagesPerCell[cellIdx]!) {
+      tasks.push({ cellIdx, spec, artifact });
     }
+  }
 
+  const limit = Math.min(limitRaw, Math.max(1, tasks.length));
+  let cursor = 0;
+  const workers = Array.from({ length: limit }, async () => {
+    for (;;) {
+      const idx = cursor++;
+      if (idx >= tasks.length) return;
+      const task = tasks[idx]!;
+      const judgment = await judgeStageWithRetry({
+        adapter: params.judgeAdapter,
+        model: params.judgeModel,
+        effort: params.judgeEffort,
+        spec: task.spec,
+        artifact: task.artifact,
+        taskPrompt: params.taskPrompt,
+      });
+      judgmentMaps[task.cellIdx]!.set(task.spec.stage, judgment);
+    }
+  });
+  await Promise.all(workers);
+
+  const cellReports: CellEvalReport[] = params.artifacts.map((artifact, cellIdx) => {
+    const map = judgmentMaps[cellIdx]!;
+    const judgments: Record<string, CellEvalReport["judgments"][string]> = {};
+    for (const spec of stagesPerCell[cellIdx]!) {
+      const judged = map.get(spec.stage);
+      if (judged) judgments[spec.stage] = judged;
+    }
     const summary = summarizeCellScores(judgments, {
       error: artifact.error,
       runStatus: artifact.flowMetrics.runStatus,
@@ -386,7 +427,7 @@ async function judgeAllCells(params: {
       artifact.checks.length >= params.expectedCheckCount &&
       artifact.checks.every((c) => c.ok);
 
-    cellReports.push({
+    return {
       ...artifact,
       judgments,
       overallOutcomeScore: summary.overallOutcomeScore,
@@ -394,8 +435,8 @@ async function judgeAllCells(params: {
       combinedScore: summary.combinedScore,
       allChecksPassed,
       allEssentialPassed: summary.allEssentialPassed,
-    });
-  }
+    };
+  });
 
   const ranking = rankCells(cellReports);
   const grandJudgeSummary = params.skipGrandJudge
@@ -403,6 +444,7 @@ async function judgeAllCells(params: {
     : await runGrandJudge({
         adapter: params.judgeAdapter,
         model: params.judgeModel,
+        effort: params.judgeEffort,
         caseId: params.caseId,
         cells: cellReports,
       });
@@ -449,10 +491,10 @@ export async function runMatrixEval(opts: RunMatrixOptions): Promise<MatrixEvalR
   }
 
   const rawConc = opts.concurrency ?? opts.cells.length;
-  if (!Number.isFinite(rawConc) || rawConc < 1) {
-    throw new RangeError(`Invalid concurrency "${rawConc}": must be a positive integer`);
+  const limit = Math.min(validatePositiveInt(rawConc, "concurrency"), Math.max(1, opts.cells.length));
+  if (opts.judgeConcurrency !== undefined) {
+    validatePositiveInt(opts.judgeConcurrency, "judge concurrency");
   }
-  const limit = Math.min(Math.trunc(rawConc), opts.cells.length);
 
   await assertJudgePreflightAuth(judgeAdapter, opts.judgeHarness);
 
@@ -518,6 +560,7 @@ export async function runMatrixEval(opts: RunMatrixOptions): Promise<MatrixEvalR
     artifacts,
     judgeAdapter,
     judgeModel: opts.judgeModel,
+    concurrency: opts.judgeConcurrency,
     skipGrandJudge: opts.skipGrandJudge,
   });
 
@@ -538,6 +581,9 @@ function loadEvalCaseOptionalRepo(caseDir: string): string | undefined {
 }
 
 export async function rejudgeMatrixEval(opts: RejudgeOptions): Promise<MatrixEvalReport> {
+  if (opts.concurrency !== undefined) {
+    validatePositiveInt(opts.concurrency, "judge concurrency");
+  }
   const evalDir = path.resolve(opts.evalDir);
   const statePath = path.join(evalDir, "eval-state.json");
   if (!fs.existsSync(statePath)) {
@@ -595,6 +641,8 @@ export async function rejudgeMatrixEval(opts: RejudgeOptions): Promise<MatrixEva
     artifacts: relocatedArtifacts,
     judgeAdapter,
     judgeModel: opts.judgeModel,
+    judgeEffort: opts.effort,
+    concurrency: opts.concurrency,
     skipGrandJudge: opts.skipGrandJudge,
   });
 
