@@ -11,6 +11,9 @@ importers:
       '@deksden-com/dd-flow-cli':
         specifier: file:../dd-flow-cli
         version: file:../dd-flow-cli
+      '@deksden-com/dd-harness':
+        specifier: file:../dd-harness
+        version: file:../dd-harness
       yaml:
         specifier: ^2.7.1
         version: 2.9.1
@@ -40,6 +43,10 @@ packages:
     resolution: {directory: ../dd-flow-cli, type: directory}
     engines: {node: '>=22.0.0'}
     hasBin: true
+
+  '@deksden-com/dd-harness@file:../dd-harness':
+    resolution: {directory: ../dd-harness, type: directory}
+    engines: {node: '>=22.0.0'}
 
   '@esbuild/aix-ppc64@0.28.2':
     resolution: {integrity: sha512-XExcO+dvLKvVtNTibSTBej1NCAbaGhWn9Ww1ZPx80qsahhPFe/8jgWP0IchNe0F3HwkU7n8ejhH8bjonqht8mQ==}
@@ -1029,7 +1036,10 @@ snapshots:
 
   '@deksden-com/dd-flow-cli@file:../dd-flow-cli':
     dependencies:
+      '@deksden-com/dd-harness': file:../dd-harness
       yaml: 2.9.1
+
+  '@deksden-com/dd-harness@file:../dd-harness': {}
 
   '@esbuild/aix-ppc64@0.28.2':
     optional: true

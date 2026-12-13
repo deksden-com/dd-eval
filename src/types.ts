@@ -1,4 +1,4 @@
-import type { EffortLevel, UsageSnapshot } from "@deksden-com/dd-flow-cli";
+import type { EffortLevel, UsageSnapshot } from "@deksden-com/dd-harness";
 
 export interface CheckDef {
   name: string;

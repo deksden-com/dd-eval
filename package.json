@@ -21,6 +21,7 @@
     "check": "pnpm run build && pnpm run typecheck && pnpm run lint && pnpm run test"
   },
   "dependencies": {
+    "@deksden-com/dd-harness": "file:../dd-harness",
     "@deksden-com/dd-flow-cli": "file:../dd-flow-cli",
     "yaml": "^2.7.1"
   },

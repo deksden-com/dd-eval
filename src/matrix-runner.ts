@@ -2,16 +2,8 @@ import { execFileSync, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import {
-  createDefaultAdapters,
-  createWorktree,
-  FlowEngine,
-  LocalCoordinator,
-  removeWorktree,
-  type EffortLevel,
-  type HarnessAdapter,
-  type HarnessProfile,
-} from "@deksden-com/dd-flow-cli";
+import { createDefaultAdapters, type EffortLevel, type HarnessAdapter, type HarnessProfile } from "@deksden-com/dd-harness";
+import { createWorktree, FlowEngine, LocalCoordinator, removeWorktree } from "@deksden-com/dd-flow-cli";
 import {
   archiveEvalDirAsync,
   buildBenchmarkEntries,

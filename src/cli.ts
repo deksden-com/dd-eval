@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { loadHarnessProfiles, type EffortLevel, type HarnessProfile } from "@deksden-com/dd-flow-cli";
+import { loadHarnessProfiles, type EffortLevel, type HarnessProfile } from "@deksden-com/dd-harness";
 import {
   archiveEvalDir,
   buildBenchmarkEntries,

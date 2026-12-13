@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { MockHarnessAdapter } from "@deksden-com/dd-flow-cli";
+import { MockHarnessAdapter } from "@deksden-com/dd-harness";
 import { afterEach, describe, expect, it } from "vitest";
 import { archiveEvalDir, buildBenchmarkEntries, extractEvalArchive, recordBenchmarkEntries } from "../src/archive.js";
 import { loadCaseCatalog, loadEvalCase, parseMatrixSpec, resolveHitlAnswer } from "../src/case-loader.js";

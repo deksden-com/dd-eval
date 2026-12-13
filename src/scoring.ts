@@ -1,4 +1,5 @@
-import type { LocalCoordinator, UsageSnapshot } from "@deksden-com/dd-flow-cli";
+import type { UsageSnapshot } from "@deksden-com/dd-harness";
+import type { LocalCoordinator } from "@deksden-com/dd-flow-cli";
 import type {
   CellEvalReport,
   CriterionDef,

@@ -3,13 +3,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import {
-  createWorktree,
-  removeWorktree,
-  type EffortLevel,
-  type HarnessAdapter,
-  type HarnessProfile,
-} from "@deksden-com/dd-flow-cli";
+import { type EffortLevel, type HarnessAdapter, type HarnessProfile } from "@deksden-com/dd-harness";
+import { createWorktree, removeWorktree } from "@deksden-com/dd-flow-cli";
 import { withFileLock } from "./file-lock.js";
 import { scoreAxis } from "./scoring.js";
 import type {
