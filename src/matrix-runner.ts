@@ -621,7 +621,7 @@ async function assertJudgePreflightAuth(judgeAdapter: HarnessAdapter, judgeHarne
 }
 
 export async function runMatrixEval(opts: RunMatrixOptions): Promise<MatrixEvalReport> {
-  const adapters = opts.adapters ?? createDefaultAdapters();
+  const adapters = opts.adapters ?? createDefaultAdapters({ codex: { bypassSandbox: true }, appServer: { bypassSandbox: true } });
   const judgeAdapter = adapters[opts.judgeHarness];
   if (!judgeAdapter) {
     throw new Error(`Judge harness "${opts.judgeHarness}" is not registered (available: ${Object.keys(adapters).join(", ")})`);
@@ -814,7 +814,7 @@ async function rejudgeEvalDirInternal(
     throw new Error(`Missing eval-state.json in ${evalDir}`);
   }
   const saved = JSON.parse(fs.readFileSync(statePath, "utf8")) as SavedEvalState;
-  const adapters = opts.adapters ?? createDefaultAdapters();
+  const adapters = opts.adapters ?? createDefaultAdapters({ codex: { bypassSandbox: true }, appServer: { bypassSandbox: true } });
   const judgeAdapter = adapters[opts.judgeHarness];
   if (!judgeAdapter) {
     throw new Error(`Judge harness "${opts.judgeHarness}" is not registered`);
@@ -989,7 +989,7 @@ export async function rejudgeBatch(opts: BatchRejudgeOptions): Promise<BatchReju
     throw new Error("Duplicate judge slugs in batch judges list");
   }
 
-  const adapters = opts.adapters ?? createDefaultAdapters();
+  const adapters = opts.adapters ?? createDefaultAdapters({ codex: { bypassSandbox: true }, appServer: { bypassSandbox: true } });
   const uniqueHarnesses = new Set<string>();
   for (const judge of opts.judges) {
     if (!adapters[judge.harness]) {
