@@ -2,8 +2,9 @@ import { execFileSync, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { createDefaultAdapters, type EffortLevel, type HarnessAdapter, type HarnessProfile } from "@deksden-com/dd-harness";
-import { createWorktree, FlowEngine, LocalCoordinator, removeWorktree } from "@deksden-com/dd-flow-cli";
+import { createWorktree, FlowEngine, LocalCoordinator, removeWorktree, type RunRecord } from "@deksden-com/dd-flow-cli";
 import {
   archiveEvalDirAsync,
   buildBenchmarkEntries,
@@ -11,6 +12,7 @@ import {
   isEvalArchivePath,
   recordBenchmarkEntriesAsync,
 } from "./archive.js";
+import { atomicWriteJsonFile, type SavedRunConfig } from "./job.js";
 import { loadAssessmentFile, loadEvalCase, resolveHitlAnswer } from "./case-loader.js";
 import { buildFailedStageJudgment, judgeStage, runGrandJudge, selectEvaluatedStages } from "./judge.js";
 import { renderMarkdownReport } from "./report.js";
@@ -81,6 +83,46 @@ export interface RunMatrixOptions {
   maxHitlRounds?: number;
   stopAfterStage?: string;
   skipGrandJudge?: boolean;
+  evalId?: string;
+  runConfig?: SavedRunConfig;
+  existingCreatedAt?: string;
+  existingArtifacts?: CellEvalArtifact[];
+  resumeInterrupted?: boolean;
+}
+
+export interface ResumeMatrixOptions {
+  evalDir: string;
+  profiles?: Record<string, HarnessProfile>;
+  adapters?: Record<string, HarnessAdapter>;
+  judgeHarness?: string;
+  judgeModel?: string;
+  judgeEffort?: EffortLevel;
+  additionalJudges?: JudgeTargetSpec[];
+  onAdditionalJudgeResult?: (item: BatchRejudgeItemResult) => void;
+  effort?: EffortLevel;
+  libraryDir?: string;
+  concurrency?: number;
+  judgeConcurrency?: number;
+  stopAfterStage?: string;
+  skipGrandJudge?: boolean;
+}
+
+export interface SavedEvalState {
+  version: 1;
+  evalId: string;
+  status?: "running" | "completed" | "failed";
+  caseId: string;
+  caseDir: string;
+  caseTier?: string | null;
+  caseComplexity?: number | null;
+  caseFlow?: string;
+  expectedCheckCount?: number;
+  expectedCells?: MatrixCellSpec[];
+  runConfig?: SavedRunConfig;
+  taskPrompt: string;
+  createdAt: string;
+  updatedAt?: string;
+  artifacts: CellEvalArtifact[];
 }
 
 export interface RejudgeOptions {
@@ -93,20 +135,6 @@ export interface RejudgeOptions {
   concurrency?: number;
   adapters?: Record<string, HarnessAdapter>;
   skipGrandJudge?: boolean;
-}
-
-interface SavedEvalState {
-  version: 1;
-  evalId: string;
-  caseId: string;
-  caseDir: string;
-  caseTier?: string | null;
-  caseComplexity?: number | null;
-  caseFlow?: string;
-  expectedCheckCount?: number;
-  taskPrompt: string;
-  createdAt: string;
-  artifacts: CellEvalArtifact[];
 }
 
 function makeEvalId(caseId: string): string {
@@ -187,6 +215,217 @@ function prepareIsolatedCheckout(repo: string, baseRef: string, targetDir: strin
   return commit;
 }
 
+async function driveRunHitlLoop(
+  engine: FlowEngine,
+  coordinator: LocalCoordinator,
+  runId: string,
+  initialRun: RunRecord,
+  evalCase: EvalCase,
+  maxHitl: number,
+): Promise<{ run: RunRecord; hitlError?: string }> {
+  let run = initialRun;
+  let hitlCount = 0;
+  let hitlError: string | undefined;
+
+  while (run.status === "waiting_human" && hitlCount < maxHitl) {
+    const waitingWorks = coordinator.listWorks(runId).filter((w) => w.status === "waiting_human");
+    if (waitingWorks.length === 0) break;
+    let blockedApproval = false;
+    for (const w of waitingWorks) {
+      const resolved = resolveHitlAnswer(evalCase.hitl, w.stageId, w.question);
+      if (w.requiresApproval && !resolved.approve) {
+        hitlError = `Approval gate on stage "${w.stageId}" (${w.workId}) was not approved by hitl-answers.yaml`;
+        blockedApproval = true;
+        break;
+      }
+      coordinator.answerHuman(runId, w.workId, resolved.answer, resolved.approve);
+    }
+    if (blockedApproval) break;
+    hitlCount += 1;
+    run = await engine.driveRun(runId);
+  }
+
+  if (!hitlError && run.status === "waiting_human") {
+    hitlError = `HITL round limit (${maxHitl}) exceeded while waiting on human input`;
+  }
+  return { run, hitlError };
+}
+
+function exportCellGitArtifacts(
+  repoCheckoutDir: string,
+  cellRoot: string,
+  baseCommit: string,
+  headCommit: string,
+): { diffPatchPath?: string; resultBundlePath?: string } {
+  if (!headCommit || !baseCommit || headCommit === baseCommit) return {};
+  const diffPatchPath = path.join(cellRoot, "diff.patch");
+  const resultBundlePath = path.join(cellRoot, "result.bundle");
+  const fullDiff = execFileSync("git", ["diff", `${baseCommit}..${headCommit}`], {
+    cwd: repoCheckoutDir,
+    encoding: "utf8",
+    maxBuffer: 50 * 1024 * 1024,
+  });
+  fs.writeFileSync(diffPatchPath, fullDiff, "utf8");
+  const bundleRef = "refs/dd-eval/result";
+  execFileSync("git", ["update-ref", bundleRef, headCommit], {
+    cwd: repoCheckoutDir,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  try {
+    execFileSync("git", ["bundle", "create", resultBundlePath, `${baseCommit}..${bundleRef}`], {
+      cwd: repoCheckoutDir,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+  } finally {
+    try {
+      execFileSync("git", ["update-ref", "-d", bundleRef], { cwd: repoCheckoutDir, stdio: "ignore" });
+    } catch {
+      // ignore
+    }
+  }
+  return { diffPatchPath, resultBundlePath };
+}
+
+function runCellObjectiveChecks(
+  repoCheckoutDir: string,
+  cellRoot: string,
+  headCommit: string,
+  evalCase: EvalCase,
+): CheckResult[] {
+  const checks: CheckResult[] = [];
+  if (evalCase.checks.length === 0 || !headCommit) return checks;
+  const checkWt = path.join(cellRoot, "check-wt");
+  if (fs.existsSync(checkWt)) {
+    try {
+      removeWorktree(repoCheckoutDir, checkWt);
+    } catch {
+      fs.rmSync(checkWt, { recursive: true, force: true });
+    }
+  }
+  createWorktree(repoCheckoutDir, checkWt, headCommit);
+  try {
+    if (evalCase.setupCommands.length > 0) {
+      runSetupCommands(checkWt, evalCase.setupCommands);
+    }
+    for (const chk of evalCase.checks) {
+      checks.push(runShellCheck(checkWt, chk));
+    }
+  } finally {
+    removeWorktree(repoCheckoutDir, checkWt);
+  }
+  return checks;
+}
+
+function resetInterruptedSqliteState(runHomeDir: string, repoCheckoutDir: string): string | null {
+  const dbPath = path.join(runHomeDir, "coordinator.sqlite");
+  const now = new Date().toISOString();
+  const db = new DatabaseSync(dbPath);
+  let runId: string | null = null;
+  const worktreesToClean: string[] = [];
+  try {
+    db.exec("PRAGMA busy_timeout = 5000");
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const runRow = db
+        .prepare("SELECT run_id, status FROM runs ORDER BY created_at DESC LIMIT 1")
+        .get() as { run_id?: string; status?: string } | undefined;
+      if (!runRow?.run_id) {
+        db.exec("COMMIT");
+        return null;
+      }
+      runId = String(runRow.run_id);
+
+      const works = db
+        .prepare("SELECT work_id, status, parent_work_id, depends_on_json, attempt FROM works WHERE run_id = ?")
+        .all(runId) as Array<{
+        work_id: string;
+        status: string;
+        parent_work_id: string | null;
+        depends_on_json: string;
+        attempt: number;
+      }>;
+
+      const parentIds = new Set(
+        works.filter((w) => w.parent_work_id !== null).map((w) => String(w.parent_work_id)),
+      );
+      const statusById = new Map(works.map((w) => [String(w.work_id), String(w.status)]));
+
+      let hasResetOrActiveWorks = false;
+      for (const w of works) {
+        if (w.status !== "done" && w.status !== "cancelled") {
+          hasResetOrActiveWorks = true;
+        }
+        if (w.status !== "running" && w.status !== "failed") {
+          continue;
+        }
+        const wid = String(w.work_id);
+        worktreesToClean.push(wid);
+        if (parentIds.has(wid)) {
+          db.prepare(
+            "UPDATE works SET status = 'waiting_children', host_id = NULL, lease_id = NULL, lease_until = NULL, error = NULL, updated_at = ? WHERE run_id = ? AND work_id = ?",
+          ).run(now, runId, wid);
+        } else {
+          let deps: string[] = [];
+          try {
+            const parsed = JSON.parse(w.depends_on_json || "[]") as unknown;
+            if (Array.isArray(parsed)) deps = parsed.map((d) => String(d));
+          } catch {
+            deps = [];
+          }
+          const hasIncompleteDep = deps.some((d) => statusById.get(d) !== "done");
+          const nextStatus = hasIncompleteDep ? "pending" : "ready";
+          const nextAttempt = hasIncompleteDep ? Number(w.attempt || 1) : Number(w.attempt || 1) + 1;
+          db.prepare(
+            "UPDATE works SET status = ?, attempt = ?, host_id = NULL, lease_id = NULL, lease_until = NULL, error = NULL, updated_at = ? WHERE run_id = ? AND work_id = ?",
+          ).run(nextStatus, nextAttempt, now, runId, wid);
+        }
+      }
+
+      // Refresh ready / waiting_children timestamps so pause duration does not trip pickup_timeout_exceeded
+      db.prepare(
+        "UPDATE works SET updated_at = ? WHERE run_id = ? AND status IN ('ready', 'waiting_children')",
+      ).run(now, runId);
+
+      if (hasResetOrActiveWorks || runRow.status !== "completed") {
+        db.prepare("UPDATE runs SET status = 'running', updated_at = ? WHERE run_id = ?").run(now, runId);
+      }
+
+      db.prepare("UPDATE sessions SET status = 'idle', current_work_id = NULL, updated_at = ? WHERE status = 'busy'").run(
+        now,
+      );
+      db.exec("COMMIT");
+    } catch (err) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {
+        // ignore rollback error
+      }
+      throw err;
+    }
+  } finally {
+    db.close();
+  }
+
+  if (runId && worktreesToClean.length > 0) {
+    const wtRoot = path.join(runHomeDir, "worktrees", runId);
+    if (fs.existsSync(wtRoot)) {
+      for (const wid of worktreesToClean) {
+        for (const entry of fs.readdirSync(wtRoot)) {
+          if (entry === wid || entry.startsWith(`${wid}-`)) {
+            fs.rmSync(path.join(wtRoot, entry), { recursive: true, force: true });
+          }
+        }
+      }
+    }
+  }
+  try {
+    execFileSync("git", ["worktree", "prune"], { cwd: repoCheckoutDir, stdio: "ignore" });
+  } catch {
+    // ignore
+  }
+  return runId;
+}
+
 async function runSubjectCell(
   cell: MatrixCellSpec,
   opts: RunMatrixOptions,
@@ -238,85 +477,29 @@ async function runSubjectCell(
       profileName: profile?.name,
       stopAfterStage,
     });
-    let run = started.run;
-    runId = run.runId;
+    runId = started.run.runId;
 
-    // Deterministic HITL auto-answering loop using canonical hitl-answers.yaml
-    const maxHitl = opts.maxHitlRounds ?? 8;
-    let hitlCount = 0;
-    let hitlError: string | undefined;
-
-    while (run.status === "waiting_human" && hitlCount < maxHitl) {
-      const waitingWorks = coordinator.listWorks(runId).filter((w) => w.status === "waiting_human");
-      if (waitingWorks.length === 0) break;
-      let blockedApproval = false;
-      for (const w of waitingWorks) {
-        const resolved = resolveHitlAnswer(opts.evalCase.hitl, w.stageId, w.question);
-        if (w.requiresApproval && !resolved.approve) {
-          hitlError = `Approval gate on stage "${w.stageId}" (${w.workId}) was not approved by hitl-answers.yaml`;
-          blockedApproval = true;
-          break;
-        }
-        coordinator.answerHuman(runId, w.workId, resolved.answer, resolved.approve);
-      }
-      if (blockedApproval) break;
-      hitlCount += 1;
-      run = await engine.driveRun(runId);
-    }
-
-    if (!hitlError && run.status === "waiting_human") {
-      hitlError = `HITL round limit (${maxHitl}) exceeded while waiting on human input`;
-    }
+    const { run, hitlError } = await driveRunHitlLoop(
+      engine,
+      coordinator,
+      runId,
+      started.run,
+      opts.evalCase,
+      opts.maxHitlRounds ?? 8,
+    );
 
     headCommit = run.headCommit;
     const flowMetrics = extractFlowMetrics(coordinator, runId, Date.now() - t0);
-
-    let diffPatchPath: string | undefined;
-    let resultBundlePath: string | undefined;
-    if (headCommit && baseCommit && headCommit !== baseCommit) {
-      diffPatchPath = path.join(cellRoot, "diff.patch");
-      resultBundlePath = path.join(cellRoot, "result.bundle");
-      const fullDiff = execFileSync("git", ["diff", `${baseCommit}..${headCommit}`], {
-        cwd: repoCheckoutDir,
-        encoding: "utf8",
-        maxBuffer: 50 * 1024 * 1024,
-      });
-      fs.writeFileSync(diffPatchPath, fullDiff, "utf8");
-      const bundleRef = "refs/dd-eval/result";
-      execFileSync("git", ["update-ref", bundleRef, headCommit], {
-        cwd: repoCheckoutDir,
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-      try {
-        execFileSync("git", ["bundle", "create", resultBundlePath, `${baseCommit}..${bundleRef}`], {
-          cwd: repoCheckoutDir,
-          stdio: ["ignore", "pipe", "pipe"],
-        });
-      } finally {
-        try {
-          execFileSync("git", ["update-ref", "-d", bundleRef], { cwd: repoCheckoutDir, stdio: "ignore" });
-        } catch {
-          // ignore
-        }
-      }
-    }
-
-    // Run objective checks[] against `headCommit` in a clean worktree (re-hydrating setupCommands if needed)
-    const checks: CheckResult[] = [];
-    if (!hitlError && run.status === "completed" && opts.evalCase.checks.length > 0) {
-      const checkWt = path.join(cellRoot, "check-wt");
-      createWorktree(repoCheckoutDir, checkWt, headCommit);
-      try {
-        if (opts.evalCase.setupCommands.length > 0) {
-          runSetupCommands(checkWt, opts.evalCase.setupCommands);
-        }
-        for (const chk of opts.evalCase.checks) {
-          checks.push(runShellCheck(checkWt, chk));
-        }
-      } finally {
-        removeWorktree(repoCheckoutDir, checkWt);
-      }
-    }
+    const { diffPatchPath, resultBundlePath } = exportCellGitArtifacts(
+      repoCheckoutDir,
+      cellRoot,
+      baseCommit,
+      headCommit,
+    );
+    const checks =
+      !hitlError && run.status === "completed"
+        ? runCellObjectiveChecks(repoCheckoutDir, cellRoot, headCommit, opts.evalCase)
+        : [];
 
     return {
       cell,
@@ -347,6 +530,138 @@ async function runSubjectCell(
             hitlTurns: 0,
             durationMs: Date.now() - t0,
             usage: null,
+          };
+    return {
+      cell,
+      caseId: opts.evalCase.id,
+      runId: runId || "unregistered",
+      runHomeDir,
+      repoCheckoutDir,
+      repoSource: opts.evalCase.repo,
+      baseCommit,
+      headCommit,
+      flowMetrics,
+      checks: [],
+      error: cellError,
+    };
+  } finally {
+    coordinator?.close();
+  }
+}
+
+async function resumeSubjectCell(
+  cell: MatrixCellSpec,
+  opts: RunMatrixOptions,
+  adapters: Record<string, HarnessAdapter>,
+  profile?: HarnessProfile,
+  prior?: CellEvalArtifact,
+): Promise<CellEvalArtifact> {
+  const cellRoot = path.join(opts.outDir, "cells", cell.id);
+  const runHomeDir = path.join(cellRoot, "flow-home");
+  const repoCheckoutDir = path.join(cellRoot, "repo");
+  const dbPath = path.join(runHomeDir, "coordinator.sqlite");
+
+  if (!fs.existsSync(dbPath) || !fs.existsSync(repoCheckoutDir)) {
+    fs.rmSync(cellRoot, { recursive: true, force: true });
+    return runSubjectCell(cell, opts, adapters, profile);
+  }
+
+  const t0 = Date.now();
+  let coordinator: LocalCoordinator | null = null;
+  let runId = prior?.runId ?? "";
+  let baseCommit = prior?.baseCommit ?? "";
+  let headCommit = prior?.headCommit ?? "";
+
+  try {
+    const recoveredRunId = resetInterruptedSqliteState(runHomeDir, repoCheckoutDir);
+    if (!recoveredRunId) {
+      fs.rmSync(cellRoot, { recursive: true, force: true });
+      return runSubjectCell(cell, opts, adapters, profile);
+    }
+    runId = recoveredRunId;
+    coordinator = new LocalCoordinator(dbPath);
+    const existingRun = coordinator.getRun(runId);
+    if (!existingRun) {
+      coordinator.close();
+      coordinator = null;
+      fs.rmSync(cellRoot, { recursive: true, force: true });
+      return runSubjectCell(cell, opts, adapters, profile);
+    }
+    baseCommit = existingRun.baseCommit;
+    headCommit = existingRun.headCommit;
+
+    const engine = new FlowEngine({
+      homeDir: runHomeDir,
+      coordinator,
+      adapters,
+      localRepoRoot: repoCheckoutDir,
+      defaultHarness: profile?.harness ?? cell.harness,
+      defaultModel: profile?.model ?? cell.model,
+      defaultEffort: cell.effort ?? profile?.effort ?? opts.effort,
+      profile,
+      libraryDir: opts.libraryDir,
+      concurrency: 4,
+    });
+
+    const { run, hitlError } =
+      existingRun.status === "completed"
+        ? { run: existingRun, hitlError: undefined }
+        : await (async () => {
+            const driven = await engine.driveRun(runId);
+            return driveRunHitlLoop(
+              engine,
+              coordinator!,
+              runId,
+              driven,
+              opts.evalCase,
+              opts.maxHitlRounds ?? 8,
+            );
+          })();
+
+    headCommit = run.headCommit;
+    const totalMs = (prior?.flowMetrics.durationMs ?? 0) + (Date.now() - t0);
+    const flowMetrics = extractFlowMetrics(coordinator, runId, totalMs);
+    const { diffPatchPath, resultBundlePath } = exportCellGitArtifacts(
+      repoCheckoutDir,
+      cellRoot,
+      baseCommit,
+      headCommit,
+    );
+    const checks =
+      !hitlError && run.status === "completed"
+        ? runCellObjectiveChecks(repoCheckoutDir, cellRoot, headCommit, opts.evalCase)
+        : [];
+
+    return {
+      cell,
+      caseId: opts.evalCase.id,
+      runId,
+      runHomeDir,
+      repoCheckoutDir,
+      repoSource: opts.evalCase.repo,
+      diffPatchPath,
+      resultBundlePath,
+      baseCommit,
+      headCommit,
+      flowMetrics,
+      checks,
+      error: hitlError,
+    };
+  } catch (err) {
+    const cellError = err instanceof Error ? err.message : String(err);
+    const totalMs = (prior?.flowMetrics.durationMs ?? 0) + (Date.now() - t0);
+    const flowMetrics =
+      coordinator && runId
+        ? extractFlowMetrics(coordinator, runId, totalMs)
+        : {
+            runId: runId || "unregistered",
+            runStatus: "failed",
+            stagesVisited: prior?.flowMetrics.stagesVisited ?? [],
+            totalWorks: prior?.flowMetrics.totalWorks ?? 0,
+            repairRounds: prior?.flowMetrics.repairRounds ?? 0,
+            hitlTurns: prior?.flowMetrics.hitlTurns ?? 0,
+            durationMs: totalMs,
+            usage: prior?.flowMetrics.usage ?? null,
           };
     return {
       cell,
@@ -673,36 +988,94 @@ export async function runMatrixEval(opts: RunMatrixOptions): Promise<MatrixEvalR
     };
   });
 
-  const evalId = makeEvalId(opts.evalCase.id);
+  const evalId = opts.evalId ?? makeEvalId(opts.evalCase.id);
+  const statePath = path.join(opts.outDir, "eval-state.json");
+  const createdAt = opts.existingCreatedAt ?? new Date().toISOString();
   fs.mkdirSync(opts.outDir, { recursive: true });
 
-  const artifacts: CellEvalArtifact[] = new Array<CellEvalArtifact>(resolvedCells.length);
+  const existingById = new Map(
+    (opts.existingArtifacts ?? []).map((a) => [a.cell.id, a]),
+  );
+  const artifacts: Array<CellEvalArtifact | undefined> = resolvedCells.map((entry) => {
+    if (!opts.resumeInterrupted) return undefined;
+    const prev = existingById.get(entry.cell.id);
+    if (prev && !prev.error && prev.flowMetrics.runStatus === "completed") {
+      return prev;
+    }
+    return undefined;
+  });
+
+  const expectedCells = resolvedCells.map((e) => e.cell);
+  const checkpointState = (status: "running" | "completed" | "failed"): void => {
+    const snapshot: SavedEvalState = {
+      version: 1,
+      evalId,
+      status,
+      caseId: opts.evalCase.id,
+      caseDir: opts.evalCase.caseDir,
+      caseTier: opts.evalCase.tier ?? null,
+      caseComplexity: opts.evalCase.complexity ?? null,
+      caseFlow: opts.evalCase.flow,
+      expectedCheckCount: opts.evalCase.checks.length,
+      expectedCells,
+      ...(opts.runConfig ? { runConfig: opts.runConfig } : {}),
+      taskPrompt: opts.evalCase.taskPrompt,
+      createdAt,
+      updatedAt: new Date().toISOString(),
+      artifacts: artifacts.filter((a): a is CellEvalArtifact => Boolean(a)),
+    };
+    atomicWriteJsonFile(statePath, snapshot);
+  };
+
+  checkpointState("running");
   let cursor = 0;
+  let anyCellExecuted = false;
 
   const workers = Array.from({ length: limit }, async () => {
     for (;;) {
       const idx = cursor++;
       if (idx >= resolvedCells.length) return;
       const entry = resolvedCells[idx]!;
-      artifacts[idx] = await runSubjectCell(entry.cell, opts, adapters, entry.profile);
+      const alreadyDone = artifacts[idx];
+      if (alreadyDone) {
+        if (alreadyDone.checks.length < opts.evalCase.checks.length && alreadyDone.headCommit) {
+          anyCellExecuted = true;
+          const cellRoot = path.join(opts.outDir, "cells", entry.cell.id);
+          const checkRepoDir = fs.existsSync(alreadyDone.repoCheckoutDir)
+            ? alreadyDone.repoCheckoutDir
+            : path.join(cellRoot, "repo");
+          try {
+            const checks = runCellObjectiveChecks(
+              checkRepoDir,
+              cellRoot,
+              alreadyDone.headCommit,
+              opts.evalCase,
+            );
+            artifacts[idx] = { ...alreadyDone, checks };
+          } catch (err) {
+            artifacts[idx] = {
+              ...alreadyDone,
+              checks: [],
+              error: err instanceof Error ? err.message : String(err),
+            };
+          }
+          checkpointState("running");
+        }
+        continue;
+      }
+      anyCellExecuted = true;
+      const prior = opts.resumeInterrupted ? existingById.get(entry.cell.id) : undefined;
+      artifacts[idx] = opts.resumeInterrupted
+        ? await resumeSubjectCell(entry.cell, opts, adapters, entry.profile, prior)
+        : await runSubjectCell(entry.cell, opts, adapters, entry.profile);
+      checkpointState("running");
     }
   });
   await Promise.all(workers);
 
-  const savedState: SavedEvalState = {
-    version: 1,
-    evalId,
-    caseId: opts.evalCase.id,
-    caseDir: opts.evalCase.caseDir,
-    caseTier: opts.evalCase.tier ?? null,
-    caseComplexity: opts.evalCase.complexity ?? null,
-    caseFlow: opts.evalCase.flow,
-    expectedCheckCount: opts.evalCase.checks.length,
-    taskPrompt: opts.evalCase.taskPrompt,
-    createdAt: new Date().toISOString(),
-    artifacts,
-  };
-  fs.writeFileSync(path.join(opts.outDir, "eval-state.json"), `${JSON.stringify(savedState, null, 2)}\n`, "utf8");
+  const completedArtifacts = artifacts.filter((a): a is CellEvalArtifact => Boolean(a));
+  const anySubjectFailed = completedArtifacts.some((a) => Boolean(a.error) || a.flowMetrics.runStatus !== "completed");
+  checkpointState(anySubjectFailed ? "failed" : "completed");
 
   const judgeConc = opts.judgeConcurrency ?? 1;
   const semaphores = new Map<string, AsyncSemaphore>();
@@ -712,32 +1085,81 @@ export async function runMatrixEval(opts: RunMatrixOptions): Promise<MatrixEvalR
     }
   }
 
-  const primaryPromise = judgeAllCells({
-    evalId,
-    caseId: opts.evalCase.id,
-    caseDir: opts.evalCase.caseDir,
-    caseTier: opts.evalCase.tier ?? null,
-    caseComplexity: opts.evalCase.complexity ?? null,
-    caseFlow: opts.evalCase.flow,
-    expectedCheckCount: opts.evalCase.checks.length,
-    taskPrompt: opts.evalCase.taskPrompt,
-    assessment: opts.evalCase.assessment,
-    artifacts,
-    judgeAdapter,
-    judgeModel: opts.judgeModel,
-    judgeEffort: opts.judgeEffort,
-    concurrency: judgeConc,
-    semaphore: semaphores.get(opts.judgeHarness),
-    skipGrandJudge: opts.skipGrandJudge,
-  }).then((rep) => {
-    writeReportFiles(opts.outDir, rep);
-    return rep;
-  });
+  const isExistingReportValid = (
+    reportDir: string,
+    harness: string,
+    model?: string,
+  ): MatrixEvalReport | null => {
+    if (!opts.resumeInterrupted || anyCellExecuted) return null;
+    const rp = path.join(reportDir, "report.json");
+    if (!fs.existsSync(rp)) return null;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(rp, "utf8")) as MatrixEvalReport;
+      if (parsed.evalId !== evalId || parsed.judgeHarness !== harness) return null;
+      if ((parsed.judgeModel ?? undefined) !== (model ?? undefined)) return null;
+      if (opts.skipGrandJudge && parsed.grandJudgeSummary !== null) return null;
+      if (!opts.skipGrandJudge && parsed.grandJudgeSummary === null && completedArtifacts.length > 0) return null;
+      if (completedArtifacts.length !== parsed.cells.length) return null;
+      const existingByCell = new Map(parsed.cells.map((c) => [c.cell.id, c]));
+      for (const a of completedArtifacts) {
+        const prevCell = existingByCell.get(a.cell.id);
+        if (!prevCell) return null;
+        if (prevCell.runId !== a.runId) return null;
+        if (prevCell.headCommit !== a.headCommit) return null;
+        if (prevCell.flowMetrics.runStatus !== a.flowMetrics.runStatus) return null;
+        if (prevCell.flowMetrics.totalWorks !== a.flowMetrics.totalWorks) return null;
+        if (prevCell.checks.length !== a.checks.length) return null;
+        if ((prevCell.error ?? undefined) !== (a.error ?? undefined)) return null;
+      }
+      return parsed;
+    } catch {
+      return null;
+    }
+  };
+
+  const reusedPrimary = isExistingReportValid(opts.outDir, opts.judgeHarness, opts.judgeModel);
+  const primaryPromise = reusedPrimary
+    ? Promise.resolve(reusedPrimary)
+    : judgeAllCells({
+        evalId,
+        caseId: opts.evalCase.id,
+        caseDir: opts.evalCase.caseDir,
+        caseTier: opts.evalCase.tier ?? null,
+        caseComplexity: opts.evalCase.complexity ?? null,
+        caseFlow: opts.evalCase.flow,
+        expectedCheckCount: opts.evalCase.checks.length,
+        taskPrompt: opts.evalCase.taskPrompt,
+        assessment: opts.evalCase.assessment,
+        artifacts: completedArtifacts,
+        judgeAdapter,
+        judgeModel: opts.judgeModel,
+        judgeEffort: opts.judgeEffort,
+        concurrency: judgeConc,
+        semaphore: semaphores.get(opts.judgeHarness),
+        skipGrandJudge: opts.skipGrandJudge,
+      }).then((rep) => {
+        writeReportFiles(opts.outDir, rep);
+        return rep;
+      });
 
   const additionalPromises = additionalJudges.map(async (jSpec) => {
     const t0 = Date.now();
     const slug = formatJudgeSlug(jSpec);
     const judgeOutDir = path.join(opts.outDir, "reports", slug);
+    const reusedExtra = isExistingReportValid(judgeOutDir, jSpec.harness, jSpec.model);
+    if (reusedExtra) {
+      opts.onAdditionalJudgeResult?.({
+        target: opts.outDir,
+        evalId: reusedExtra.evalId,
+        judge: jSpec,
+        judgeSlug: slug,
+        outDir: judgeOutDir,
+        report: reusedExtra,
+        error: null,
+        durationMs: 0,
+      });
+      return;
+    }
     try {
       const rep = await judgeAllCells({
         evalId,
@@ -749,7 +1171,7 @@ export async function runMatrixEval(opts: RunMatrixOptions): Promise<MatrixEvalR
         expectedCheckCount: opts.evalCase.checks.length,
         taskPrompt: opts.evalCase.taskPrompt,
         assessment: opts.evalCase.assessment,
-        artifacts,
+        artifacts: completedArtifacts,
         judgeAdapter: adapters[jSpec.harness]!,
         judgeModel: jSpec.model,
         judgeEffort: jSpec.effort,
@@ -788,6 +1210,74 @@ export async function runMatrixEval(opts: RunMatrixOptions): Promise<MatrixEvalR
     throw primarySettled.reason;
   }
   return primarySettled.value;
+}
+
+export async function resumeMatrixEval(opts: ResumeMatrixOptions): Promise<{
+  evalCase: EvalCase;
+  savedConfig?: SavedRunConfig;
+  report: MatrixEvalReport;
+}> {
+  const evalDir = path.resolve(opts.evalDir);
+  const statePath = path.join(evalDir, "eval-state.json");
+  if (!fs.existsSync(statePath)) {
+    throw new Error(`Missing eval-state.json in ${evalDir}`);
+  }
+  const saved = JSON.parse(fs.readFileSync(statePath, "utf8")) as SavedEvalState;
+  const evalCase = loadEvalCase(saved.caseDir);
+  const cells: MatrixCellSpec[] =
+    Array.isArray(saved.expectedCells) && saved.expectedCells.length > 0
+      ? saved.expectedCells
+      : saved.artifacts.map((a) => a.cell);
+  if (cells.length === 0) {
+    throw new Error(`Cannot resume ${evalDir}: no expectedCells or artifacts recorded in eval-state.json`);
+  }
+
+  const savedCfg = saved.runConfig;
+  let judgeHarness = opts.judgeHarness;
+  let judgeModel = opts.judgeModel;
+  let judgeEffort = opts.judgeEffort;
+  let additionalJudges = opts.additionalJudges;
+
+  if (!judgeHarness && savedCfg?.judgesSpec) {
+    const parsed = parseJudgesSpec(savedCfg.judgesSpec);
+    judgeHarness = parsed[0]!.harness;
+    judgeModel = parsed[0]!.model;
+    judgeEffort = parsed[0]!.effort;
+    if (!additionalJudges && parsed.length > 1) {
+      additionalJudges = parsed.slice(1);
+    }
+  } else if (!judgeHarness && savedCfg?.judgeSpec) {
+    const parsed = parseJudgeSpec(savedCfg.judgeSpec);
+    judgeHarness = parsed.harness;
+    judgeModel = parsed.model;
+    judgeEffort = parsed.effort;
+  }
+
+  const report = await runMatrixEval({
+    evalCase,
+    cells,
+    outDir: evalDir,
+    evalId: saved.evalId,
+    runConfig: savedCfg,
+    existingCreatedAt: saved.createdAt,
+    existingArtifacts: saved.artifacts,
+    resumeInterrupted: true,
+    libraryDir: opts.libraryDir ?? savedCfg?.libraryDir ?? path.resolve(evalDir),
+    judgeHarness: judgeHarness ?? "claude",
+    judgeModel,
+    judgeEffort,
+    additionalJudges,
+    onAdditionalJudgeResult: opts.onAdditionalJudgeResult,
+    effort: opts.effort ?? savedCfg?.effort,
+    profiles: opts.profiles,
+    adapters: opts.adapters,
+    concurrency: opts.concurrency ?? savedCfg?.concurrency,
+    judgeConcurrency: opts.judgeConcurrency ?? savedCfg?.judgeConcurrency,
+    stopAfterStage: opts.stopAfterStage ?? savedCfg?.stopAfterStage,
+    skipGrandJudge: opts.skipGrandJudge ?? savedCfg?.skipGrandJudge,
+  });
+
+  return { evalCase, savedConfig: savedCfg, report };
 }
 
 /**

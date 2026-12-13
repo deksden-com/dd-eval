@@ -12,6 +12,17 @@ import {
   recordBenchmarkEntries,
 } from "./archive.js";
 import { loadCaseCatalog, loadEvalCase, parseMatrixSpec } from "./case-loader.js";
+import { withFileLock } from "./file-lock.js";
+import {
+  assertNoActiveJob,
+  inspectEvalStatus,
+  jobLockPath,
+  readJobRecord,
+  renderStatusReport,
+  spawnDetachedEval,
+  writeJobRecord,
+  type SavedRunConfig,
+} from "./job.js";
 import {
   assertDistinctBenchmarkJudgeKeys,
   type BatchRejudgeItemResult,
@@ -20,13 +31,20 @@ import {
   parseJudgeSpec,
   parseJudgesSpec,
   rejudgeBatch,
+  resumeMatrixEval,
   runMatrixEval,
+  type SavedEvalState,
 } from "./matrix-runner.js";
 import { renderMarkdownReport } from "./report.js";
-import type { MatrixEvalReport } from "./types.js";
+import type { EvalCase, MatrixEvalReport } from "./types.js";
+
+const IS_DETACHED_CHILD = process.env.DD_EVAL_DETACHED_CHILD === "1";
+const DETACHED_JOB_TOKEN = process.env.DD_EVAL_JOB_TOKEN;
+delete process.env.DD_EVAL_DETACHED_CHILD;
+delete process.env.DD_EVAL_JOB_TOKEN;
 
 const EFFORT_LEVELS = new Set<EffortLevel>(["low", "medium", "high", "xhigh", "max"]);
-const BOOLEAN_FLAGS = new Set(["json", "help", "skip-grand-judge", "prune-repos", "update-archive"]);
+const BOOLEAN_FLAGS = new Set(["json", "help", "skip-grand-judge", "prune-repos", "update-archive", "detach"]);
 const VALUE_FLAGS = new Set([
   "matrix",
   "judge",
@@ -63,8 +81,26 @@ const ALLOWED_FLAGS_BY_CMD: Record<string, Set<string>> = {
     "concurrency",
     "judge-concurrency",
     "skip-grand-judge",
+    "detach",
     "json",
   ]),
+  resume: new Set([
+    "profiles",
+    "judge",
+    "judges",
+    "effort",
+    "until",
+    "archive-dir",
+    "prune-repos",
+    "benchmarks-file",
+    "library-dir",
+    "concurrency",
+    "judge-concurrency",
+    "skip-grand-judge",
+    "detach",
+    "json",
+  ]),
+  status: new Set(["json"]),
   archive: new Set(["out", "prune-repos", "json"]),
   rejudge: new Set([
     "targets-dir",
@@ -78,6 +114,7 @@ const ALLOWED_FLAGS_BY_CMD: Record<string, Set<string>> = {
     "update-archive",
     "benchmarks-file",
     "skip-grand-judge",
+    "detach",
     "json",
   ]),
   report: new Set([]),
@@ -258,11 +295,181 @@ function usage(): string {
     "Commands:",
     "  dd-eval list [<casesDir>] [--json]",
     "  dd-eval validate <caseDir> [--json]",
-    "  dd-eval run <caseDir> --matrix <spec> [--profiles <file>] [--judge <harness[:model][@effort]> | --judges <spec1,spec2,...>] [--effort <low|medium|high|xhigh|max>] [--until <stage>] [--out <dir>] [--archive-dir <dir>] [--prune-repos] [--benchmarks-file <file>] [--library-dir <dir>] [--concurrency <n>] [--judge-concurrency <n>] [--skip-grand-judge] [--json]",
+    "  dd-eval run <caseDir> --matrix <spec> [--profiles <file>] [--judge <harness[:model][@effort]> | --judges <spec1,spec2,...>] [--effort <low|medium|high|xhigh|max>] [--until <stage>] [--out <dir>] [--archive-dir <dir>] [--prune-repos] [--benchmarks-file <file>] [--library-dir <dir>] [--concurrency <n>] [--judge-concurrency <n>] [--skip-grand-judge] [--detach] [--json]",
+    "  dd-eval resume <evalDir> [--profiles <file>] [--judge <harness[:model][@effort]> | --judges <spec1,spec2,...>] [--effort <low|medium|high|xhigh|max>] [--until <stage>] [--archive-dir <dir>] [--prune-repos] [--benchmarks-file <file>] [--library-dir <dir>] [--concurrency <n>] [--judge-concurrency <n>] [--skip-grand-judge] [--detach] [--json]",
+    "  dd-eval status <evalDir> [--json]",
     "  dd-eval archive <evalDir> [--out <file.tar.zst>] [--prune-repos] [--json]",
-    "  dd-eval rejudge <target1> [target2 ...] [--targets-dir <dir>] [--out <dir>] [--assessment <file>] [--judge <harness[:model][@effort]> | --judges <spec1,spec2,...>] [--effort <low|medium|high|xhigh|max>] [--concurrency <n>] [--provider-concurrency <n>] [--update-archive] [--benchmarks-file <file>] [--skip-grand-judge] [--json]",
+    "  dd-eval rejudge <target1> [target2 ...] [--targets-dir <dir>] [--out <dir>] [--assessment <file>] [--judge <harness[:model][@effort]> | --judges <spec1,spec2,...>] [--effort <low|medium|high|xhigh|max>] [--concurrency <n>] [--provider-concurrency <n>] [--update-archive] [--benchmarks-file <file>] [--skip-grand-judge] [--detach] [--json]",
     "  dd-eval report <evalDir|archive.tar.zst>",
   ].join("\n");
+}
+
+function currentCliEntryPath(): string {
+  return fileURLToPath(import.meta.url);
+}
+
+async function maybeHandleDetach(
+  command: "run" | "rejudge" | "resume",
+  outDir: string,
+  flags: Record<string, string | boolean>,
+  argv: string[],
+  asJson: boolean,
+): Promise<boolean> {
+  if (flags.detach !== true || IS_DETACHED_CHILD) {
+    return false;
+  }
+  const job = await spawnDetachedEval({
+    cliEntryPath: currentCliEntryPath(),
+    rawArgs: argv,
+    outDir,
+    command,
+  });
+  if (asJson) {
+    console.log(JSON.stringify(job, null, 2));
+  } else {
+    console.log(`Detached dd-eval ${command} started (pid=${job.pid})`);
+    console.log(`  Out: ${job.outDir}`);
+    console.log(`  Log: ${job.logPath}`);
+    console.log(`  Status: dd-eval status ${job.outDir}`);
+  }
+  return true;
+}
+
+async function withTrackedJob<T>(
+  outDir: string,
+  command: "run" | "rejudge" | "resume",
+  argv: string[],
+  fn: () => Promise<T>,
+): Promise<T> {
+  const baseRecord = await withFileLock(jobLockPath(outDir), undefined, () => {
+    assertNoActiveJob(outDir);
+    const existing = readJobRecord(outDir);
+    const now = new Date().toISOString();
+    const isSameDetachedInstance =
+      existing &&
+      existing.pid === process.pid &&
+      Boolean(DETACHED_JOB_TOKEN) &&
+      existing.token === DETACHED_JOB_TOKEN;
+    const record = isSameDetachedInstance
+      ? { ...existing, command, status: "running" as const, updatedAt: now }
+      : {
+          version: 1 as const,
+          pid: process.pid,
+          ...(DETACHED_JOB_TOKEN ? { token: DETACHED_JOB_TOKEN } : {}),
+          command,
+          status: "running" as const,
+          outDir: path.resolve(outDir),
+          logPath: path.join(path.resolve(outDir), "eval.log"),
+          args: argv,
+          startedAt: now,
+          updatedAt: now,
+        };
+    writeJobRecord(outDir, record);
+    return record;
+  });
+  try {
+    const res = await fn();
+    const doneAt = new Date().toISOString();
+    await withFileLock(jobLockPath(outDir), undefined, () => {
+      writeJobRecord(outDir, {
+        ...baseRecord,
+        status: "completed",
+        updatedAt: doneAt,
+        finishedAt: doneAt,
+      });
+    });
+    return res;
+  } catch (err) {
+    const failAt = new Date().toISOString();
+    try {
+      await withFileLock(jobLockPath(outDir), undefined, () => {
+        writeJobRecord(outDir, {
+          ...baseRecord,
+          status: "failed",
+          updatedAt: failAt,
+          finishedAt: failAt,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
+    } catch {
+      // preserve original failure
+    }
+    throw err;
+  }
+}
+
+function finalizeRunOutput(opts: {
+  outDir: string;
+  evalCase: EvalCase;
+  report: MatrixEvalReport;
+  additionalResults: BatchRejudgeItemResult[];
+  archiveDir?: string;
+  pruneRepos: boolean;
+  benchmarksFile?: string;
+  asJson: boolean;
+}): void {
+  let savedArchivePath: string | null = null;
+  if (opts.archiveDir) {
+    const arch = archiveEvalDir(opts.outDir, {
+      outDir: path.resolve(opts.archiveDir),
+      pruneRepos: opts.pruneRepos,
+    });
+    savedArchivePath = arch.archivePath;
+  } else if (opts.pruneRepos) {
+    const arch = archiveEvalDir(opts.outDir, { pruneRepos: true });
+    savedArchivePath = arch.archivePath;
+  }
+
+  if (opts.benchmarksFile) {
+    const allEntries = [
+      ...buildBenchmarkEntries(opts.report, opts.evalCase, savedArchivePath),
+      ...opts.additionalResults.flatMap((extra) =>
+        extra.report ? buildBenchmarkEntries(extra.report, opts.evalCase, savedArchivePath) : [],
+      ),
+    ];
+    recordBenchmarkEntries(opts.benchmarksFile, allEntries);
+  }
+
+  if (opts.asJson) {
+    console.log(
+      JSON.stringify(
+        {
+          outDir: opts.outDir,
+          archivePath: savedArchivePath,
+          report: opts.report,
+          ...(opts.additionalResults.length > 0
+            ? {
+                additionalReports: opts.additionalResults.map((r) => ({
+                  judge: r.judgeSlug,
+                  outDir: r.outDir,
+                  error: r.error,
+                  report: r.report,
+                })),
+              }
+            : {}),
+        },
+        null,
+        2,
+      ),
+    );
+  } else {
+    console.log(renderMarkdownReport(opts.report));
+    console.log(`Saved report to ${path.join(opts.outDir, "report.md")} and ${path.join(opts.outDir, "report.json")}`);
+    for (const extra of opts.additionalResults) {
+      if (extra.error) {
+        console.error(`Additional judge "${extra.judgeSlug}" failed: ${extra.error}`);
+      } else if (extra.outDir) {
+        console.log(`Saved additional judge "${extra.judgeSlug}" report to ${extra.outDir}`);
+      }
+    }
+    if (savedArchivePath) {
+      console.log(`Archived eval to ${savedArchivePath}`);
+    }
+  }
+  const anyAdditionalFailed = opts.additionalResults.some((r) => r.error !== null);
+  if ((opts.report.cells.length > 0 && opts.report.cells.every((c) => Boolean(c.error))) || anyAdditionalFailed) {
+    process.exitCode = 1;
+  }
 }
 
 async function main(): Promise<void> {
@@ -351,94 +558,149 @@ async function main(): Promise<void> {
     const concurrency = parsePositiveIntFlag(strFlag(flags, "concurrency"), "concurrency");
     const judgeConcurrency = parsePositiveIntFlag(strFlag(flags, "judge-concurrency"), "judge-concurrency");
     const explicitProfiles = strFlag(flags, "profiles");
+    const libraryDir = path.resolve(strFlag(flags, "library-dir") ?? defaultLibraryDir());
+    const archiveDir = strFlag(flags, "archive-dir");
+    const pruneRepos = flags["prune-repos"] === true;
+    const stopAfterStage = strFlag(flags, "until");
+    const skipGrandJudge = flags["skip-grand-judge"] === true;
     const profiles =
       explicitProfiles || cells.some((c) => Boolean(c.profileName))
         ? loadMatrixProfiles(evalCase.caseDir, explicitProfiles)
         : undefined;
 
+    if (await maybeHandleDetach("run", outDir, flags, argv, asJson)) {
+      return;
+    }
+
+    const runConfig: SavedRunConfig = {
+      ...(strFlag(flags, "judge") ? { judgeSpec: strFlag(flags, "judge") } : {}),
+      ...(strFlag(flags, "judges") ? { judgesSpec: strFlag(flags, "judges") } : {}),
+      ...(effort ? { effort } : {}),
+      ...(concurrency ? { concurrency } : {}),
+      ...(judgeConcurrency ? { judgeConcurrency } : {}),
+      ...(explicitProfiles ? { profilesPath: path.resolve(explicitProfiles) } : {}),
+      libraryDir,
+      ...(stopAfterStage ? { stopAfterStage } : {}),
+      ...(archiveDir ? { archiveDir: path.resolve(archiveDir) } : {}),
+      ...(pruneRepos ? { pruneRepos: true } : {}),
+      ...(benchmarksFile ? { benchmarksFile: path.resolve(benchmarksFile) } : {}),
+      ...(skipGrandJudge ? { skipGrandJudge: true } : {}),
+    };
+
     const additionalResults: BatchRejudgeItemResult[] = [];
-    const report = await runMatrixEval({
-      evalCase,
-      cells,
-      outDir,
-      libraryDir: strFlag(flags, "library-dir") ?? defaultLibraryDir(),
-      judgeHarness: primaryJudge.harness,
-      judgeModel: primaryJudge.model,
-      judgeEffort: primaryJudge.effort,
-      additionalJudges,
-      onAdditionalJudgeResult: (item) => additionalResults.push(item),
-      effort,
-      profiles,
-      concurrency,
-      judgeConcurrency,
-      stopAfterStage: strFlag(flags, "until"),
-      skipGrandJudge: flags["skip-grand-judge"] === true,
-    });
-
-    const archiveDir = strFlag(flags, "archive-dir");
-    const pruneRepos = flags["prune-repos"] === true;
-    let savedArchivePath: string | null = null;
-    if (archiveDir) {
-      const arch = archiveEvalDir(outDir, {
-        outDir: path.resolve(archiveDir),
-        pruneRepos,
+    const report = await withTrackedJob(outDir, "run", argv, async () => {
+      const rep = await runMatrixEval({
+        evalCase,
+        cells,
+        outDir,
+        runConfig,
+        libraryDir,
+        judgeHarness: primaryJudge.harness,
+        judgeModel: primaryJudge.model,
+        judgeEffort: primaryJudge.effort,
+        additionalJudges,
+        onAdditionalJudgeResult: (item) => additionalResults.push(item),
+        effort,
+        profiles,
+        concurrency,
+        judgeConcurrency,
+        stopAfterStage,
+        skipGrandJudge,
       });
-      savedArchivePath = arch.archivePath;
-    } else if (pruneRepos) {
-      const arch = archiveEvalDir(outDir, { pruneRepos: true });
-      savedArchivePath = arch.archivePath;
+      finalizeRunOutput({
+        outDir,
+        evalCase,
+        report: rep,
+        additionalResults,
+        archiveDir,
+        pruneRepos,
+        benchmarksFile,
+        asJson,
+      });
+      return rep;
+    });
+    void report;
+    return;
+  }
+
+  if (cmd === "resume") {
+    const targetDir = positional[1];
+    if (!targetDir) {
+      throw new Error("Usage: dd-eval resume <evalDir> [--detach] [--judge ...] [--json]");
+    }
+    const evalDir = path.resolve(targetDir);
+    const statePath = path.join(evalDir, "eval-state.json");
+    if (!fs.existsSync(statePath)) {
+      throw new Error(`Missing eval-state.json in ${evalDir}`);
+    }
+    const saved = JSON.parse(fs.readFileSync(statePath, "utf8")) as SavedEvalState;
+    const effort = parseEffortFlag(flags);
+    const hasCustomJudge = flags.judge !== undefined || flags.judges !== undefined;
+    const judges = hasCustomJudge ? resolveCliJudges(flags, undefined) : [];
+    const primaryJudge = judges[0];
+    const additionalJudges = judges.length > 1 ? judges.slice(1) : undefined;
+    const benchmarksFile = strFlag(flags, "benchmarks-file") ?? saved.runConfig?.benchmarksFile;
+    if (benchmarksFile && judges.length > 0) {
+      assertDistinctBenchmarkJudgeKeys(judges);
     }
 
-    if (benchmarksFile) {
-      const allEntries = [
-        ...buildBenchmarkEntries(report, evalCase, savedArchivePath),
-        ...additionalResults.flatMap((extra) =>
-          extra.report ? buildBenchmarkEntries(extra.report, evalCase, savedArchivePath) : [],
-        ),
-      ];
-      recordBenchmarkEntries(benchmarksFile, allEntries);
+    const concurrency = parsePositiveIntFlag(strFlag(flags, "concurrency"), "concurrency");
+    const judgeConcurrency = parsePositiveIntFlag(strFlag(flags, "judge-concurrency"), "judge-concurrency");
+    const explicitLibraryDir = strFlag(flags, "library-dir");
+    const libraryDir = explicitLibraryDir
+      ? path.resolve(explicitLibraryDir)
+      : saved.runConfig?.libraryDir
+        ? path.resolve(saved.runConfig.libraryDir)
+        : defaultLibraryDir();
+    const explicitProfiles = strFlag(flags, "profiles") ?? saved.runConfig?.profilesPath;
+    const cellsNeedProfiles =
+      (saved.expectedCells ?? saved.artifacts.map((a) => a.cell)).some((c) => Boolean(c.profileName));
+    const profiles =
+      explicitProfiles || cellsNeedProfiles
+        ? loadMatrixProfiles(saved.caseDir, explicitProfiles)
+        : undefined;
+
+    if (await maybeHandleDetach("resume", evalDir, flags, argv, asJson)) {
+      return;
     }
 
-    if (asJson) {
-      console.log(
-        JSON.stringify(
-          {
-            outDir,
-            archivePath: savedArchivePath,
-            report,
-            ...(additionalResults.length > 0
-              ? {
-                  additionalReports: additionalResults.map((r) => ({
-                    judge: r.judgeSlug,
-                    outDir: r.outDir,
-                    error: r.error,
-                    report: r.report,
-                  })),
-                }
-              : {}),
-          },
-          null,
-          2,
-        ),
-      );
-    } else {
-      console.log(renderMarkdownReport(report));
-      console.log(`Saved report to ${path.join(outDir, "report.md")} and ${path.join(outDir, "report.json")}`);
-      for (const extra of additionalResults) {
-        if (extra.error) {
-          console.error(`Additional judge "${extra.judgeSlug}" failed: ${extra.error}`);
-        } else if (extra.outDir) {
-          console.log(`Saved additional judge "${extra.judgeSlug}" report to ${extra.outDir}`);
-        }
-      }
-      if (savedArchivePath) {
-        console.log(`Archived eval to ${savedArchivePath}`);
-      }
+    const additionalResults: BatchRejudgeItemResult[] = [];
+    await withTrackedJob(evalDir, "resume", argv, async () => {
+      const { evalCase, savedConfig, report } = await resumeMatrixEval({
+        evalDir,
+        profiles,
+        ...(primaryJudge ? { judgeHarness: primaryJudge.harness, judgeModel: primaryJudge.model, judgeEffort: primaryJudge.effort } : {}),
+        ...(additionalJudges ? { additionalJudges } : {}),
+        onAdditionalJudgeResult: (item) => additionalResults.push(item),
+        effort,
+        libraryDir,
+        concurrency,
+        judgeConcurrency,
+        stopAfterStage: strFlag(flags, "until"),
+        skipGrandJudge: flags["skip-grand-judge"] === true ? true : undefined,
+      });
+
+      finalizeRunOutput({
+        outDir: evalDir,
+        evalCase,
+        report,
+        additionalResults,
+        archiveDir: strFlag(flags, "archive-dir") ?? savedConfig?.archiveDir,
+        pruneRepos: flags["prune-repos"] === true || savedConfig?.pruneRepos === true,
+        benchmarksFile,
+        asJson,
+      });
+    });
+    return;
+  }
+
+  if (cmd === "status") {
+    const evalDir = positional[1];
+    if (!evalDir) {
+      throw new Error("Usage: dd-eval status <evalDir> [--json]");
     }
-    const anyAdditionalFailed = additionalResults.some((r) => r.error !== null);
-    if ((report.cells.length > 0 && report.cells.every((c) => Boolean(c.error))) || anyAdditionalFailed) {
-      process.exitCode = 1;
-    }
+    const summary = inspectEvalStatus(evalDir);
+    console.log(asJson ? JSON.stringify(summary, null, 2) : renderStatusReport(summary));
     return;
   }
 
@@ -468,39 +730,57 @@ async function main(): Promise<void> {
     const judges = resolveCliJudges(flags, effort);
     const concurrency = parsePositiveIntFlag(strFlag(flags, "concurrency"), "concurrency");
     const providerConcurrency = parsePositiveIntFlag(strFlag(flags, "provider-concurrency"), "provider-concurrency");
+    const ts = new Date().toISOString().replace(/[-:T.Z]/g, "").slice(0, 14);
+    const jobOutDir = path.resolve(
+      strFlag(flags, "out") ??
+        (targets.length === 1 && fs.existsSync(targets[0]!) && fs.statSync(targets[0]!).isDirectory()
+          ? targets[0]!
+          : path.join(process.cwd(), "results", `rejudge-${ts}`)),
+    );
 
-    const batch = await rejudgeBatch({
-      targets,
-      judges,
-      assessmentPath: strFlag(flags, "assessment"),
-      outDir: strFlag(flags, "out"),
-      updateArchive: flags["update-archive"] === true,
-      benchmarksFile: strFlag(flags, "benchmarks-file"),
-      concurrency,
-      providerConcurrency,
-      skipGrandJudge: flags["skip-grand-judge"] === true,
+    if (await maybeHandleDetach("rejudge", jobOutDir, flags, argv, asJson)) {
+      return;
+    }
+
+    const batch = await withTrackedJob(jobOutDir, "rejudge", argv, async () => {
+      const res = await rejudgeBatch({
+        targets,
+        judges,
+        assessmentPath: strFlag(flags, "assessment"),
+        outDir: strFlag(flags, "out"),
+        updateArchive: flags["update-archive"] === true,
+        benchmarksFile: strFlag(flags, "benchmarks-file"),
+        concurrency,
+        providerConcurrency,
+        skipGrandJudge: flags["skip-grand-judge"] === true,
+      });
+
+      if (targets.length === 1 && judges.length === 1) {
+        const only = res.items[0]!;
+        if (only.error || !only.report) {
+          throw new Error(only.error ?? "Rejudge failed");
+        }
+        return res;
+      }
+
+      if (asJson) {
+        console.log(JSON.stringify(res, null, 2));
+      } else {
+        console.log(renderBatchRejudgeMarkdown(res));
+      }
+      if (res.failed > 0) {
+        throw new Error(`${res.failed}/${res.totalJobs} rejudge job(s) failed`);
+      }
+      return res;
     });
 
     if (targets.length === 1 && judges.length === 1) {
       const only = batch.items[0]!;
-      if (only.error || !only.report) {
-        throw new Error(only.error ?? "Rejudge failed");
-      }
       if (asJson) {
         console.log(JSON.stringify(only.report, null, 2));
       } else {
-        console.log(renderMarkdownReport(only.report));
+        console.log(renderMarkdownReport(only.report!));
       }
-      return;
-    }
-
-    if (asJson) {
-      console.log(JSON.stringify(batch, null, 2));
-    } else {
-      console.log(renderBatchRejudgeMarkdown(batch));
-    }
-    if (batch.failed > 0) {
-      process.exitCode = 1;
     }
     return;
   }
