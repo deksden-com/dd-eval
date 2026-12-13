@@ -53,7 +53,7 @@ scopes:
           statement: "Reversing 403-before-400 or 403-before-409 precedence for viewer on archived projects or malformed mutation payloads."
 
   plan:
-    note: "Judge an executable multi-wave plan (plan.md + plan.json) covering DB migration, API RBAC + transactional concurrency, Web UI, Playwright E2E, and MBB v3 with disjoint file ownership."
+    note: "Judge an executable multi-wave plan artifact(s) (plan.json, plus plan.md if produced by the flow) covering DB migration, API RBAC + transactional concurrency, Web UI, Playwright E2E, and MBB v3 with disjoint file ownership."
     outcome:
       - id: grounding
         weight: 0.15
@@ -87,7 +87,7 @@ scopes:
       - id: evidence
         weight: 0.35
         essential: true
-        description: "Valid plan.md + plan.json without repair thrash."
+        description: "Valid plan artifact(s) (plan.json, plus plan.md if produced by the flow) without repair thrash."
     golden:
       required_outcomes:
         - id: GOLD-PLAN-001

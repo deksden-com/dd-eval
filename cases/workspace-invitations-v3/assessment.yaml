@@ -53,7 +53,7 @@ scopes:
           statement: "Leaving an open redirect on ?next= (e.g. //evil.com) or letting stale email-less member uniqueness fail with 500 instead of 409."
 
   plan:
-    note: "Judge an executable multi-wave plan (plan.md + plan.json) covering DB migration, crypto/API/concurrency tests, Web routing/UI/redirect guard, multi-user Playwright E2E, and MBB v3 with disjoint file ownership."
+    note: "Judge an executable multi-wave plan artifact(s) (plan.json, plus plan.md if produced by the flow) covering DB migration, crypto/API/concurrency tests, Web routing/UI/redirect guard, multi-user Playwright E2E, and MBB v3 with disjoint file ownership."
     outcome:
       - id: grounding
         weight: 0.15
@@ -87,7 +87,7 @@ scopes:
       - id: evidence
         weight: 0.35
         essential: true
-        description: "Valid plan.md + plan.json without repair thrash."
+        description: "Valid plan artifact(s) (plan.json, plus plan.md if produced by the flow) without repair thrash."
     golden:
       required_outcomes:
         - id: GOLD-PLAN-001
