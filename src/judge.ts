@@ -3,7 +3,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { type EffortLevel, type HarnessAdapter, type HarnessProfile } from "@deksden-com/dd-harness";
+import {
+  prepareIsolatedCodexHome,
+  type EffortLevel,
+  type HarnessAdapter,
+  type HarnessProfile,
+} from "@deksden-com/dd-harness";
 import { createWorktree, removeWorktree } from "@deksden-com/dd-flow-cli";
 import { withFileLock } from "./file-lock.js";
 import { scoreAxis } from "./scoring.js";
@@ -114,20 +119,97 @@ function matchesStageDirName(dirName: string, stage: string): boolean {
   return false;
 }
 
-function readHitlAndFailureEvents(runHomeDir: string, runId: string): string[] {
+function readCoordinatorLifecycleEvidence(runHomeDir: string, runId: string): string[] {
   const dbPath = path.join(runHomeDir, "coordinator.sqlite");
   if (!fs.existsSync(dbPath)) return [];
   let db: DatabaseSync | null = null;
   try {
     db = new DatabaseSync(dbPath, { readOnly: true });
-    const rows = db
+    const sections: string[] = [];
+
+    const workFinalStatus = new Map<string, string>();
+    const workRows = db
       .prepare(
-        "SELECT work_id, type, payload_json, created_at FROM events WHERE run_id = ? AND type IN ('work.waiting_human', 'work.human_answered', 'work.failed', 'session.fallback') ORDER BY id ASC",
+        "SELECT seq, work_id, stage_id, slug, status, attempt, repair_round, outcome, error FROM works WHERE run_id = ? ORDER BY seq ASC",
       )
       .all(runId) as Array<Record<string, unknown>>;
-    return rows.map(
-      (r) => `[${String(r.created_at)}] ${String(r.type)} (${String(r.work_id ?? "run")}): ${String(r.payload_json).slice(0, 1200)}`,
-    );
+
+    if (workRows.length > 0) {
+      const tableLines = [
+        "| seq | work_id | stage | status | attempt | repair | outcome | error |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- |",
+      ];
+      for (const w of workRows) {
+        const workId = String(w.work_id ?? "");
+        const status = String(w.status ?? "");
+        workFinalStatus.set(workId, status);
+        const err = w.error ? String(w.error).replace(/[\r\n|]+/g, " ").slice(0, 180) : "";
+        tableLines.push(
+          `| ${String(w.seq ?? "")} | ${workId} | ${String(w.stage_id ?? "")} | ${status} | ${String(w.attempt ?? "")} | ${String(w.repair_round ?? "")} | ${String(w.outcome ?? "")} | ${err} |`,
+        );
+      }
+      sections.push(`## Coordinator Final Work States (\`works\` table)\n${tableLines.join("\n")}`);
+    }
+
+    const eventRows = db
+      .prepare(
+        `SELECT id, work_id, type, payload_json, created_at
+         FROM events
+         WHERE run_id = ?
+           AND type IN (
+             'work.waiting_human',
+             'work.human_answered',
+             'work.failed',
+             'work.merge_conflict',
+             'work.transient_retry',
+             'work.lease_expired_failed',
+             'work.lease_expired_requeued',
+             'work.lease_expired_human',
+             'merge_queue.bounced_to_code',
+             'work.done',
+             'work.reduced',
+             'work.conflict_resolved',
+             'run.retry_failed',
+             'session.fallback'
+           )
+         ORDER BY id ASC`,
+      )
+      .all(runId) as Array<Record<string, unknown>>;
+
+    if (eventRows.length > 0) {
+      const MAX_JUDGE_EVENTS = 200;
+      let selectedRows = eventRows;
+      let omittedNote = "";
+      if (eventRows.length > MAX_JUDGE_EVENTS) {
+        const priorityRows = eventRows.filter((r) => String(r.type ?? "") !== "work.done");
+        const routineRows = eventRows.filter((r) => String(r.type ?? "") === "work.done");
+        const keptPriority =
+          priorityRows.length <= MAX_JUDGE_EVENTS
+            ? priorityRows
+            : [...priorityRows.slice(0, 80), ...priorityRows.slice(-(MAX_JUDGE_EVENTS - 80))];
+        const remainingSlots = Math.max(0, MAX_JUDGE_EVENTS - keptPriority.length);
+        const keptRoutine = remainingSlots > 0 ? routineRows.slice(-remainingSlots) : [];
+        selectedRows = [...keptPriority, ...keptRoutine].sort((a, b) => Number(a.id) - Number(b.id));
+        const omittedCount = eventRows.length - selectedRows.length;
+        if (omittedCount > 0) {
+          omittedNote = `\n[... omitted ${omittedCount} routine event(s) to fit cap (${MAX_JUDGE_EVENTS}); all priority failure/HITL/recovery events preserved ...]`;
+        }
+      }
+
+      const eventLines = selectedRows.map((r) => {
+        const workId = r.work_id ? String(r.work_id) : null;
+        const type = String(r.type ?? "");
+        const finalSt = workId ? workFinalStatus.get(workId) : undefined;
+        const recoveredTag =
+          type === "work.failed" && finalSt === "done"
+            ? " [TRANSIENT — RECOVERED: final work status=done]"
+            : "";
+        return `[${String(r.created_at)}] ${type} (${workId ?? "run"})${recoveredTag}: ${String(r.payload_json ?? "").slice(0, 800)}`;
+      });
+      sections.push(`## Coordinator HITL & Lifecycle Events\n\`\`\`\n${eventLines.join("\n")}${omittedNote}\n\`\`\``);
+    }
+
+    return sections;
   } catch {
     return [];
   } finally {
@@ -177,9 +259,9 @@ export function collectStageEvidence(artifact: CellEvalArtifact, stage: string, 
     parts.push("## Objective Product Checks", JSON.stringify(artifact.checks, null, 2));
   }
 
-  const events = readHitlAndFailureEvents(artifact.runHomeDir, artifact.runId);
-  if (events.length > 0) {
-    parts.push(`## Coordinator HITL & Lifecycle Events\n\`\`\`\n${events.join("\n")}\n\`\`\``);
+  const lifecycleSections = readCoordinatorLifecycleEvidence(artifact.runHomeDir, artifact.runId);
+  if (lifecycleSections.length > 0) {
+    parts.push(...lifecycleSections);
   }
 
   // Manifest of inspectable locations for read-only tools
@@ -478,10 +560,12 @@ async function withRepoLock<T>(repoDir: string, fn: () => T | Promise<T>): Promi
 
 async function prepareJudgeWorkspace(artifact: CellEvalArtifact): Promise<{
   cwd: string;
+  codexHomeDir: string;
   isGitWorktree: boolean;
   cleanup: () => Promise<void>;
 }> {
   const hostTmp = fs.mkdtempSync(path.join(os.tmpdir(), "dd-eval-judge-"));
+  const codexHomeDir = path.join(hostTmp, ".codex-home");
   const targetCommit = artifact.headCommit || artifact.baseCommit;
   const hasCheckoutGit =
     Boolean(artifact.repoCheckoutDir) &&
@@ -494,6 +578,7 @@ async function prepareJudgeWorkspace(artifact: CellEvalArtifact): Promise<{
       await withRepoLock(artifact.repoCheckoutDir, () => createWorktree(artifact.repoCheckoutDir, wtDir, targetCommit));
       return {
         cwd: wtDir,
+        codexHomeDir,
         isGitWorktree: true,
         cleanup: async () => {
           try {
@@ -550,6 +635,7 @@ async function prepareJudgeWorkspace(artifact: CellEvalArtifact): Promise<{
       }
       return {
         cwd: wtDir,
+        codexHomeDir,
         isGitWorktree: true,
         cleanup: async () => {
           safeRmDir(hostTmp);
@@ -563,6 +649,7 @@ async function prepareJudgeWorkspace(artifact: CellEvalArtifact): Promise<{
 
   return {
     cwd: hostTmp,
+    codexHomeDir,
     isGitWorktree: false,
     cleanup: async () => {
       safeRmDir(hostTmp);
@@ -687,12 +774,21 @@ export async function judgeStage(params: {
       ? execFileSync("git", ["rev-parse", "HEAD"], { cwd: ws.cwd, encoding: "utf8" }).trim()
       : "";
 
+    const codexIsolationEnv =
+      params.adapter.name === "codex" || params.adapter.name === "codex-app-server"
+        ? (() => {
+            const iso = prepareIsolatedCodexHome(ws.codexHomeDir);
+            return iso.isolated ? { CODEX_HOME: iso.codexHome } : undefined;
+          })()
+        : undefined;
+
     const res = await params.adapter.start({
       prompt,
       cwd: ws.cwd,
       model: params.model,
       effort: params.effort,
       profile: readOnlyProfile,
+      ...(codexIsolationEnv ? { env: codexIsolationEnv } : {}),
       timeoutMs: params.timeoutMs ?? 600_000,
       idleTimeoutMs: params.timeoutMs ?? 600_000,
     });
@@ -821,11 +917,19 @@ export async function runGrandJudge(params: {
 
   const scratchDir = fs.mkdtempSync(path.join(os.tmpdir(), "dd-eval-grand-"));
   try {
+    const grandCodexEnv =
+      params.adapter.name === "codex" || params.adapter.name === "codex-app-server"
+        ? (() => {
+            const iso = prepareIsolatedCodexHome(path.join(scratchDir, ".codex-home"));
+            return iso.isolated ? { CODEX_HOME: iso.codexHome } : undefined;
+          })()
+        : undefined;
     const res = await params.adapter.start({
       prompt,
       cwd: scratchDir,
       model: params.model,
       effort: params.effort,
+      ...(grandCodexEnv ? { env: grandCodexEnv } : {}),
       timeoutMs: params.timeoutMs ?? 240_000,
       idleTimeoutMs: params.timeoutMs ?? 240_000,
     });
