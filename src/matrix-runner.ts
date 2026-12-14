@@ -12,10 +12,28 @@ import {
   isEvalArchivePath,
   recordBenchmarkEntriesAsync,
 } from "./archive.js";
-import { atomicWriteJsonFile, type SavedRunConfig } from "./job.js";
+import { appendEvalEvent, type EvalEvent } from "./events.js";
 import { loadAssessmentFile, loadEvalCase, resolveHitlAnswer } from "./case-loader.js";
+import { atomicWriteJsonFile, type SavedRunConfig } from "./job.js";
+import {
+  formatSlotHolders,
+  getProviderConcurrencyLimit,
+  HostConcurrencyError,
+  HostSlotCoordinator,
+  inspectHostSlots,
+  parseProviderConcurrencySpec,
+  type ProviderConcurrencyConfig,
+  serializeProviderConcurrencySpec,
+} from "./host-slots.js";
 import { buildFailedStageJudgment, judgeStage, runGrandJudge, selectEvaluatedStages } from "./judge.js";
-import { renderMarkdownReport } from "./report.js";
+import {
+  computeAssessmentHash,
+  computeTaskPromptHash,
+  isAnyStageJudgmentFailed,
+  readCachedCellJudgment,
+  writeCachedCellJudgment,
+} from "./judgment-cache.js";
+import { renderExecutionSummaryMarkdown, renderMarkdownReport } from "./report.js";
 import { extractFlowMetrics, rankCells, summarizeCellScores } from "./scoring.js";
 import type {
   AssessmentSpec,
@@ -24,8 +42,11 @@ import type {
   CheckDef,
   CheckResult,
   EvalCase,
+  ExecutionSummaryReport,
+  JudgeMode,
   MatrixCellSpec,
   MatrixEvalReport,
+  StageJudgment,
 } from "./types.js";
 
 export interface JudgeTargetSpec {
@@ -42,7 +63,14 @@ export interface BatchRejudgeOptions {
   updateArchive?: boolean;
   benchmarksFile?: string;
   concurrency?: number;
-  providerConcurrency?: number;
+  providerConcurrency?: number | ProviderConcurrencyConfig;
+  judgeStageConcurrency?: number;
+  cells?: string[];
+  force?: boolean;
+  hostMaxConcurrency?: number;
+  hostWaitTimeoutMs?: number;
+  noWaitHost?: boolean;
+  hostSlotsFile?: string;
   adapters?: Record<string, HarnessAdapter>;
   skipGrandJudge?: boolean;
 }
@@ -70,16 +98,25 @@ export interface RunMatrixOptions {
   cells: MatrixCellSpec[];
   outDir: string;
   libraryDir: string;
-  judgeHarness: string;
+  judgeHarness?: string;
   judgeModel?: string;
   judgeEffort?: EffortLevel;
   additionalJudges?: JudgeTargetSpec[];
+  judgeMode?: JudgeMode;
   onAdditionalJudgeResult?: (item: BatchRejudgeItemResult) => void;
+  onEvent?: (event: EvalEvent) => void;
   effort?: EffortLevel;
   profiles?: Record<string, HarnessProfile>;
   adapters?: Record<string, HarnessAdapter>;
   concurrency?: number;
   judgeConcurrency?: number;
+  providerConcurrency?: number | ProviderConcurrencyConfig;
+  judgeStageConcurrency?: number;
+  hostMaxConcurrency?: number;
+  hostWaitTimeoutMs?: number;
+  noWaitHost?: boolean;
+  hostSlotsFile?: string;
+  forceRejudge?: boolean;
   maxHitlRounds?: number;
   stopAfterStage?: string;
   skipGrandJudge?: boolean;
@@ -98,11 +135,20 @@ export interface ResumeMatrixOptions {
   judgeModel?: string;
   judgeEffort?: EffortLevel;
   additionalJudges?: JudgeTargetSpec[];
+  judgeMode?: JudgeMode;
   onAdditionalJudgeResult?: (item: BatchRejudgeItemResult) => void;
+  onEvent?: (event: EvalEvent) => void;
   effort?: EffortLevel;
   libraryDir?: string;
   concurrency?: number;
   judgeConcurrency?: number;
+  providerConcurrency?: number | ProviderConcurrencyConfig;
+  judgeStageConcurrency?: number;
+  hostMaxConcurrency?: number;
+  hostWaitTimeoutMs?: number;
+  noWaitHost?: boolean;
+  hostSlotsFile?: string;
+  forceRejudge?: boolean;
   stopAfterStage?: string;
   skipGrandJudge?: boolean;
 }
@@ -133,6 +179,14 @@ export interface RejudgeOptions {
   judgeModel?: string;
   effort?: EffortLevel;
   concurrency?: number;
+  providerConcurrency?: number | ProviderConcurrencyConfig;
+  judgeStageConcurrency?: number;
+  cells?: string[];
+  force?: boolean;
+  hostMaxConcurrency?: number;
+  hostWaitTimeoutMs?: number;
+  noWaitHost?: boolean;
+  hostSlotsFile?: string;
   adapters?: Record<string, HarnessAdapter>;
   skipGrandJudge?: boolean;
 }
@@ -805,7 +859,257 @@ class AsyncSemaphore {
   }
 }
 
+function normalizeProviderConcurrency(
+  raw: number | ProviderConcurrencyConfig | undefined,
+  defaultLimit = 1,
+): ProviderConcurrencyConfig {
+  if (raw === undefined) {
+    return { defaultLimit: validatePositiveInt(defaultLimit, "provider concurrency"), overrides: {} };
+  }
+  if (typeof raw === "number") {
+    return { defaultLimit: validatePositiveInt(raw, "provider concurrency"), overrides: {} };
+  }
+  const cleanOverrides: Record<string, number> = {};
+  for (const [k, v] of Object.entries(raw.overrides ?? {})) {
+    cleanOverrides[k] = validatePositiveInt(v, `provider concurrency override "${k}"`);
+  }
+  return {
+    defaultLimit: validatePositiveInt(raw.defaultLimit, "provider concurrency"),
+    overrides: cleanOverrides,
+  };
+}
+
+function buildUnjudgedCellReport(artifact: CellEvalArtifact, expectedCheckCount: number): CellEvalReport {
+  const allChecksPassed =
+    !artifact.error &&
+    artifact.flowMetrics.runStatus === "completed" &&
+    artifact.checks.length >= expectedCheckCount &&
+    artifact.checks.every((c) => c.ok);
+  return {
+    ...artifact,
+    judgments: {},
+    overallOutcomeScore: 0,
+    overallFlowScore: 0,
+    combinedScore: 0,
+    allChecksPassed,
+    allEssentialPassed: false,
+  };
+}
+
+function buildCellReportFromJudgments(
+  artifact: CellEvalArtifact,
+  judgments: Record<string, StageJudgment>,
+  expectedCheckCount: number,
+): CellEvalReport {
+  const summary = summarizeCellScores(judgments, {
+    error: artifact.error,
+    runStatus: artifact.flowMetrics.runStatus,
+  });
+  const allChecksPassed =
+    !artifact.error &&
+    artifact.flowMetrics.runStatus === "completed" &&
+    artifact.checks.length >= expectedCheckCount &&
+    artifact.checks.every((c) => c.ok);
+
+  return {
+    ...artifact,
+    judgments,
+    overallOutcomeScore: summary.overallOutcomeScore,
+    overallFlowScore: summary.overallFlowScore,
+    combinedScore: summary.combinedScore,
+    allChecksPassed,
+    allEssentialPassed: summary.allEssentialPassed,
+  };
+}
+
+function emitProgressEvent(
+  evalDir: string,
+  event: Omit<EvalEvent, "timestamp">,
+  opts?: { onEvent?: (ev: EvalEvent) => void; stderrLine?: string },
+): EvalEvent {
+  const full = appendEvalEvent(evalDir, event);
+  opts?.onEvent?.(full);
+  if (opts?.stderrLine) {
+    console.error(opts.stderrLine);
+  }
+  return full;
+}
+
+async function runWithJudgeGates<T>(params: {
+  harness: string;
+  cellId?: string;
+  label?: string;
+  globalSemaphore?: AsyncSemaphore;
+  providerSemaphore?: AsyncSemaphore;
+  hostSlots?: HostSlotCoordinator;
+  fn: () => Promise<T>;
+}): Promise<T> {
+  // Acquire provider slot & host slot BEFORE globalSemaphore so waiting on one provider never starves another
+  const execHostThenGlobal = async (): Promise<T> => {
+    const execGlobal = async (): Promise<T> => (params.globalSemaphore ? params.globalSemaphore.run(params.fn) : params.fn());
+    if (!params.hostSlots) return execGlobal();
+    const slot = await params.hostSlots.acquireJudgeSlot(params.harness, {
+      cellId: params.cellId,
+      label: params.label,
+    });
+    try {
+      return await execGlobal();
+    } finally {
+      await slot.release();
+    }
+  };
+  return params.providerSemaphore ? params.providerSemaphore.run(execHostThenGlobal) : execHostThenGlobal();
+}
+
+async function judgeSingleCell(params: {
+  evalDir?: string;
+  evalId: string;
+  expectedCheckCount: number;
+  taskPrompt: string;
+  taskPromptHash: string;
+  assessment: AssessmentSpec;
+  assessmentHash: string;
+  artifact: CellEvalArtifact;
+  judgeAdapter: HarnessAdapter;
+  judgeSpec: JudgeTargetSpec;
+  judgeSlug: string;
+  stageConcurrency?: number;
+  providerSemaphore?: AsyncSemaphore;
+  globalSemaphore?: AsyncSemaphore;
+  hostSlots?: HostSlotCoordinator;
+  force?: boolean;
+  emitEvents?: boolean;
+  onEvent?: (ev: EvalEvent) => void;
+}): Promise<CellEvalReport> {
+  const stages = selectEvaluatedStages(params.assessment, params.artifact.flowMetrics.stagesVisited);
+
+  if (params.evalDir) {
+    const cached = readCachedCellJudgment({
+      evalDir: params.evalDir,
+      evalId: params.evalId,
+      judgeSlug: params.judgeSlug,
+      artifact: params.artifact,
+      taskPromptHash: params.taskPromptHash,
+      assessmentHash: params.assessmentHash,
+      judgeHarness: params.judgeSpec.harness,
+      judgeModel: params.judgeSpec.model,
+      judgeEffort: params.judgeSpec.effort,
+      force: params.force,
+    });
+    if (cached && stages.every((s) => Boolean(cached[s.stage]))) {
+      const ordered: Record<string, StageJudgment> = {};
+      for (const spec of stages) {
+        ordered[spec.stage] = cached[spec.stage]!;
+      }
+      const report = buildCellReportFromJudgments(params.artifact, ordered, params.expectedCheckCount);
+      if (params.emitEvents) {
+        emitProgressEvent(
+          params.evalDir,
+          {
+            evalId: params.evalId,
+            type: "judge.cell_cached",
+            cellId: params.artifact.cell.id,
+            label: params.artifact.cell.label,
+            judge: params.judgeSlug,
+            combinedScore: report.combinedScore,
+          },
+          { onEvent: params.onEvent },
+        );
+      }
+      return report;
+    }
+  }
+
+  if (params.evalDir && params.emitEvents) {
+    emitProgressEvent(
+      params.evalDir,
+      {
+        evalId: params.evalId,
+        type: "judge.cell_started",
+        cellId: params.artifact.cell.id,
+        label: params.artifact.cell.label,
+        judge: params.judgeSlug,
+      },
+      { onEvent: params.onEvent },
+    );
+  }
+
+  const stageLimit = Math.min(
+    validatePositiveInt(params.stageConcurrency ?? 1, "judge stage concurrency"),
+    Math.max(1, stages.length),
+  );
+  const stageMap = new Map<string, StageJudgment>();
+  let stageCursor = 0;
+
+  const workers = Array.from({ length: stageLimit }, async () => {
+    for (;;) {
+      const idx = stageCursor++;
+      if (idx >= stages.length) return;
+      const spec = stages[idx]!;
+      const judgment = await runWithJudgeGates({
+        harness: params.judgeSpec.harness,
+        cellId: params.artifact.cell.id,
+        label: `${params.artifact.cell.label}:${spec.stage}`,
+        globalSemaphore: params.globalSemaphore,
+        providerSemaphore: params.providerSemaphore,
+        hostSlots: params.hostSlots,
+        fn: () =>
+          judgeStageWithRetry({
+            adapter: params.judgeAdapter,
+            model: params.judgeSpec.model,
+            effort: params.judgeSpec.effort,
+            spec,
+            artifact: params.artifact,
+            taskPrompt: params.taskPrompt,
+          }),
+      });
+      stageMap.set(spec.stage, judgment);
+    }
+  });
+  await Promise.all(workers);
+
+  const judgments: Record<string, StageJudgment> = {};
+  for (const spec of stages) {
+    const judged = stageMap.get(spec.stage);
+    if (judged) judgments[spec.stage] = judged;
+  }
+
+  if (params.evalDir) {
+    writeCachedCellJudgment({
+      evalDir: params.evalDir,
+      evalId: params.evalId,
+      judgeSlug: params.judgeSlug,
+      artifact: params.artifact,
+      taskPromptHash: params.taskPromptHash,
+      assessmentHash: params.assessmentHash,
+      judgeHarness: params.judgeSpec.harness,
+      judgeModel: params.judgeSpec.model,
+      judgeEffort: params.judgeSpec.effort,
+      judgments,
+    });
+  }
+
+  const report = buildCellReportFromJudgments(params.artifact, judgments, params.expectedCheckCount);
+  const anyStageFailed = isAnyStageJudgmentFailed(judgments);
+  if (params.evalDir && params.emitEvents) {
+    emitProgressEvent(
+      params.evalDir,
+      {
+        evalId: params.evalId,
+        type: anyStageFailed ? "judge.cell_failed" : "judge.cell_completed",
+        cellId: params.artifact.cell.id,
+        label: params.artifact.cell.label,
+        judge: params.judgeSlug,
+        combinedScore: report.combinedScore,
+      },
+      { onEvent: params.onEvent },
+    );
+  }
+  return report;
+}
+
 async function judgeAllCells(params: {
+  evalDir?: string;
   evalId: string;
   caseId: string;
   caseDir: string;
@@ -820,86 +1124,73 @@ async function judgeAllCells(params: {
   judgeModel?: string;
   judgeEffort?: EffortLevel;
   concurrency?: number;
+  stageConcurrency?: number;
   semaphore?: AsyncSemaphore;
+  globalSemaphore?: AsyncSemaphore;
+  hostSlots?: HostSlotCoordinator;
+  force?: boolean;
   skipGrandJudge?: boolean;
 }): Promise<MatrixEvalReport> {
-  const limitRaw = validatePositiveInt(params.concurrency ?? 1, "judge concurrency");
-  const runWithGate = <T>(fn: () => Promise<T>): Promise<T> => (params.semaphore ? params.semaphore.run(fn) : fn());
+  const cellLimitRaw = validatePositiveInt(params.concurrency ?? 1, "judge concurrency");
+  const judgeSpec: JudgeTargetSpec = {
+    harness: params.judgeAdapter.name,
+    model: params.judgeModel,
+    effort: params.judgeEffort,
+  };
+  const judgeSlug = formatJudgeSlug(judgeSpec);
+  const assessmentHash = computeAssessmentHash(params.assessment);
+  const taskPromptHash = computeTaskPromptHash(params.taskPrompt);
+  const stageConcurrency = params.stageConcurrency ?? 1;
 
-  const stagesPerCell = params.artifacts.map((artifact) =>
-    selectEvaluatedStages(params.assessment, artifact.flowMetrics.stagesVisited),
-  );
-  const judgmentMaps: Array<Map<string, CellEvalReport["judgments"][string]>> = params.artifacts.map(() => new Map());
-  const tasks: Array<{ cellIdx: number; spec: AssessmentSpec["scopes"][string]; artifact: CellEvalArtifact }> = [];
-  for (let cellIdx = 0; cellIdx < params.artifacts.length; cellIdx++) {
-    const artifact = params.artifacts[cellIdx]!;
-    for (const spec of stagesPerCell[cellIdx]!) {
-      tasks.push({ cellIdx, spec, artifact });
-    }
-  }
+  const cellReports: CellEvalReport[] = new Array<CellEvalReport>(params.artifacts.length);
+  const cellWorkersLimit = Math.min(cellLimitRaw, Math.max(1, params.artifacts.length));
+  let cellCursor = 0;
 
-  const limit = Math.min(limitRaw, Math.max(1, tasks.length));
-  let cursor = 0;
-  const workers = Array.from({ length: limit }, async () => {
+  const workers = Array.from({ length: cellWorkersLimit }, async () => {
     for (;;) {
-      const idx = cursor++;
-      if (idx >= tasks.length) return;
-      const task = tasks[idx]!;
-      const judgment = await runWithGate(() =>
-        judgeStageWithRetry({
-          adapter: params.judgeAdapter,
-          model: params.judgeModel,
-          effort: params.judgeEffort,
-          spec: task.spec,
-          artifact: task.artifact,
-          taskPrompt: params.taskPrompt,
-        }),
-      );
-      judgmentMaps[task.cellIdx]!.set(task.spec.stage, judgment);
+      const idx = cellCursor++;
+      if (idx >= params.artifacts.length) return;
+      const artifact = params.artifacts[idx]!;
+      cellReports[idx] = await judgeSingleCell({
+        evalDir: params.evalDir,
+        evalId: params.evalId,
+        expectedCheckCount: params.expectedCheckCount,
+        taskPrompt: params.taskPrompt,
+        taskPromptHash,
+        assessment: params.assessment,
+        assessmentHash,
+        artifact,
+        judgeAdapter: params.judgeAdapter,
+        judgeSpec,
+        judgeSlug,
+        stageConcurrency,
+        providerSemaphore: params.semaphore,
+        globalSemaphore: params.globalSemaphore,
+        hostSlots: params.hostSlots,
+        force: params.force,
+      });
     }
   });
   await Promise.all(workers);
 
-  const cellReports: CellEvalReport[] = params.artifacts.map((artifact, cellIdx) => {
-    const map = judgmentMaps[cellIdx]!;
-    const judgments: Record<string, CellEvalReport["judgments"][string]> = {};
-    for (const spec of stagesPerCell[cellIdx]!) {
-      const judged = map.get(spec.stage);
-      if (judged) judgments[spec.stage] = judged;
-    }
-    const summary = summarizeCellScores(judgments, {
-      error: artifact.error,
-      runStatus: artifact.flowMetrics.runStatus,
-    });
-    const allChecksPassed =
-      !artifact.error &&
-      artifact.flowMetrics.runStatus === "completed" &&
-      artifact.checks.length >= params.expectedCheckCount &&
-      artifact.checks.every((c) => c.ok);
-
-    return {
-      ...artifact,
-      judgments,
-      overallOutcomeScore: summary.overallOutcomeScore,
-      overallFlowScore: summary.overallFlowScore,
-      combinedScore: summary.combinedScore,
-      allChecksPassed,
-      allEssentialPassed: summary.allEssentialPassed,
-    };
-  });
-
   const ranking = rankCells(cellReports);
   const grandJudgeSummary = params.skipGrandJudge
     ? null
-    : await runWithGate(() =>
-        runGrandJudge({
-          adapter: params.judgeAdapter,
-          model: params.judgeModel,
-          effort: params.judgeEffort,
-          caseId: params.caseId,
-          cells: cellReports,
-        }),
-      );
+    : await runWithJudgeGates({
+        harness: params.judgeAdapter.name,
+        label: `grand-judge:${judgeSlug}`,
+        globalSemaphore: params.globalSemaphore,
+        providerSemaphore: params.semaphore,
+        hostSlots: params.hostSlots,
+        fn: () =>
+          runGrandJudge({
+            adapter: params.judgeAdapter,
+            model: params.judgeModel,
+            effort: params.judgeEffort,
+            caseId: params.caseId,
+            cells: cellReports,
+          }),
+      });
 
   return {
     evalId: params.evalId,
@@ -911,6 +1202,9 @@ async function judgeAllCells(params: {
     createdAt: new Date().toISOString(),
     judgeHarness: params.judgeAdapter.name,
     judgeModel: params.judgeModel ?? null,
+    judgeEffort: params.judgeEffort ?? null,
+    judgeSlug,
+    assessmentHash,
     cells: cellReports,
     ranking,
     grandJudgeSummary,
@@ -935,24 +1229,45 @@ async function assertJudgePreflightAuth(judgeAdapter: HarnessAdapter, judgeHarne
   }
 }
 
+function resolveRunJudgesAndMode(opts: RunMatrixOptions): {
+  judgeMode: JudgeMode;
+  allJudgeSpecs: JudgeTargetSpec[];
+  primaryJudge: JudgeTargetSpec | null;
+} {
+  const additional = opts.additionalJudges ?? [];
+  const hasPrimary = Boolean(opts.judgeHarness);
+  const allJudgeSpecs: JudgeTargetSpec[] = hasPrimary
+    ? [{ harness: opts.judgeHarness!, model: opts.judgeModel, effort: opts.judgeEffort }, ...additional]
+    : [...additional];
+
+  if (opts.judgeMode === "none") {
+    return { judgeMode: "none", allJudgeSpecs: [], primaryJudge: null };
+  }
+  if (allJudgeSpecs.length === 0) {
+    if (opts.judgeMode === "pipelined" || opts.judgeMode === "after-all") {
+      throw new Error(`Judge mode "${opts.judgeMode}" requires at least one judge (--judge or --judges)`);
+    }
+    return { judgeMode: "none", allJudgeSpecs: [], primaryJudge: null };
+  }
+  return {
+    judgeMode: opts.judgeMode ?? "pipelined",
+    allJudgeSpecs,
+    primaryJudge: allJudgeSpecs[0]!,
+  };
+}
+
 export async function runMatrixEval(opts: RunMatrixOptions): Promise<MatrixEvalReport> {
   const adapters = opts.adapters ?? createDefaultAdapters({ codex: { bypassSandbox: true }, appServer: { bypassSandbox: true } });
-  const judgeAdapter = adapters[opts.judgeHarness];
-  if (!judgeAdapter) {
-    throw new Error(`Judge harness "${opts.judgeHarness}" is not registered (available: ${Object.keys(adapters).join(", ")})`);
-  }
+  const { judgeMode, allJudgeSpecs, primaryJudge } = resolveRunJudgesAndMode(opts);
 
-  const rawConc = opts.concurrency ?? opts.cells.length;
-  const limit = Math.min(validatePositiveInt(rawConc, "concurrency"), Math.max(1, opts.cells.length));
   if (opts.judgeConcurrency !== undefined) {
     validatePositiveInt(opts.judgeConcurrency, "judge concurrency");
   }
+  if (opts.judgeStageConcurrency !== undefined) {
+    validatePositiveInt(opts.judgeStageConcurrency, "judge stage concurrency");
+  }
+  const providerCfg = normalizeProviderConcurrency(opts.providerConcurrency, 1);
 
-  const additionalJudges = opts.additionalJudges ?? [];
-  const allJudgeSpecs: JudgeTargetSpec[] = [
-    { harness: opts.judgeHarness, model: opts.judgeModel, effort: opts.judgeEffort },
-    ...additionalJudges,
-  ];
   const uniqueSlugs = new Set<string>();
   const uniqueHarnesses = new Set<string>();
   for (const jSpec of allJudgeSpecs) {
@@ -989,227 +1304,533 @@ export async function runMatrixEval(opts: RunMatrixOptions): Promise<MatrixEvalR
   });
 
   const evalId = opts.evalId ?? makeEvalId(opts.evalCase.id);
-  const statePath = path.join(opts.outDir, "eval-state.json");
-  const createdAt = opts.existingCreatedAt ?? new Date().toISOString();
-  fs.mkdirSync(opts.outDir, { recursive: true });
-
-  const existingById = new Map(
-    (opts.existingArtifacts ?? []).map((a) => [a.cell.id, a]),
-  );
-  const artifacts: Array<CellEvalArtifact | undefined> = resolvedCells.map((entry) => {
-    if (!opts.resumeInterrupted) return undefined;
-    const prev = existingById.get(entry.cell.id);
-    if (prev && !prev.error && prev.flowMetrics.runStatus === "completed") {
-      return prev;
-    }
-    return undefined;
+  const hostSlots = new HostSlotCoordinator({
+    evalId,
+    evalDir: opts.outDir,
+    hostMaxConcurrency: opts.hostMaxConcurrency,
+    providerLimits: providerCfg,
+    noWaitHost: opts.noWaitHost,
+    hostWaitTimeoutMs: opts.hostWaitTimeoutMs,
+    slotsFile: opts.hostSlotsFile,
   });
 
-  const expectedCells = resolvedCells.map((e) => e.cell);
-  const checkpointState = (status: "running" | "completed" | "failed"): void => {
-    const snapshot: SavedEvalState = {
-      version: 1,
-      evalId,
-      status,
-      caseId: opts.evalCase.id,
-      caseDir: opts.evalCase.caseDir,
-      caseTier: opts.evalCase.tier ?? null,
-      caseComplexity: opts.evalCase.complexity ?? null,
-      caseFlow: opts.evalCase.flow,
-      expectedCheckCount: opts.evalCase.checks.length,
-      expectedCells,
-      ...(opts.runConfig ? { runConfig: opts.runConfig } : {}),
-      taskPrompt: opts.evalCase.taskPrompt,
-      createdAt,
-      updatedAt: new Date().toISOString(),
-      artifacts: artifacts.filter((a): a is CellEvalArtifact => Boolean(a)),
+  try {
+    const explicitConcurrency = opts.concurrency !== undefined ? validatePositiveInt(opts.concurrency, "concurrency") : undefined;
+    if (explicitConcurrency !== undefined) {
+      hostSlots.assertRequestedCellConcurrency(explicitConcurrency);
+    }
+
+    let rawConc = explicitConcurrency ?? Math.min(resolvedCells.length, hostSlots.hostMaxConcurrency);
+    if (opts.noWaitHost && resolvedCells.length > 0) {
+      const snap = inspectHostSlots(hostSlots.slotsFile);
+      const freeCellSlots = Math.max(0, hostSlots.hostMaxConcurrency - snap.activeCellSlots);
+      if (freeCellSlots === 0) {
+        throw new HostConcurrencyError(
+          `Host cell concurrency limit reached (${snap.activeCellSlots}/${hostSlots.hostMaxConcurrency}). Aborting immediately because --no-wait-host is enabled. Active holders: ${formatSlotHolders(snap)}`,
+          snap,
+        );
+      }
+      if (explicitConcurrency !== undefined && explicitConcurrency > freeCellSlots) {
+        throw new HostConcurrencyError(
+          `Requested --concurrency (${explicitConcurrency}) requires ${explicitConcurrency} free host cell slots, only ${freeCellSlots}/${hostSlots.hostMaxConcurrency} free. Aborting immediately because --no-wait-host is enabled. Active holders: ${formatSlotHolders(snap)}`,
+          snap,
+        );
+      }
+      if (explicitConcurrency === undefined) {
+        rawConc = Math.min(rawConc, freeCellSlots);
+      }
+    }
+    const limit = Math.min(validatePositiveInt(rawConc, "concurrency"), Math.max(1, resolvedCells.length));
+
+    const statePath = path.join(opts.outDir, "eval-state.json");
+    const createdAt = opts.existingCreatedAt ?? new Date().toISOString();
+    fs.mkdirSync(opts.outDir, { recursive: true });
+
+    const existingById = new Map(
+      (opts.existingArtifacts ?? []).map((a) => [a.cell.id, a]),
+    );
+    const artifacts: Array<CellEvalArtifact | undefined> = resolvedCells.map((entry) => {
+      if (!opts.resumeInterrupted) return undefined;
+      const prev = existingById.get(entry.cell.id);
+      if (prev && !prev.error && prev.flowMetrics.runStatus === "completed") {
+        return prev;
+      }
+      return undefined;
+    });
+
+    const expectedCells = resolvedCells.map((e) => e.cell);
+    const checkpointState = (status: "running" | "completed" | "failed"): void => {
+      const snapshot: SavedEvalState = {
+        version: 1,
+        evalId,
+        status,
+        caseId: opts.evalCase.id,
+        caseDir: opts.evalCase.caseDir,
+        caseTier: opts.evalCase.tier ?? null,
+        caseComplexity: opts.evalCase.complexity ?? null,
+        caseFlow: opts.evalCase.flow,
+        expectedCheckCount: opts.evalCase.checks.length,
+        expectedCells,
+        ...(opts.runConfig ? { runConfig: opts.runConfig } : {}),
+        taskPrompt: opts.evalCase.taskPrompt,
+        createdAt,
+        updatedAt: new Date().toISOString(),
+        artifacts: artifacts.filter((a): a is CellEvalArtifact => Boolean(a)),
+      };
+      atomicWriteJsonFile(statePath, snapshot);
     };
-    atomicWriteJsonFile(statePath, snapshot);
-  };
 
-  checkpointState("running");
-  let cursor = 0;
-  let anyCellExecuted = false;
+    checkpointState("running");
+    emitProgressEvent(
+      opts.outDir,
+      {
+        evalId,
+        type: "run.started",
+        message: `cells=${resolvedCells.length}, concurrency=${limit}, judgeMode=${judgeMode}, judges=${allJudgeSpecs.length}`,
+      },
+      { onEvent: opts.onEvent },
+    );
 
-  const workers = Array.from({ length: limit }, async () => {
-    for (;;) {
-      const idx = cursor++;
-      if (idx >= resolvedCells.length) return;
-      const entry = resolvedCells[idx]!;
-      const alreadyDone = artifacts[idx];
-      if (alreadyDone) {
-        if (alreadyDone.checks.length < opts.evalCase.checks.length && alreadyDone.headCommit) {
-          anyCellExecuted = true;
-          const cellRoot = path.join(opts.outDir, "cells", entry.cell.id);
-          const checkRepoDir = fs.existsSync(alreadyDone.repoCheckoutDir)
-            ? alreadyDone.repoCheckoutDir
-            : path.join(cellRoot, "repo");
-          try {
-            const checks = runCellObjectiveChecks(
-              checkRepoDir,
-              cellRoot,
-              alreadyDone.headCommit,
-              opts.evalCase,
-            );
-            artifacts[idx] = { ...alreadyDone, checks };
-          } catch (err) {
-            artifacts[idx] = {
-              ...alreadyDone,
-              checks: [],
-              error: err instanceof Error ? err.message : String(err),
-            };
-          }
-          checkpointState("running");
+    const providerSemaphores = new Map<string, AsyncSemaphore>();
+    const initialHostSnap = opts.noWaitHost && uniqueHarnesses.size > 0 ? inspectHostSlots(hostSlots.slotsFile) : null;
+    for (const h of uniqueHarnesses) {
+      let provLimit = getProviderConcurrencyLimit(providerCfg, h);
+      if (initialHostSnap) {
+        const activeProv = initialHostSnap.activeJudgeSlotsByProvider[h] ?? 0;
+        const freeProv = Math.max(0, provLimit - activeProv);
+        if (freeProv === 0) {
+          throw new HostConcurrencyError(
+            `Host judge provider "${h}" concurrency limit reached (${activeProv}/${provLimit}). Aborting immediately because --no-wait-host is enabled. Active holders: ${formatSlotHolders(initialHostSnap)}`,
+            initialHostSnap,
+          );
         }
-        continue;
+        provLimit = freeProv;
       }
-      anyCellExecuted = true;
-      const prior = opts.resumeInterrupted ? existingById.get(entry.cell.id) : undefined;
-      artifacts[idx] = opts.resumeInterrupted
-        ? await resumeSubjectCell(entry.cell, opts, adapters, entry.profile, prior)
-        : await runSubjectCell(entry.cell, opts, adapters, entry.profile);
-      checkpointState("running");
+      providerSemaphores.set(h, new AsyncSemaphore(provLimit));
     }
-  });
-  await Promise.all(workers);
+    const defaultJudgeSum = allJudgeSpecs.reduce(
+      (acc, j) => acc + getProviderConcurrencyLimit(providerCfg, j.harness),
+      0,
+    );
+    const globalJudgeSem = opts.judgeConcurrency !== undefined
+      ? new AsyncSemaphore(opts.judgeConcurrency)
+      : defaultJudgeSum > 0
+        ? new AsyncSemaphore(defaultJudgeSum)
+        : undefined;
+    const assessmentHash = computeAssessmentHash(opts.evalCase.assessment);
+    const taskPromptHash = computeTaskPromptHash(opts.evalCase.taskPrompt);
+    const stageConcurrency = opts.judgeStageConcurrency ?? 1;
 
-  const completedArtifacts = artifacts.filter((a): a is CellEvalArtifact => Boolean(a));
-  const anySubjectFailed = completedArtifacts.some((a) => Boolean(a.error) || a.flowMetrics.runStatus !== "completed");
-  checkpointState(anySubjectFailed ? "failed" : "completed");
-
-  const judgeConc = opts.judgeConcurrency ?? 1;
-  const semaphores = new Map<string, AsyncSemaphore>();
-  for (const jSpec of allJudgeSpecs) {
-    if (!semaphores.has(jSpec.harness)) {
-      semaphores.set(jSpec.harness, new AsyncSemaphore(judgeConc));
+    type SettledCellBox = { ok: true; report: CellEvalReport } | { ok: false; error: unknown };
+    interface JudgePipelineState {
+      spec: JudgeTargetSpec;
+      slug: string;
+      isPrimary: boolean;
+      outDir: string;
+      preReused: boolean;
+      cellBoxes: Array<Promise<SettledCellBox> | undefined>;
     }
-  }
 
-  const isExistingReportValid = (
-    reportDir: string,
-    harness: string,
-    model?: string,
-  ): MatrixEvalReport | null => {
-    if (!opts.resumeInterrupted || anyCellExecuted) return null;
-    const rp = path.join(reportDir, "report.json");
-    if (!fs.existsSync(rp)) return null;
+    const isExistingReportValid = (
+      reportDir: string,
+      harness: string,
+      model?: string,
+      effort?: EffortLevel,
+      checkExecuted = true,
+      requiredArtifacts = artifacts.filter((a): a is CellEvalArtifact => Boolean(a)),
+    ): MatrixEvalReport | null => {
+      if (!opts.resumeInterrupted || checkExecuted || opts.forceRejudge) return null;
+      const rp = path.join(reportDir, "report.json");
+      if (!fs.existsSync(rp)) return null;
+      try {
+        const parsed = JSON.parse(fs.readFileSync(rp, "utf8")) as MatrixEvalReport;
+        if (parsed.evalId !== evalId || parsed.judgeHarness !== harness) return null;
+        if ((parsed.judgeModel ?? undefined) !== (model ?? undefined)) return null;
+        if (parsed.judgeEffort !== undefined && (parsed.judgeEffort ?? undefined) !== (effort ?? undefined)) return null;
+        if (parsed.assessmentHash && parsed.assessmentHash !== assessmentHash) return null;
+        if (opts.skipGrandJudge && parsed.grandJudgeSummary !== null) return null;
+        if (!opts.skipGrandJudge && parsed.grandJudgeSummary === null && requiredArtifacts.length > 0) return null;
+        if (requiredArtifacts.length !== parsed.cells.length) return null;
+        const existingByCell = new Map(parsed.cells.map((c) => [c.cell.id, c]));
+        for (const a of requiredArtifacts) {
+          const prevCell = existingByCell.get(a.cell.id);
+          if (!prevCell) return null;
+          if (prevCell.runId !== a.runId) return null;
+          if (prevCell.headCommit !== a.headCommit) return null;
+          if (prevCell.flowMetrics.runStatus !== a.flowMetrics.runStatus) return null;
+          if (prevCell.flowMetrics.totalWorks !== a.flowMetrics.totalWorks) return null;
+          if (prevCell.checks.length !== a.checks.length) return null;
+          if ((prevCell.error ?? undefined) !== (a.error ?? undefined)) return null;
+          if (isAnyStageJudgmentFailed(prevCell.judgments)) return null;
+        }
+        return parsed;
+      } catch {
+        return null;
+      }
+    };
+
+    const allCellsPreCompleted =
+      Boolean(opts.resumeInterrupted) &&
+      artifacts.length === resolvedCells.length &&
+      artifacts.every((a) => Boolean(a) && a!.checks.length >= opts.evalCase.checks.length);
+
+    const judgePipelines: JudgePipelineState[] = allJudgeSpecs.map((spec, jIdx) => {
+      const slug = formatJudgeSlug(spec);
+      const isPrimary = jIdx === 0;
+      const outDir = isPrimary ? opts.outDir : path.join(opts.outDir, "reports", slug);
+      const preReused =
+        allCellsPreCompleted &&
+        Boolean(isExistingReportValid(outDir, spec.harness, spec.model, spec.effort, false));
+      return {
+        spec,
+        slug,
+        isPrimary,
+        outDir,
+        preReused,
+        cellBoxes: new Array<Promise<SettledCellBox> | undefined>(resolvedCells.length),
+      };
+    });
+
+    const dispatchCellToJudges = (idx: number, artifact: CellEvalArtifact): void => {
+      for (const pipe of judgePipelines) {
+        if (pipe.preReused || pipe.cellBoxes[idx]) continue;
+        pipe.cellBoxes[idx] = judgeSingleCell({
+          evalDir: opts.outDir,
+          evalId,
+          expectedCheckCount: opts.evalCase.checks.length,
+          taskPrompt: opts.evalCase.taskPrompt,
+          taskPromptHash,
+          assessment: opts.evalCase.assessment,
+          assessmentHash,
+          artifact,
+          judgeAdapter: adapters[pipe.spec.harness]!,
+          judgeSpec: pipe.spec,
+          judgeSlug: pipe.slug,
+          stageConcurrency,
+          providerSemaphore: providerSemaphores.get(pipe.spec.harness),
+          globalSemaphore: globalJudgeSem,
+          hostSlots,
+          force: opts.forceRejudge,
+          emitEvents: true,
+          onEvent: opts.onEvent,
+        }).then(
+          (report): SettledCellBox => ({ ok: true, report }),
+          (error): SettledCellBox => ({ ok: false, error }),
+        );
+      }
+    };
+
+    const settleAllDispatchedJudges = async (): Promise<void> => {
+      const inflight = judgePipelines.flatMap((p) =>
+        p.cellBoxes.filter((b): b is Promise<SettledCellBox> => Boolean(b)),
+      );
+      if (inflight.length > 0) {
+        await Promise.allSettled(inflight);
+      }
+    };
+
+    const reportCellCompletion = (artifact: CellEvalArtifact): void => {
+      const checksPassed = artifact.checks.filter((c) => c.ok).length;
+      const checksTotal = artifact.checks.length;
+      const durationSec = Number((artifact.flowMetrics.durationMs / 1000).toFixed(1));
+      const failed = Boolean(artifact.error) || artifact.flowMetrics.runStatus !== "completed";
+      const hint =
+        judgeMode === "none" && !failed
+          ? `\n  -> judge this cell now: dd-eval rejudge ${opts.outDir} --cells ${artifact.cell.id} --judge claude`
+          : "";
+      emitProgressEvent(
+        opts.outDir,
+        {
+          evalId,
+          type: failed ? "cell.failed" : "cell.completed",
+          cellId: artifact.cell.id,
+          label: artifact.cell.label,
+          checksPassed,
+          checksTotal,
+          durationSec,
+          ...(artifact.error ? { error: artifact.error } : {}),
+        },
+        {
+          onEvent: opts.onEvent,
+          stderrLine: `[dd-eval] ${failed ? "cell.failed" : "cell.completed"} ${artifact.cell.id} (${artifact.cell.label}) checks=${checksPassed}/${checksTotal} time=${durationSec}s${artifact.error ? ` error=${artifact.error}` : ""}${hint}`,
+        },
+      );
+    };
+
+    let cursor = 0;
+    let anyCellExecuted = false;
+
+    const workers = Array.from({ length: limit }, async () => {
+      for (;;) {
+        const idx = cursor++;
+        if (idx >= resolvedCells.length) return;
+        const entry = resolvedCells[idx]!;
+        const alreadyDone = artifacts[idx];
+        if (alreadyDone) {
+          if (alreadyDone.checks.length < opts.evalCase.checks.length && alreadyDone.headCommit) {
+            anyCellExecuted = true;
+            const cellRoot = path.join(opts.outDir, "cells", entry.cell.id);
+            const checkRepoDir = fs.existsSync(alreadyDone.repoCheckoutDir)
+              ? alreadyDone.repoCheckoutDir
+              : path.join(cellRoot, "repo");
+            try {
+              const checks = runCellObjectiveChecks(
+                checkRepoDir,
+                cellRoot,
+                alreadyDone.headCommit,
+                opts.evalCase,
+              );
+              artifacts[idx] = { ...alreadyDone, checks };
+            } catch (err) {
+              artifacts[idx] = {
+                ...alreadyDone,
+                checks: [],
+                error: err instanceof Error ? err.message : String(err),
+              };
+            }
+            checkpointState("running");
+          }
+          if (judgeMode === "pipelined" && artifacts[idx]) {
+            dispatchCellToJudges(idx, artifacts[idx]!);
+          }
+          continue;
+        }
+
+        anyCellExecuted = true;
+        const slot = await hostSlots.acquireCellSlot({
+          cellId: entry.cell.id,
+          label: entry.cell.label,
+          provider: entry.cell.harness,
+        });
+        let resultArtifact!: CellEvalArtifact;
+        try {
+          emitProgressEvent(
+            opts.outDir,
+            {
+              evalId,
+              type: "cell.started",
+              cellId: entry.cell.id,
+              label: entry.cell.label,
+            },
+            { onEvent: opts.onEvent },
+          );
+          const prior = opts.resumeInterrupted ? existingById.get(entry.cell.id) : undefined;
+          resultArtifact = opts.resumeInterrupted
+            ? await resumeSubjectCell(entry.cell, opts, adapters, entry.profile, prior)
+            : await runSubjectCell(entry.cell, opts, adapters, entry.profile);
+          artifacts[idx] = resultArtifact;
+          checkpointState("running");
+        } finally {
+          await slot.release();
+        }
+        reportCellCompletion(resultArtifact);
+        if (judgeMode === "pipelined") {
+          dispatchCellToJudges(idx, resultArtifact);
+        }
+      }
+    });
+
     try {
-      const parsed = JSON.parse(fs.readFileSync(rp, "utf8")) as MatrixEvalReport;
-      if (parsed.evalId !== evalId || parsed.judgeHarness !== harness) return null;
-      if ((parsed.judgeModel ?? undefined) !== (model ?? undefined)) return null;
-      if (opts.skipGrandJudge && parsed.grandJudgeSummary !== null) return null;
-      if (!opts.skipGrandJudge && parsed.grandJudgeSummary === null && completedArtifacts.length > 0) return null;
-      if (completedArtifacts.length !== parsed.cells.length) return null;
-      const existingByCell = new Map(parsed.cells.map((c) => [c.cell.id, c]));
-      for (const a of completedArtifacts) {
-        const prevCell = existingByCell.get(a.cell.id);
-        if (!prevCell) return null;
-        if (prevCell.runId !== a.runId) return null;
-        if (prevCell.headCommit !== a.headCommit) return null;
-        if (prevCell.flowMetrics.runStatus !== a.flowMetrics.runStatus) return null;
-        if (prevCell.flowMetrics.totalWorks !== a.flowMetrics.totalWorks) return null;
-        if (prevCell.checks.length !== a.checks.length) return null;
-        if ((prevCell.error ?? undefined) !== (a.error ?? undefined)) return null;
-      }
-      return parsed;
-    } catch {
-      return null;
+      await Promise.all(workers);
+    } catch (workerErr) {
+      await settleAllDispatchedJudges();
+      throw workerErr;
     }
-  };
 
-  const reusedPrimary = isExistingReportValid(opts.outDir, opts.judgeHarness, opts.judgeModel);
-  const primaryPromise = reusedPrimary
-    ? Promise.resolve(reusedPrimary)
-    : judgeAllCells({
+    const completedArtifacts = artifacts.filter((a): a is CellEvalArtifact => Boolean(a));
+    const anySubjectFailed = completedArtifacts.some((a) => Boolean(a.error) || a.flowMetrics.runStatus !== "completed");
+    checkpointState(anySubjectFailed ? "failed" : "completed");
+    const passedCellsCount = completedArtifacts.filter(
+      (a) => !a.error && a.flowMetrics.runStatus === "completed" && a.checks.length >= opts.evalCase.checks.length && a.checks.every((c) => c.ok),
+    ).length;
+    emitProgressEvent(
+      opts.outDir,
+      {
+        evalId,
+        type: "run.cells_completed",
+        message: `${passedCellsCount}/${completedArtifacts.length} cells passed checks`,
+      },
+      {
+        onEvent: opts.onEvent,
+        stderrLine: `[dd-eval] run.cells_completed (${passedCellsCount}/${completedArtifacts.length} passed checks) — all subject executions and checks finished.`,
+      },
+    );
+
+    if (judgeMode === "none" || !primaryJudge) {
+      const executionSummary: ExecutionSummaryReport = {
         evalId,
         caseId: opts.evalCase.id,
         caseDir: opts.evalCase.caseDir,
-        caseTier: opts.evalCase.tier ?? null,
-        caseComplexity: opts.evalCase.complexity ?? null,
-        caseFlow: opts.evalCase.flow,
-        expectedCheckCount: opts.evalCase.checks.length,
-        taskPrompt: opts.evalCase.taskPrompt,
-        assessment: opts.evalCase.assessment,
-        artifacts: completedArtifacts,
-        judgeAdapter,
-        judgeModel: opts.judgeModel,
-        judgeEffort: opts.judgeEffort,
-        concurrency: judgeConc,
-        semaphore: semaphores.get(opts.judgeHarness),
-        skipGrandJudge: opts.skipGrandJudge,
-      }).then((rep) => {
-        writeReportFiles(opts.outDir, rep);
-        return rep;
-      });
-
-  const additionalPromises = additionalJudges.map(async (jSpec) => {
-    const t0 = Date.now();
-    const slug = formatJudgeSlug(jSpec);
-    const judgeOutDir = path.join(opts.outDir, "reports", slug);
-    const reusedExtra = isExistingReportValid(judgeOutDir, jSpec.harness, jSpec.model);
-    if (reusedExtra) {
-      opts.onAdditionalJudgeResult?.({
-        target: opts.outDir,
-        evalId: reusedExtra.evalId,
-        judge: jSpec,
-        judgeSlug: slug,
-        outDir: judgeOutDir,
-        report: reusedExtra,
-        error: null,
-        durationMs: 0,
-      });
-      return;
-    }
-    try {
-      const rep = await judgeAllCells({
+        ...(opts.evalCase.tier !== undefined ? { caseTier: opts.evalCase.tier } : {}),
+        ...(opts.evalCase.complexity !== undefined ? { caseComplexity: opts.evalCase.complexity } : {}),
+        ...(opts.evalCase.flow !== undefined ? { caseFlow: opts.evalCase.flow } : {}),
+        createdAt: new Date().toISOString(),
+        status: anySubjectFailed ? "failed" : "completed",
+        cells: completedArtifacts.map((a) => ({
+          cellId: a.cell.id,
+          label: a.cell.label,
+          harness: a.cell.harness,
+          model: a.cell.model ?? null,
+          flow: a.cell.flow ?? opts.evalCase.flow,
+          runId: a.runId,
+          runStatus: a.flowMetrics.runStatus,
+          checksPassed: a.checks.filter((c) => c.ok).length,
+          checksTotal: a.checks.length,
+          allChecksPassed: !a.error && a.flowMetrics.runStatus === "completed" && a.checks.length >= opts.evalCase.checks.length && a.checks.every((c) => c.ok),
+          totalWorks: a.flowMetrics.totalWorks,
+          repairRounds: a.flowMetrics.repairRounds,
+          hitlTurns: a.flowMetrics.hitlTurns,
+          durationMs: a.flowMetrics.durationMs,
+          usage: a.flowMetrics.usage,
+          ...(a.error ? { error: a.error } : {}),
+        })),
+      };
+      atomicWriteJsonFile(path.join(opts.outDir, "execution-summary.json"), executionSummary);
+      fs.writeFileSync(path.join(opts.outDir, "execution-summary.md"), renderExecutionSummaryMarkdown(executionSummary), "utf8");
+      emitProgressEvent(opts.outDir, { evalId, type: "run.completed", message: "judgeMode=none" }, { onEvent: opts.onEvent });
+      return {
         evalId,
         caseId: opts.evalCase.id,
         caseDir: opts.evalCase.caseDir,
-        caseTier: opts.evalCase.tier ?? null,
-        caseComplexity: opts.evalCase.complexity ?? null,
-        caseFlow: opts.evalCase.flow,
-        expectedCheckCount: opts.evalCase.checks.length,
-        taskPrompt: opts.evalCase.taskPrompt,
-        assessment: opts.evalCase.assessment,
-        artifacts: completedArtifacts,
-        judgeAdapter: adapters[jSpec.harness]!,
-        judgeModel: jSpec.model,
-        judgeEffort: jSpec.effort,
-        concurrency: judgeConc,
-        semaphore: semaphores.get(jSpec.harness),
-        skipGrandJudge: opts.skipGrandJudge,
-      });
-      writeReportFiles(judgeOutDir, rep);
-      opts.onAdditionalJudgeResult?.({
-        target: opts.outDir,
-        evalId: rep.evalId,
-        judge: jSpec,
-        judgeSlug: slug,
-        outDir: judgeOutDir,
-        report: rep,
-        error: null,
-        durationMs: Date.now() - t0,
-      });
-    } catch (err) {
-      opts.onAdditionalJudgeResult?.({
-        target: opts.outDir,
-        evalId,
-        judge: jSpec,
-        judgeSlug: slug,
-        outDir: judgeOutDir,
-        report: null,
-        error: err instanceof Error ? err.message : String(err),
-        durationMs: Date.now() - t0,
-      });
+        ...(opts.evalCase.tier !== undefined ? { caseTier: opts.evalCase.tier } : {}),
+        ...(opts.evalCase.complexity !== undefined ? { caseComplexity: opts.evalCase.complexity } : {}),
+        ...(opts.evalCase.flow !== undefined ? { caseFlow: opts.evalCase.flow } : {}),
+        createdAt: executionSummary.createdAt,
+        judgeHarness: "none",
+        judgeModel: null,
+        judgeMode: "none",
+        executionSummary,
+        cells: completedArtifacts.map((a) => buildUnjudgedCellReport(a, opts.evalCase.checks.length)),
+        ranking: [],
+        grandJudgeSummary: null,
+      };
     }
-  });
 
-  const settled = await Promise.allSettled([primaryPromise, ...additionalPromises]);
-  const primarySettled = settled[0]!;
-  if (primarySettled.status === "rejected") {
-    throw primarySettled.reason;
+    if (judgeMode === "after-all") {
+      for (let i = 0; i < completedArtifacts.length; i++) {
+        dispatchCellToJudges(i, completedArtifacts[i]!);
+      }
+    }
+
+    const finalizePipeline = async (pipe: JudgePipelineState): Promise<MatrixEvalReport> => {
+      const reused = isExistingReportValid(
+        pipe.outDir,
+        pipe.spec.harness,
+        pipe.spec.model,
+        pipe.spec.effort,
+        anyCellExecuted,
+        completedArtifacts,
+      );
+      if (reused) {
+        const pendingBoxes = pipe.cellBoxes.filter((b): b is Promise<SettledCellBox> => Boolean(b));
+        if (pendingBoxes.length > 0) await Promise.allSettled(pendingBoxes);
+        if (!pipe.isPrimary) {
+          opts.onAdditionalJudgeResult?.({
+            target: opts.outDir,
+            evalId: reused.evalId,
+            judge: pipe.spec,
+            judgeSlug: pipe.slug,
+            outDir: pipe.outDir,
+            report: reused,
+            error: null,
+            durationMs: 0,
+          });
+        }
+        return reused;
+      }
+
+      const t0 = Date.now();
+      const boxes = await Promise.all(pipe.cellBoxes.filter((b): b is Promise<SettledCellBox> => Boolean(b)));
+      const cellReports: CellEvalReport[] = [];
+      for (const box of boxes) {
+        if (!box.ok) throw box.error;
+        cellReports.push(box.report);
+      }
+      const ranking = rankCells(cellReports);
+      const grandJudgeSummary = opts.skipGrandJudge
+        ? null
+        : await runWithJudgeGates({
+            harness: pipe.spec.harness,
+            label: `grand-judge:${pipe.slug}`,
+            globalSemaphore: globalJudgeSem,
+            providerSemaphore: providerSemaphores.get(pipe.spec.harness),
+            hostSlots,
+            fn: () =>
+              runGrandJudge({
+                adapter: adapters[pipe.spec.harness]!,
+                model: pipe.spec.model,
+                effort: pipe.spec.effort,
+                caseId: opts.evalCase.id,
+                cells: cellReports,
+              }),
+          });
+
+      const rep: MatrixEvalReport = {
+        evalId,
+        caseId: opts.evalCase.id,
+        caseDir: opts.evalCase.caseDir,
+        ...(opts.evalCase.tier !== undefined ? { caseTier: opts.evalCase.tier } : {}),
+        ...(opts.evalCase.complexity !== undefined ? { caseComplexity: opts.evalCase.complexity } : {}),
+        ...(opts.evalCase.flow !== undefined ? { caseFlow: opts.evalCase.flow } : {}),
+        createdAt: new Date().toISOString(),
+        judgeHarness: pipe.spec.harness,
+        judgeModel: pipe.spec.model ?? null,
+        judgeEffort: pipe.spec.effort ?? null,
+        judgeSlug: pipe.slug,
+        assessmentHash,
+        judgeMode,
+        cells: cellReports,
+        ranking,
+        grandJudgeSummary,
+      };
+      writeReportFiles(pipe.outDir, rep);
+      emitProgressEvent(opts.outDir, { evalId, type: "judge.completed", judge: pipe.slug }, { onEvent: opts.onEvent });
+      if (!pipe.isPrimary) {
+        opts.onAdditionalJudgeResult?.({
+          target: opts.outDir,
+          evalId: rep.evalId,
+          judge: pipe.spec,
+          judgeSlug: pipe.slug,
+          outDir: pipe.outDir,
+          report: rep,
+          error: null,
+          durationMs: Date.now() - t0,
+        });
+      }
+      return rep;
+    };
+
+    const primaryPipe = judgePipelines[0]!;
+    const extraPipes = judgePipelines.slice(1);
+    const primaryPromise = finalizePipeline(primaryPipe);
+    const additionalPromises = extraPipes.map(async (pipe) => {
+      const t0 = Date.now();
+      try {
+        await finalizePipeline(pipe);
+      } catch (err) {
+        opts.onAdditionalJudgeResult?.({
+          target: opts.outDir,
+          evalId,
+          judge: pipe.spec,
+          judgeSlug: pipe.slug,
+          outDir: pipe.outDir,
+          report: null,
+          error: err instanceof Error ? err.message : String(err),
+          durationMs: Date.now() - t0,
+        });
+      }
+    });
+
+    const settled = await Promise.allSettled([primaryPromise, ...additionalPromises]);
+    const primarySettled = settled[0]!;
+    if (primarySettled.status === "rejected") {
+      throw primarySettled.reason;
+    }
+    emitProgressEvent(opts.outDir, { evalId, type: "run.completed", message: `judgeMode=${judgeMode}` }, { onEvent: opts.onEvent });
+    return primarySettled.value;
+  } finally {
+    await hostSlots.dispose();
   }
-  return primarySettled.value;
 }
 
 export async function resumeMatrixEval(opts: ResumeMatrixOptions): Promise<{
@@ -1237,20 +1858,59 @@ export async function resumeMatrixEval(opts: ResumeMatrixOptions): Promise<{
   let judgeModel = opts.judgeModel;
   let judgeEffort = opts.judgeEffort;
   let additionalJudges = opts.additionalJudges;
+  const judgeMode = opts.judgeMode ?? savedCfg?.judgeMode;
 
-  if (!judgeHarness && savedCfg?.judgesSpec) {
-    const parsed = parseJudgesSpec(savedCfg.judgesSpec);
-    judgeHarness = parsed[0]!.harness;
-    judgeModel = parsed[0]!.model;
-    judgeEffort = parsed[0]!.effort;
-    if (!additionalJudges && parsed.length > 1) {
-      additionalJudges = parsed.slice(1);
+  if (judgeMode !== "none") {
+    if (!judgeHarness && savedCfg?.judgesSpec) {
+      const parsed = parseJudgesSpec(savedCfg.judgesSpec);
+      judgeHarness = parsed[0]!.harness;
+      judgeModel = parsed[0]!.model;
+      judgeEffort = parsed[0]!.effort;
+      if (!additionalJudges && parsed.length > 1) {
+        additionalJudges = parsed.slice(1);
+      }
+    } else if (!judgeHarness && savedCfg?.judgeSpec) {
+      const parsed = parseJudgeSpec(savedCfg.judgeSpec);
+      judgeHarness = parsed.harness;
+      judgeModel = parsed.model;
+      judgeEffort = parsed.effort;
     }
-  } else if (!judgeHarness && savedCfg?.judgeSpec) {
-    const parsed = parseJudgeSpec(savedCfg.judgeSpec);
-    judgeHarness = parsed.harness;
-    judgeModel = parsed.model;
-    judgeEffort = parsed.effort;
+  }
+
+  const rawSavedProvConc = savedCfg?.providerConcurrency as unknown;
+  const resolvedProviderConcurrency =
+    opts.providerConcurrency ??
+    (rawSavedProvConc !== undefined && rawSavedProvConc !== null
+      ? parseProviderConcurrencySpec(typeof rawSavedProvConc === "number" ? String(rawSavedProvConc) : String(rawSavedProvConc))
+      : undefined);
+
+  const nextRunConfig: SavedRunConfig = { ...savedCfg };
+  if (judgeMode === "none") {
+    delete nextRunConfig.judgeSpec;
+    delete nextRunConfig.judgesSpec;
+    delete nextRunConfig.benchmarksFile;
+    nextRunConfig.judgeMode = "none";
+  } else {
+    if (opts.judgeMode) nextRunConfig.judgeMode = opts.judgeMode;
+    if (opts.judgeHarness) {
+      const specs = [
+        { harness: opts.judgeHarness, model: opts.judgeModel, effort: opts.judgeEffort },
+        ...(opts.additionalJudges ?? []),
+      ].map((s) => `${s.harness}${s.model ? `:${s.model}` : ""}${s.effort ? `@${s.effort}` : ""}`);
+      if (specs.length > 1) {
+        delete nextRunConfig.judgeSpec;
+        nextRunConfig.judgesSpec = specs.join(",");
+      } else if (specs.length === 1) {
+        delete nextRunConfig.judgesSpec;
+        nextRunConfig.judgeSpec = specs[0];
+      }
+    }
+  }
+  if (resolvedProviderConcurrency) {
+    nextRunConfig.providerConcurrency =
+      typeof resolvedProviderConcurrency === "number"
+        ? String(resolvedProviderConcurrency)
+        : serializeProviderConcurrencySpec(resolvedProviderConcurrency);
   }
 
   const report = await runMatrixEval({
@@ -1258,21 +1918,27 @@ export async function resumeMatrixEval(opts: ResumeMatrixOptions): Promise<{
     cells,
     outDir: evalDir,
     evalId: saved.evalId,
-    runConfig: savedCfg,
+    runConfig: nextRunConfig,
     existingCreatedAt: saved.createdAt,
     existingArtifacts: saved.artifacts,
     resumeInterrupted: true,
     libraryDir: opts.libraryDir ?? savedCfg?.libraryDir ?? path.resolve(evalDir),
-    judgeHarness: judgeHarness ?? "claude",
-    judgeModel,
-    judgeEffort,
-    additionalJudges,
+    ...(judgeMode !== "none" && judgeHarness ? { judgeHarness, judgeModel, judgeEffort, additionalJudges } : {}),
+    judgeMode,
     onAdditionalJudgeResult: opts.onAdditionalJudgeResult,
+    onEvent: opts.onEvent,
     effort: opts.effort ?? savedCfg?.effort,
     profiles: opts.profiles,
     adapters: opts.adapters,
     concurrency: opts.concurrency ?? savedCfg?.concurrency,
     judgeConcurrency: opts.judgeConcurrency ?? savedCfg?.judgeConcurrency,
+    providerConcurrency: resolvedProviderConcurrency,
+    judgeStageConcurrency: opts.judgeStageConcurrency ?? savedCfg?.judgeStageConcurrency,
+    hostMaxConcurrency: opts.hostMaxConcurrency ?? savedCfg?.hostMaxConcurrency,
+    hostWaitTimeoutMs: opts.hostWaitTimeoutMs ?? savedCfg?.hostWaitTimeoutMs,
+    noWaitHost: opts.noWaitHost ?? savedCfg?.noWaitHost,
+    hostSlotsFile: opts.hostSlotsFile,
+    forceRejudge: opts.forceRejudge,
     stopAfterStage: opts.stopAfterStage ?? savedCfg?.stopAfterStage,
     skipGrandJudge: opts.skipGrandJudge ?? savedCfg?.skipGrandJudge,
   });
@@ -1292,11 +1958,64 @@ function loadEvalCaseOptionalRepo(caseDir: string): string | undefined {
   }
 }
 
+function selectRejudgeArtifacts(
+  relocatedArtifacts: CellEvalArtifact[],
+  saved: SavedEvalState,
+  requestedCells?: string[],
+): { selected: CellEvalArtifact[]; isSubset: boolean } {
+  const expectedCount = saved.expectedCells?.length ?? relocatedArtifacts.length;
+  if (!requestedCells || requestedCells.length === 0) {
+    return {
+      selected: relocatedArtifacts,
+      isSubset: relocatedArtifacts.length < expectedCount,
+    };
+  }
+
+  const completedList = relocatedArtifacts.map((a) => `${a.cell.id} (${a.cell.label})`).join(", ") || "(none)";
+  const expectedIds = new Set((saved.expectedCells ?? []).flatMap((c) => [c.id, c.label]));
+  const chosen: CellEvalArtifact[] = [];
+  const seenIds = new Set<string>();
+
+  for (const rawSel of requestedCells) {
+    const sel = rawSel.trim();
+    if (!sel) continue;
+    const match = relocatedArtifacts.find((a) => a.cell.id === sel || a.cell.label === sel);
+    if (!match) {
+      if (expectedIds.has(sel)) {
+        throw new Error(
+          `Cell "${sel}" is still running / not completed yet in eval-state.json. Completed cells: ${completedList}`,
+        );
+      }
+      throw new Error(`Cell "${sel}" not found in eval-state.json. Completed cells: ${completedList}`);
+    }
+    if (!seenIds.has(match.cell.id)) {
+      seenIds.add(match.cell.id);
+      chosen.push(match);
+    }
+  }
+
+  if (chosen.length === 0) {
+    throw new Error(`No valid cell selectors provided in --cells`);
+  }
+  return {
+    selected: chosen,
+    isSubset: true,
+  };
+}
+
 async function rejudgeEvalDirInternal(
-  opts: RejudgeOptions & { semaphore?: AsyncSemaphore; skipPreflight?: boolean; writeDiskReport?: boolean },
+  opts: RejudgeOptions & {
+    semaphore?: AsyncSemaphore;
+    hostSlots?: HostSlotCoordinator;
+    skipPreflight?: boolean;
+    writeDiskReport?: boolean;
+  },
 ): Promise<MatrixEvalReport> {
   if (opts.concurrency !== undefined) {
     validatePositiveInt(opts.concurrency, "judge concurrency");
+  }
+  if (opts.judgeStageConcurrency !== undefined) {
+    validatePositiveInt(opts.judgeStageConcurrency, "judge stage concurrency");
   }
   const evalDir = path.resolve(opts.evalDir);
   const statePath = path.join(evalDir, "eval-state.json");
@@ -1344,30 +2063,65 @@ async function rejudgeEvalDirInternal(
     };
   });
 
-  const report = await judgeAllCells({
-    evalId: saved.evalId,
-    caseId: saved.caseId,
-    caseDir: saved.caseDir,
-    caseTier: saved.caseTier,
-    caseComplexity: saved.caseComplexity,
-    caseFlow: saved.caseFlow,
-    expectedCheckCount: saved.expectedCheckCount ?? 0,
-    taskPrompt: saved.taskPrompt,
-    assessment,
-    artifacts: relocatedArtifacts,
-    judgeAdapter,
-    judgeModel: opts.judgeModel,
-    judgeEffort: opts.effort,
-    concurrency: opts.concurrency,
-    semaphore: opts.semaphore,
-    skipGrandJudge: opts.skipGrandJudge,
-  });
+  const { selected, isSubset } = selectRejudgeArtifacts(relocatedArtifacts, saved, opts.cells);
+  const ownsHostSlots = !opts.hostSlots;
+  const providerCfg = normalizeProviderConcurrency(opts.providerConcurrency, opts.concurrency ?? 1);
+  const hostSlots =
+    opts.hostSlots ??
+    new HostSlotCoordinator({
+      evalId: `rejudge_${saved.evalId}`,
+      evalDir,
+      hostMaxConcurrency: opts.hostMaxConcurrency,
+      providerLimits: providerCfg,
+      noWaitHost: opts.noWaitHost,
+      hostWaitTimeoutMs: opts.hostWaitTimeoutMs,
+      slotsFile: opts.hostSlotsFile,
+    });
 
-  if (opts.writeDiskReport !== false) {
-    const reportDestDir = opts.outDir ? path.resolve(opts.outDir) : evalDir;
-    writeReportFiles(reportDestDir, report);
+  const providerLimit = getProviderConcurrencyLimit(providerCfg, opts.judgeHarness);
+  const semaphore = opts.semaphore ?? new AsyncSemaphore(providerLimit);
+  const stageConcurrency = opts.judgeStageConcurrency ?? (opts.providerConcurrency === undefined && opts.concurrency ? opts.concurrency : 1);
+
+  try {
+    const report = await judgeAllCells({
+      evalDir,
+      evalId: saved.evalId,
+      caseId: saved.caseId,
+      caseDir: saved.caseDir,
+      caseTier: saved.caseTier,
+      caseComplexity: saved.caseComplexity,
+      caseFlow: saved.caseFlow,
+      expectedCheckCount: saved.expectedCheckCount ?? 0,
+      taskPrompt: saved.taskPrompt,
+      assessment,
+      artifacts: selected,
+      judgeAdapter,
+      judgeModel: opts.judgeModel,
+      judgeEffort: opts.effort,
+      concurrency: opts.concurrency ?? providerLimit,
+      stageConcurrency,
+      semaphore,
+      hostSlots,
+      force: opts.force,
+      skipGrandJudge: opts.skipGrandJudge,
+    });
+
+    if (opts.writeDiskReport !== false) {
+      const ts = new Date().toISOString().replace(/[-:T.Z]/g, "").slice(0, 14);
+      const slug = formatJudgeSlug({ harness: opts.judgeHarness, model: opts.judgeModel, effort: opts.effort });
+      const reportDestDir = opts.outDir
+        ? path.resolve(opts.outDir)
+        : isSubset
+          ? path.join(evalDir, "rejudge-cells", `${ts}-${slug}`)
+          : evalDir;
+      writeReportFiles(reportDestDir, report);
+    }
+    return report;
+  } finally {
+    if (ownsHostSlots) {
+      await hostSlots.dispose();
+    }
   }
-  return report;
 }
 
 export async function rejudgeMatrixEval(opts: RejudgeOptions): Promise<MatrixEvalReport> {
@@ -1454,12 +2208,16 @@ export async function rejudgeBatch(opts: BatchRejudgeOptions): Promise<BatchReju
   if (opts.updateArchive && opts.judges.length > 1) {
     throw new Error("Cannot combine --update-archive with multiple judges (use --out <dir> instead)");
   }
+  if (opts.updateArchive && opts.cells && opts.cells.length > 0) {
+    throw new Error("Cannot combine --update-archive with partial --cells subset rejudge");
+  }
   if (opts.concurrency !== undefined) {
     validatePositiveInt(opts.concurrency, "concurrency");
   }
-  if (opts.providerConcurrency !== undefined) {
-    validatePositiveInt(opts.providerConcurrency, "provider concurrency");
+  if (opts.judgeStageConcurrency !== undefined) {
+    validatePositiveInt(opts.judgeStageConcurrency, "judge stage concurrency");
   }
+  const providerCfg = normalizeProviderConcurrency(opts.providerConcurrency, opts.concurrency ?? 1);
   if (opts.benchmarksFile) {
     assertDistinctBenchmarkJudgeKeys(opts.judges);
   }
@@ -1491,13 +2249,23 @@ export async function rejudgeBatch(opts: BatchRejudgeOptions): Promise<BatchReju
     await assertJudgePreflightAuth(adapters[harness]!, harness);
   }
 
-  const targetLimit = opts.concurrency ?? opts.providerConcurrency ?? 1;
-  const providerLimit = opts.providerConcurrency ?? opts.concurrency ?? 1;
+  const maxProviderSlot = Math.max(providerCfg.defaultLimit, ...Object.values(providerCfg.overrides), 1);
+  const targetLimit = opts.concurrency ?? maxProviderSlot;
   const targetPoolLimit = Math.min(targetLimit, Math.max(1, dedupedTargets.length));
   const semaphores = new Map<string, AsyncSemaphore>();
   for (const harness of uniqueHarnesses) {
-    semaphores.set(harness, new AsyncSemaphore(providerLimit));
+    semaphores.set(harness, new AsyncSemaphore(getProviderConcurrencyLimit(providerCfg, harness)));
   }
+
+  const hostSlots = new HostSlotCoordinator({
+    evalId: `rejudge_batch_${Date.now()}`,
+    evalDir: opts.outDir ? path.resolve(opts.outDir) : path.resolve(dedupedTargets[0]!),
+    hostMaxConcurrency: opts.hostMaxConcurrency,
+    providerLimits: providerCfg,
+    noWaitHost: opts.noWaitHost,
+    hostWaitTimeoutMs: opts.hostWaitTimeoutMs,
+    slotsFile: opts.hostSlotsFile,
+  });
 
   const targetSlugs = buildUniqueTargetSlugs(dedupedTargets);
   const targetStates = dedupedTargets.map((rawTarget, tIdx) => {
@@ -1537,91 +2305,106 @@ export async function rejudgeBatch(opts: BatchRejudgeOptions): Promise<BatchReju
     dedupedTargets.length * opts.judges.length,
   );
   const benchmarksPath = opts.benchmarksFile ? path.resolve(opts.benchmarksFile) : undefined;
+  const isSubset = Boolean(opts.cells && opts.cells.length > 0);
+  const subsetRunStamp = new Date().toISOString().replace(/[-:T.Z]/g, "").slice(0, 14);
 
-  await Promise.all(
-    opts.judges.map(async (judge, jIdx) => {
-      const judgeSlug = judgeSlugs[jIdx]!;
-      const harnessSem = semaphores.get(judge.harness)!;
-      let cursor = 0;
+  try {
+    await Promise.all(
+      opts.judges.map(async (judge, jIdx) => {
+        const judgeSlug = judgeSlugs[jIdx]!;
+        const harnessSem = semaphores.get(judge.harness)!;
+        const harnessConc = getProviderConcurrencyLimit(providerCfg, judge.harness);
+        let cursor = 0;
 
-      const workers = Array.from({ length: targetPoolLimit }, async () => {
-        for (;;) {
-          const tIdx = cursor++;
-          if (tIdx >= targetStates.length) return;
-          const tState = targetStates[tIdx]!;
-          const resultIdx = tIdx * opts.judges.length + jIdx;
-          const t0 = Date.now();
-          const itemOutDir = resolveBatchItemOutDir({
-            baseOutDir: opts.outDir,
-            target: tState.resolved,
-            targetSlug: tState.targetSlug,
-            judgeSlug,
-            isArchive: tState.isArchive,
-            totalTargets: dedupedTargets.length,
-            totalJudges: opts.judges.length,
-          });
+        const workers = Array.from({ length: targetPoolLimit }, async () => {
+          for (;;) {
+            const tIdx = cursor++;
+            if (tIdx >= targetStates.length) return;
+            const tState = targetStates[tIdx]!;
+            const resultIdx = tIdx * opts.judges.length + jIdx;
+            const t0 = Date.now();
+            const itemOutDir =
+              isSubset && !opts.outDir && !tState.isArchive
+                ? path.join(tState.resolved, "rejudge-cells", `${subsetRunStamp}-${judgeSlug}`)
+                : resolveBatchItemOutDir({
+                    baseOutDir: opts.outDir,
+                    target: tState.resolved,
+                    targetSlug: tState.targetSlug,
+                    judgeSlug,
+                    isArchive: tState.isArchive,
+                    totalTargets: dedupedTargets.length,
+                    totalJudges: opts.judges.length,
+                  });
 
-          try {
-            const ws = await tState.acquireWorkspace();
-            const evalDir = ws?.evalDir ?? tState.resolved;
-            const shouldUpdateArchive = Boolean(opts.updateArchive && tState.isArchive);
-            const writeDiskReport = Boolean(itemOutDir || !tState.isArchive);
-            const report = await rejudgeEvalDirInternal({
-              evalDir,
-              outDir: itemOutDir,
-              assessmentPath: opts.assessmentPath,
-              judgeHarness: judge.harness,
-              judgeModel: judge.model,
-              effort: judge.effort,
-              concurrency: targetLimit,
-              semaphore: harnessSem,
-              adapters,
-              skipGrandJudge: opts.skipGrandJudge,
-              skipPreflight: true,
-              writeDiskReport,
-            });
-            if (shouldUpdateArchive) {
-              // Ensure the archive receives the freshly judged report even when --out diverted itemOutDir
-              writeReportFiles(evalDir, report);
-              await archiveEvalDirAsync(evalDir, { outPath: tState.resolved });
+            try {
+              const ws = await tState.acquireWorkspace();
+              const evalDir = ws?.evalDir ?? tState.resolved;
+              const shouldUpdateArchive = Boolean(opts.updateArchive && tState.isArchive);
+              const writeDiskReport = Boolean(itemOutDir || !tState.isArchive);
+              const report = await rejudgeEvalDirInternal({
+                evalDir,
+                outDir: itemOutDir,
+                assessmentPath: opts.assessmentPath,
+                judgeHarness: judge.harness,
+                judgeModel: judge.model,
+                effort: judge.effort,
+                concurrency: opts.concurrency ?? harnessConc,
+                providerConcurrency: providerCfg,
+                judgeStageConcurrency: opts.judgeStageConcurrency,
+                cells: opts.cells,
+                force: opts.force,
+                semaphore: harnessSem,
+                hostSlots,
+                adapters,
+                skipGrandJudge: opts.skipGrandJudge,
+                skipPreflight: true,
+                writeDiskReport,
+              });
+              if (shouldUpdateArchive) {
+                // Ensure the archive receives the freshly judged report even when --out diverted itemOutDir
+                writeReportFiles(evalDir, report);
+                await archiveEvalDirAsync(evalDir, { outPath: tState.resolved });
+              }
+              if (benchmarksPath && !isSubset) {
+                const evalCase = loadEvalCaseOptionalForBenchmarks(report.caseDir);
+                await recordBenchmarkEntriesAsync(
+                  benchmarksPath,
+                  buildBenchmarkEntries(report, evalCase, tState.isArchive ? tState.resolved : null),
+                );
+              }
+              results[resultIdx] = {
+                target: tState.target,
+                evalId: report.evalId,
+                judge,
+                judgeSlug,
+                outDir: itemOutDir ?? null,
+                report,
+                error: null,
+                durationMs: Date.now() - t0,
+              };
+            } catch (err) {
+              results[resultIdx] = {
+                target: tState.target,
+                evalId: null,
+                judge,
+                judgeSlug,
+                outDir: itemOutDir ?? null,
+                report: null,
+                error: err instanceof Error ? err.message : String(err),
+                durationMs: Date.now() - t0,
+              };
+            } finally {
+              await tState.releaseWorkspace();
             }
-            if (benchmarksPath) {
-              const evalCase = loadEvalCaseOptionalForBenchmarks(report.caseDir);
-              await recordBenchmarkEntriesAsync(
-                benchmarksPath,
-                buildBenchmarkEntries(report, evalCase, tState.isArchive ? tState.resolved : null),
-              );
-            }
-            results[resultIdx] = {
-              target: tState.target,
-              evalId: report.evalId,
-              judge,
-              judgeSlug,
-              outDir: itemOutDir ?? null,
-              report,
-              error: null,
-              durationMs: Date.now() - t0,
-            };
-          } catch (err) {
-            results[resultIdx] = {
-              target: tState.target,
-              evalId: null,
-              judge,
-              judgeSlug,
-              outDir: itemOutDir ?? null,
-              report: null,
-              error: err instanceof Error ? err.message : String(err),
-              durationMs: Date.now() - t0,
-            };
-          } finally {
-            await tState.releaseWorkspace();
           }
-        }
-      });
+        });
 
-      await Promise.all(workers);
-    }),
-  );
+        await Promise.all(workers);
+      }),
+    );
+  } finally {
+    await hostSlots.dispose();
+  }
 
   const succeeded = results.filter((r) => r.error === null).length;
   return {

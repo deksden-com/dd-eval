@@ -4,15 +4,26 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { EffortLevel } from "@deksden-com/dd-harness";
+import { type EvalEvent, readRecentEvalEvents } from "./events.js";
 import { withFileLock } from "./file-lock.js";
+import { atomicWriteJsonFile, isPidAlive } from "./fs-utils.js";
+import { formatSlotHolders, type HostSlotSnapshot, inspectHostSlots } from "./host-slots.js";
+import type { JudgeMode } from "./types.js";
+
+export { atomicWriteJsonFile, isPidAlive };
 
 export interface SavedRunConfig {
   judgeSpec?: string;
   judgesSpec?: string;
+  judgeMode?: JudgeMode;
   effort?: EffortLevel;
   concurrency?: number;
   judgeConcurrency?: number;
-  providerConcurrency?: number;
+  providerConcurrency?: string;
+  judgeStageConcurrency?: number;
+  hostMaxConcurrency?: number;
+  hostWaitTimeoutMs?: number;
+  noWaitHost?: boolean;
   profilesPath?: string;
   libraryDir?: string;
   stopAfterStage?: string;
@@ -51,6 +62,13 @@ export interface CellLiveStatus {
   error?: string;
 }
 
+export interface JudgeProgressStatus {
+  judgeSlug: string;
+  cachedCells: number;
+  expectedCells: number;
+  reportReady: boolean;
+}
+
 export interface EvalStatusSummary {
   outDir: string;
   job: EvalJobRecord | null;
@@ -60,39 +78,85 @@ export interface EvalStatusSummary {
   expectedCells: number;
   completedCells: number;
   reportReady: boolean;
+  executionSummaryReady: boolean;
   cells: CellLiveStatus[];
+  judging: JudgeProgressStatus[];
+  recentEvents: EvalEvent[];
+  hostSlots: HostSlotSnapshot;
   logTail: string[];
 }
 
-export function atomicWriteJsonFile(filePath: string, data: unknown): void {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
-  try {
-    fs.writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, "utf8");
-    fs.renameSync(tmp, filePath);
-  } catch (err) {
-    try {
-      if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
-    } catch {
-      // ignore cleanup error
+function readJudgingProgress(outDir: string, expectedCells: number, primaryReportReady: boolean): JudgeProgressStatus[] {
+  const results = new Map<string, JudgeProgressStatus>();
+  const judgmentsRoot = path.join(outDir, "judgments");
+  if (fs.existsSync(judgmentsRoot)) {
+    for (const entry of fs.readdirSync(judgmentsRoot, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const files = fs.readdirSync(path.join(judgmentsRoot, entry.name)).filter((f) => f.endsWith(".json"));
+      results.set(entry.name, {
+        judgeSlug: entry.name,
+        cachedCells: files.length,
+        expectedCells,
+        reportReady: false,
+      });
     }
-    throw err;
   }
+  const reportsRoot = path.join(outDir, "reports");
+  if (fs.existsSync(reportsRoot)) {
+    for (const entry of fs.readdirSync(reportsRoot, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const hasReport = fs.existsSync(path.join(reportsRoot, entry.name, "report.json"));
+      if (!hasReport) continue;
+      const cur = results.get(entry.name) ?? {
+        judgeSlug: entry.name,
+        cachedCells: expectedCells,
+        expectedCells,
+        reportReady: true,
+      };
+      cur.reportReady = true;
+      results.set(entry.name, cur);
+    }
+  }
+  if (primaryReportReady) {
+    try {
+      const primary = JSON.parse(fs.readFileSync(path.join(outDir, "report.json"), "utf8")) as {
+        judgeHarness?: string;
+        judgeModel?: string | null;
+        judgeEffort?: EffortLevel | null;
+        judgeSlug?: string;
+      };
+      if (primary.judgeSlug) {
+        const cur = results.get(primary.judgeSlug) ?? {
+          judgeSlug: primary.judgeSlug,
+          cachedCells: expectedCells,
+          expectedCells,
+          reportReady: true,
+        };
+        cur.reportReady = true;
+        results.set(primary.judgeSlug, cur);
+      } else if (primary.judgeHarness) {
+        const computedSlug = [primary.judgeHarness, primary.judgeModel, primary.judgeEffort]
+          .filter((v): v is string => Boolean(v && v.trim()))
+          .join("_")
+          .replace(/[^a-zA-Z0-9._-]+/g, "_");
+        const cur = results.get(computedSlug) ?? {
+          judgeSlug: computedSlug,
+          cachedCells: expectedCells,
+          expectedCells,
+          reportReady: true,
+        };
+        cur.reportReady = true;
+        results.set(computedSlug, cur);
+      }
+    } catch {
+      // ignore corrupt report
+    }
+  }
+  return Array.from(results.values()).sort((a, b) => a.judgeSlug.localeCompare(b.judgeSlug));
 }
 
 export function jobLockPath(evalDir: string): string {
   return path.join(path.resolve(evalDir), "job.json");
-}
-
-export function isPidAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    // ESRCH (dead) or EPERM (another UID reused PID, not this user's detached dd-eval child)
-    return false;
-  }
 }
 
 export function readJobRecord(evalDir: string): EvalJobRecord | null {
@@ -369,6 +433,11 @@ export function inspectEvalStatus(evalDir: string): EvalStatusSummary {
   const logPath = job?.logPath ?? path.join(outDir, "eval.log");
   const logTail = readLogTail(logPath, 15);
 
+  const executionSummaryReady = fs.existsSync(path.join(outDir, "execution-summary.json"));
+  const judging = readJudgingProgress(outDir, cellDefs.length, reportReady);
+  const recentEvents = readRecentEvalEvents(outDir, 8);
+  const hostSlots = inspectHostSlots();
+
   return {
     outDir,
     job,
@@ -378,7 +447,11 @@ export function inspectEvalStatus(evalDir: string): EvalStatusSummary {
     expectedCells: cellDefs.length,
     completedCells,
     reportReady,
+    executionSummaryReady,
     cells,
+    judging,
+    recentEvents,
+    hostSlots,
     logTail,
   };
 }
@@ -387,8 +460,9 @@ export function renderStatusReport(summary: EvalStatusSummary): string {
   const lines = [
     `Eval Dir: ${summary.outDir}`,
     `Status: ${summary.evalStatus}${summary.job ? ` (pid=${summary.job.pid}, job=${summary.job.status})` : ""}`,
-    `Case: ${summary.caseId ?? "-"} | Eval ID: ${summary.evalId ?? "-"} | Report: ${summary.reportReady ? "ready" : "pending"}`,
+    `Case: ${summary.caseId ?? "-"} | Eval ID: ${summary.evalId ?? "-"} | Report: ${summary.reportReady ? "ready" : summary.executionSummaryReady ? "execution-summary only" : "pending"}`,
     `Progress: ${summary.completedCells}/${summary.expectedCells} completed cells`,
+    `Host Slots: cells=${summary.hostSlots.activeCellSlots}, judges=${summary.hostSlots.activeJudgeSlots}${summary.hostSlots.holders.length > 0 ? ` (${formatSlotHolders(summary.hostSlots)})` : ""}`,
   ];
   if (summary.cells.length > 0) {
     lines.push("", "| Cell | Status | Stage | Works (done/run/pend/fail) | Checks |", "|---|---|---|---|---|");
@@ -396,6 +470,20 @@ export function renderStatusReport(summary: EvalStatusSummary): string {
       const wTxt = `${c.worksDone}/${c.worksRunning}/${c.worksPending}/${c.worksFailed}`;
       const cTxt = c.checksTotal > 0 ? `${c.checksPassed}/${c.checksTotal}` : "-";
       lines.push(`| ${c.label} | ${c.runStatus} | ${c.stage ?? "-"} | ${wTxt} | ${cTxt} |`);
+    }
+  }
+  if (summary.judging.length > 0) {
+    lines.push("", "Judging Progress:");
+    for (const j of summary.judging) {
+      lines.push(`  - ${j.judgeSlug}: ${j.cachedCells}/${j.expectedCells} cells cached (${j.reportReady ? "report ready" : "in progress"})`);
+    }
+  }
+  if (summary.recentEvents.length > 0) {
+    lines.push("", "Recent Events:");
+    for (const ev of summary.recentEvents) {
+      const target = ev.cellId ? ` ${ev.cellId}` : "";
+      const judge = ev.judge ? ` [${ev.judge}]` : "";
+      lines.push(`  - ${ev.timestamp} ${ev.type}${target}${judge}${ev.message ? ` — ${ev.message}` : ""}`);
     }
   }
   if (summary.logTail.length > 0) {

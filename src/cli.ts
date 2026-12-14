@@ -14,6 +14,11 @@ import {
 import { loadCaseCatalog, loadEvalCase, parseMatrixSpec } from "./case-loader.js";
 import { withFileLock } from "./file-lock.js";
 import {
+  parseProviderConcurrencySpec,
+  type ProviderConcurrencyConfig,
+  serializeProviderConcurrencySpec,
+} from "./host-slots.js";
+import {
   assertNoActiveJob,
   inspectEvalStatus,
   jobLockPath,
@@ -35,8 +40,8 @@ import {
   runMatrixEval,
   type SavedEvalState,
 } from "./matrix-runner.js";
-import { renderMarkdownReport } from "./report.js";
-import type { EvalCase, MatrixEvalReport } from "./types.js";
+import { renderExecutionSummaryMarkdown, renderMarkdownReport } from "./report.js";
+import type { EvalCase, JudgeMode, MatrixEvalReport } from "./types.js";
 
 const IS_DETACHED_CHILD = process.env.DD_EVAL_DETACHED_CHILD === "1";
 const DETACHED_JOB_TOKEN = process.env.DD_EVAL_JOB_TOKEN;
@@ -44,11 +49,23 @@ delete process.env.DD_EVAL_DETACHED_CHILD;
 delete process.env.DD_EVAL_JOB_TOKEN;
 
 const EFFORT_LEVELS = new Set<EffortLevel>(["low", "medium", "high", "xhigh", "max"]);
-const BOOLEAN_FLAGS = new Set(["json", "help", "skip-grand-judge", "prune-repos", "update-archive", "detach"]);
+const JUDGE_MODES = new Set<JudgeMode>(["pipelined", "after-all", "none"]);
+const BOOLEAN_FLAGS = new Set([
+  "json",
+  "help",
+  "skip-grand-judge",
+  "prune-repos",
+  "update-archive",
+  "detach",
+  "no-judge",
+  "no-wait-host",
+  "force",
+]);
 const VALUE_FLAGS = new Set([
   "matrix",
   "judge",
   "judges",
+  "judge-mode",
   "effort",
   "until",
   "out",
@@ -56,12 +73,24 @@ const VALUE_FLAGS = new Set([
   "concurrency",
   "judge-concurrency",
   "provider-concurrency",
+  "judge-stage-concurrency",
+  "host-max-concurrency",
+  "host-wait-timeout",
+  "cells",
   "assessment",
   "archive-dir",
   "benchmarks-file",
   "profiles",
   "targets-dir",
 ]);
+
+const SHARED_HOST_FLAGS = [
+  "provider-concurrency",
+  "judge-stage-concurrency",
+  "host-max-concurrency",
+  "host-wait-timeout",
+  "no-wait-host",
+];
 
 const ALLOWED_FLAGS_BY_CMD: Record<string, Set<string>> = {
   list: new Set(["json"]),
@@ -71,6 +100,8 @@ const ALLOWED_FLAGS_BY_CMD: Record<string, Set<string>> = {
     "profiles",
     "judge",
     "judges",
+    "no-judge",
+    "judge-mode",
     "effort",
     "until",
     "out",
@@ -80,6 +111,7 @@ const ALLOWED_FLAGS_BY_CMD: Record<string, Set<string>> = {
     "library-dir",
     "concurrency",
     "judge-concurrency",
+    ...SHARED_HOST_FLAGS,
     "skip-grand-judge",
     "detach",
     "json",
@@ -88,6 +120,8 @@ const ALLOWED_FLAGS_BY_CMD: Record<string, Set<string>> = {
     "profiles",
     "judge",
     "judges",
+    "no-judge",
+    "judge-mode",
     "effort",
     "until",
     "archive-dir",
@@ -96,6 +130,8 @@ const ALLOWED_FLAGS_BY_CMD: Record<string, Set<string>> = {
     "library-dir",
     "concurrency",
     "judge-concurrency",
+    ...SHARED_HOST_FLAGS,
+    "force",
     "skip-grand-judge",
     "detach",
     "json",
@@ -110,7 +146,9 @@ const ALLOWED_FLAGS_BY_CMD: Record<string, Set<string>> = {
     "judges",
     "effort",
     "concurrency",
-    "provider-concurrency",
+    ...SHARED_HOST_FLAGS,
+    "cells",
+    "force",
     "update-archive",
     "benchmarks-file",
     "skip-grand-judge",
@@ -191,6 +229,70 @@ function parseEffortFlag(flags: Record<string, string | boolean>): EffortLevel |
     throw new Error(`Invalid --effort "${raw}": expected low | medium | high | xhigh | max`);
   }
   return raw as EffortLevel | undefined;
+}
+
+function parseNonNegativeIntFlag(raw: string | undefined, name: string): number | undefined {
+  if (raw === undefined) return undefined;
+  if (!/^(0|[1-9]\d*)$/.test(raw.trim())) {
+    throw new Error(`Invalid --${name} "${raw}": must be a non-negative integer`);
+  }
+  return Number(raw.trim());
+}
+
+function parseProviderConcurrencyFlag(raw: string | undefined): ProviderConcurrencyConfig | undefined {
+  if (raw === undefined) return undefined;
+  return parseProviderConcurrencySpec(raw);
+}
+
+function parseCellsFlag(raw: string | undefined): string[] | undefined {
+  if (raw === undefined) return undefined;
+  const cells = raw
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (cells.length === 0) {
+    throw new Error("Flag --cells requires at least one cell ID or label");
+  }
+  return cells;
+}
+
+function parseJudgeModeFlag(flags: Record<string, string | boolean>): JudgeMode | undefined {
+  const noJudge = flags["no-judge"] === true;
+  const rawMode = strFlag(flags, "judge-mode")?.trim();
+  if (rawMode !== undefined && !JUDGE_MODES.has(rawMode as JudgeMode)) {
+    throw new Error(`Invalid --judge-mode "${rawMode}": expected pipelined | after-all | none`);
+  }
+  if (noJudge && rawMode && rawMode !== "none") {
+    throw new Error(`Cannot combine --no-judge with --judge-mode "${rawMode}"`);
+  }
+  if (noJudge) return "none";
+  return rawMode as JudgeMode | undefined;
+}
+
+function resolveRunJudgesAndMode(
+  flags: Record<string, string | boolean>,
+  fallbackEffort?: EffortLevel,
+): { judges: JudgeTargetSpec[]; judgeMode: JudgeMode | undefined; hasExplicitJudges: boolean } {
+  const single = strFlag(flags, "judge");
+  const multi = strFlag(flags, "judges");
+  if (single !== undefined && multi !== undefined) {
+    throw new Error("Cannot pass both --judge and --judges simultaneously");
+  }
+  const explicitMode = parseJudgeModeFlag(flags);
+  const hasExplicitJudges = single !== undefined || multi !== undefined;
+
+  if (explicitMode === "none" && hasExplicitJudges) {
+    throw new Error("Cannot combine --no-judge / --judge-mode none with --judge or --judges");
+  }
+  if (!hasExplicitJudges) {
+    if (explicitMode === "pipelined" || explicitMode === "after-all") {
+      throw new Error(`Flag --judge-mode "${explicitMode}" requires --judge or --judges`);
+    }
+    return { judges: [], judgeMode: explicitMode ?? "none", hasExplicitJudges: false };
+  }
+
+  const judges = multi !== undefined ? parseJudgesSpec(multi, fallbackEffort) : [parseJudgeSpec(single!, fallbackEffort)];
+  return { judges, judgeMode: explicitMode ?? "pipelined", hasExplicitJudges: true };
 }
 
 function resolveCliJudges(flags: Record<string, string | boolean>, fallbackEffort?: EffortLevel): JudgeTargetSpec[] {
@@ -295,11 +397,11 @@ function usage(): string {
     "Commands:",
     "  dd-eval list [<casesDir>] [--json]",
     "  dd-eval validate <caseDir> [--json]",
-    "  dd-eval run <caseDir> --matrix <spec> [--profiles <file>] [--judge <harness[:model][@effort]> | --judges <spec1,spec2,...>] [--effort <low|medium|high|xhigh|max>] [--until <stage>] [--out <dir>] [--archive-dir <dir>] [--prune-repos] [--benchmarks-file <file>] [--library-dir <dir>] [--concurrency <n>] [--judge-concurrency <n>] [--skip-grand-judge] [--detach] [--json]",
-    "  dd-eval resume <evalDir> [--profiles <file>] [--judge <harness[:model][@effort]> | --judges <spec1,spec2,...>] [--effort <low|medium|high|xhigh|max>] [--until <stage>] [--archive-dir <dir>] [--prune-repos] [--benchmarks-file <file>] [--library-dir <dir>] [--concurrency <n>] [--judge-concurrency <n>] [--skip-grand-judge] [--detach] [--json]",
+    "  dd-eval run <caseDir> --matrix <spec> [--profiles <file>] [--judge <spec> | --judges <spec1,spec2,...> | --no-judge] [--judge-mode <pipelined|after-all|none>] [--effort <low|medium|high|xhigh|max>] [--until <stage>] [--out <dir>] [--archive-dir <dir>] [--prune-repos] [--benchmarks-file <file>] [--library-dir <dir>] [--concurrency <n>] [--judge-concurrency <n>] [--provider-concurrency <n|p:n,...>] [--judge-stage-concurrency <n>] [--host-max-concurrency <n>] [--host-wait-timeout <ms>] [--no-wait-host] [--skip-grand-judge] [--detach] [--json]",
+    "  dd-eval resume <evalDir> [--profiles <file>] [--judge <spec> | --judges <spec1,spec2,...> | --no-judge] [--judge-mode <pipelined|after-all|none>] [--effort <low|medium|high|xhigh|max>] [--until <stage>] [--archive-dir <dir>] [--prune-repos] [--benchmarks-file <file>] [--library-dir <dir>] [--concurrency <n>] [--judge-concurrency <n>] [--provider-concurrency <n|p:n,...>] [--judge-stage-concurrency <n>] [--host-max-concurrency <n>] [--host-wait-timeout <ms>] [--no-wait-host] [--force] [--skip-grand-judge] [--detach] [--json]",
     "  dd-eval status <evalDir> [--json]",
     "  dd-eval archive <evalDir> [--out <file.tar.zst>] [--prune-repos] [--json]",
-    "  dd-eval rejudge <target1> [target2 ...] [--targets-dir <dir>] [--out <dir>] [--assessment <file>] [--judge <harness[:model][@effort]> | --judges <spec1,spec2,...>] [--effort <low|medium|high|xhigh|max>] [--concurrency <n>] [--provider-concurrency <n>] [--update-archive] [--benchmarks-file <file>] [--skip-grand-judge] [--detach] [--json]",
+    "  dd-eval rejudge <target1> [target2 ...] [--targets-dir <dir>] [--cells <id1,id2,...>] [--force] [--out <dir>] [--assessment <file>] [--judge <spec> | --judges <spec1,spec2,...>] [--effort <low|medium|high|xhigh|max>] [--concurrency <n>] [--provider-concurrency <n|p:n,...>] [--judge-stage-concurrency <n>] [--host-max-concurrency <n>] [--host-wait-timeout <ms>] [--no-wait-host] [--update-archive] [--benchmarks-file <file>] [--skip-grand-judge] [--detach] [--json]",
     "  dd-eval report <evalDir|archive.tar.zst>",
   ].join("\n");
 }
@@ -420,7 +522,7 @@ function finalizeRunOutput(opts: {
     savedArchivePath = arch.archivePath;
   }
 
-  if (opts.benchmarksFile) {
+  if (opts.benchmarksFile && opts.report.judgeMode !== "none") {
     const allEntries = [
       ...buildBenchmarkEntries(opts.report, opts.evalCase, savedArchivePath),
       ...opts.additionalResults.flatMap((extra) =>
@@ -436,6 +538,7 @@ function finalizeRunOutput(opts: {
         {
           outDir: opts.outDir,
           archivePath: savedArchivePath,
+          ...(opts.report.executionSummary ? { executionSummary: opts.report.executionSummary } : {}),
           report: opts.report,
           ...(opts.additionalResults.length > 0
             ? {
@@ -452,6 +555,14 @@ function finalizeRunOutput(opts: {
         2,
       ),
     );
+  } else if (opts.report.judgeMode === "none" && opts.report.executionSummary) {
+    console.log(renderExecutionSummaryMarkdown(opts.report.executionSummary));
+    console.log(
+      `Saved execution summary to ${path.join(opts.outDir, "execution-summary.md")} and ${path.join(opts.outDir, "execution-summary.json")}`,
+    );
+    if (savedArchivePath) {
+      console.log(`Archived eval to ${savedArchivePath}`);
+    }
   } else {
     console.log(renderMarkdownReport(opts.report));
     console.log(`Saved report to ${path.join(opts.outDir, "report.md")} and ${path.join(opts.outDir, "report.json")}`);
@@ -467,7 +578,10 @@ function finalizeRunOutput(opts: {
     }
   }
   const anyAdditionalFailed = opts.additionalResults.some((r) => r.error !== null);
-  if ((opts.report.cells.length > 0 && opts.report.cells.every((c) => Boolean(c.error))) || anyAdditionalFailed) {
+  const allCellsFailed =
+    opts.report.cells.length > 0 &&
+    opts.report.cells.every((c) => Boolean(c.error) || c.flowMetrics.runStatus !== "completed");
+  if (allCellsFailed || anyAdditionalFailed) {
     process.exitCode = 1;
   }
 }
@@ -540,23 +654,33 @@ async function main(): Promise<void> {
     const caseDir = positional[1];
     const matrixRaw = strFlag(flags, "matrix");
     if (!caseDir || !matrixRaw) {
-      throw new Error("Usage: dd-eval run <caseDir> --matrix <codex,claude,...> [--judge <harness[:model]>] [--out <dir>]");
+      throw new Error("Usage: dd-eval run <caseDir> --matrix <codex,claude,...> [--judge <spec> | --judges <s1,s2> | --no-judge] [--out <dir>]");
     }
     const evalCase = loadEvalCase(caseDir);
     const cells = parseMatrixSpec(matrixRaw);
     const effort = parseEffortFlag(flags);
     // For `run`, --effort controls candidate cells; judges stay at default effort unless explicitly specified via @effort
-    const judges = resolveCliJudges(flags, undefined);
-    const primaryJudge = judges[0]!;
+    const { judges, judgeMode } = resolveRunJudgesAndMode(flags, undefined);
+    const primaryJudge = judges[0];
     const additionalJudges = judges.slice(1);
     const benchmarksFile = strFlag(flags, "benchmarks-file");
-    if (benchmarksFile) {
+    if (benchmarksFile && judgeMode === "none") {
+      throw new Error(
+        `Flag --benchmarks-file requires judging on "run" (pass --judge / --judges, or omit --benchmarks-file and pass it to "dd-eval rejudge")`,
+      );
+    }
+    if (benchmarksFile && judges.length > 0) {
       assertDistinctBenchmarkJudgeKeys(judges);
     }
     const ts = new Date().toISOString().replace(/[-:T.Z]/g, "").slice(0, 14);
     const outDir = path.resolve(strFlag(flags, "out") ?? path.join(process.cwd(), "results", `${evalCase.id}-${ts}`));
     const concurrency = parsePositiveIntFlag(strFlag(flags, "concurrency"), "concurrency");
     const judgeConcurrency = parsePositiveIntFlag(strFlag(flags, "judge-concurrency"), "judge-concurrency");
+    const providerConcurrency = parseProviderConcurrencyFlag(strFlag(flags, "provider-concurrency"));
+    const judgeStageConcurrency = parsePositiveIntFlag(strFlag(flags, "judge-stage-concurrency"), "judge-stage-concurrency");
+    const hostMaxConcurrency = parsePositiveIntFlag(strFlag(flags, "host-max-concurrency"), "host-max-concurrency");
+    const hostWaitTimeoutMs = parseNonNegativeIntFlag(strFlag(flags, "host-wait-timeout"), "host-wait-timeout");
+    const noWaitHost = flags["no-wait-host"] === true;
     const explicitProfiles = strFlag(flags, "profiles");
     const libraryDir = path.resolve(strFlag(flags, "library-dir") ?? defaultLibraryDir());
     const archiveDir = strFlag(flags, "archive-dir");
@@ -575,9 +699,15 @@ async function main(): Promise<void> {
     const runConfig: SavedRunConfig = {
       ...(strFlag(flags, "judge") ? { judgeSpec: strFlag(flags, "judge") } : {}),
       ...(strFlag(flags, "judges") ? { judgesSpec: strFlag(flags, "judges") } : {}),
+      ...(judgeMode ? { judgeMode } : {}),
       ...(effort ? { effort } : {}),
       ...(concurrency ? { concurrency } : {}),
       ...(judgeConcurrency ? { judgeConcurrency } : {}),
+      ...(providerConcurrency ? { providerConcurrency: serializeProviderConcurrencySpec(providerConcurrency) } : {}),
+      ...(judgeStageConcurrency ? { judgeStageConcurrency } : {}),
+      ...(hostMaxConcurrency ? { hostMaxConcurrency } : {}),
+      ...(hostWaitTimeoutMs !== undefined ? { hostWaitTimeoutMs } : {}),
+      ...(noWaitHost ? { noWaitHost: true } : {}),
       ...(explicitProfiles ? { profilesPath: path.resolve(explicitProfiles) } : {}),
       libraryDir,
       ...(stopAfterStage ? { stopAfterStage } : {}),
@@ -595,15 +725,25 @@ async function main(): Promise<void> {
         outDir,
         runConfig,
         libraryDir,
-        judgeHarness: primaryJudge.harness,
-        judgeModel: primaryJudge.model,
-        judgeEffort: primaryJudge.effort,
+        ...(primaryJudge
+          ? {
+              judgeHarness: primaryJudge.harness,
+              judgeModel: primaryJudge.model,
+              judgeEffort: primaryJudge.effort,
+            }
+          : {}),
         additionalJudges,
+        judgeMode,
         onAdditionalJudgeResult: (item) => additionalResults.push(item),
         effort,
         profiles,
         concurrency,
         judgeConcurrency,
+        providerConcurrency,
+        judgeStageConcurrency,
+        hostMaxConcurrency,
+        hostWaitTimeoutMs,
+        noWaitHost,
         stopAfterStage,
         skipGrandJudge,
       });
@@ -626,7 +766,7 @@ async function main(): Promise<void> {
   if (cmd === "resume") {
     const targetDir = positional[1];
     if (!targetDir) {
-      throw new Error("Usage: dd-eval resume <evalDir> [--detach] [--judge ...] [--json]");
+      throw new Error("Usage: dd-eval resume <evalDir> [--detach] [--judge ...] [--no-judge] [--json]");
     }
     const evalDir = path.resolve(targetDir);
     const statePath = path.join(evalDir, "eval-state.json");
@@ -635,17 +775,42 @@ async function main(): Promise<void> {
     }
     const saved = JSON.parse(fs.readFileSync(statePath, "utf8")) as SavedEvalState;
     const effort = parseEffortFlag(flags);
+    const explicitMode = parseJudgeModeFlag(flags);
     const hasCustomJudge = flags.judge !== undefined || flags.judges !== undefined;
+    if (explicitMode === "none" && hasCustomJudge) {
+      throw new Error("Cannot combine --no-judge / --judge-mode none with --judge or --judges");
+    }
     const judges = hasCustomJudge ? resolveCliJudges(flags, undefined) : [];
     const primaryJudge = judges[0];
     const additionalJudges = judges.length > 1 ? judges.slice(1) : undefined;
-    const benchmarksFile = strFlag(flags, "benchmarks-file") ?? saved.runConfig?.benchmarksFile;
+    const effectiveMode = explicitMode ?? (hasCustomJudge ? "pipelined" : saved.runConfig?.judgeMode);
+    if (strFlag(flags, "benchmarks-file") && effectiveMode === "none") {
+      throw new Error(
+        `Flag --benchmarks-file cannot be combined with --no-judge / --judge-mode none on "resume"`,
+      );
+    }
+    if (
+      (effectiveMode === "pipelined" || effectiveMode === "after-all") &&
+      !hasCustomJudge &&
+      !saved.runConfig?.judgeSpec &&
+      !saved.runConfig?.judgesSpec
+    ) {
+      throw new Error(`Cannot resume with --judge-mode "${effectiveMode}" without --judge/--judges (saved run had no judge)`);
+    }
+    const benchmarksFile =
+      effectiveMode === "none" ? undefined : (strFlag(flags, "benchmarks-file") ?? saved.runConfig?.benchmarksFile);
     if (benchmarksFile && judges.length > 0) {
       assertDistinctBenchmarkJudgeKeys(judges);
     }
 
     const concurrency = parsePositiveIntFlag(strFlag(flags, "concurrency"), "concurrency");
     const judgeConcurrency = parsePositiveIntFlag(strFlag(flags, "judge-concurrency"), "judge-concurrency");
+    const providerConcurrency = parseProviderConcurrencyFlag(strFlag(flags, "provider-concurrency"));
+    const judgeStageConcurrency = parsePositiveIntFlag(strFlag(flags, "judge-stage-concurrency"), "judge-stage-concurrency");
+    const hostMaxConcurrency = parsePositiveIntFlag(strFlag(flags, "host-max-concurrency"), "host-max-concurrency");
+    const hostWaitTimeoutMs = parseNonNegativeIntFlag(strFlag(flags, "host-wait-timeout"), "host-wait-timeout");
+    const noWaitHost = flags["no-wait-host"] === true ? true : undefined;
+    const forceRejudge = flags.force === true ? true : undefined;
     const explicitLibraryDir = strFlag(flags, "library-dir");
     const libraryDir = explicitLibraryDir
       ? path.resolve(explicitLibraryDir)
@@ -671,11 +836,18 @@ async function main(): Promise<void> {
         profiles,
         ...(primaryJudge ? { judgeHarness: primaryJudge.harness, judgeModel: primaryJudge.model, judgeEffort: primaryJudge.effort } : {}),
         ...(additionalJudges ? { additionalJudges } : {}),
+        ...(effectiveMode ? { judgeMode: effectiveMode } : {}),
         onAdditionalJudgeResult: (item) => additionalResults.push(item),
         effort,
         libraryDir,
         concurrency,
         judgeConcurrency,
+        providerConcurrency,
+        judgeStageConcurrency,
+        hostMaxConcurrency,
+        hostWaitTimeoutMs,
+        noWaitHost,
+        forceRejudge,
         stopAfterStage: strFlag(flags, "until"),
         skipGrandJudge: flags["skip-grand-judge"] === true ? true : undefined,
       });
@@ -723,18 +895,35 @@ async function main(): Promise<void> {
     const targets = resolveRejudgeTargets(positional.slice(1), strFlag(flags, "targets-dir"));
     if (targets.length === 0) {
       throw new Error(
-        "Usage: dd-eval rejudge <target1> [target2 ...] [--targets-dir <dir>] [--out <dir>] [--assessment <file>] [--judge <harness[:model]> | --judges <spec1,spec2,...>] [--effort <low|medium|high|xhigh|max>] [--concurrency <n>] [--provider-concurrency <n>] [--update-archive] [--benchmarks-file <file>] [--skip-grand-judge] [--json]",
+        "Usage: dd-eval rejudge <target1> [target2 ...] [--targets-dir <dir>] [--cells <id1,id2>] [--force] [--out <dir>] [--assessment <file>] [--judge <spec> | --judges <spec1,spec2,...>] [--effort <low|medium|high|xhigh|max>] [--concurrency <n>] [--provider-concurrency <n|p:n,...>] [--judge-stage-concurrency <n>] [--host-max-concurrency <n>] [--host-wait-timeout <ms>] [--no-wait-host] [--update-archive] [--benchmarks-file <file>] [--skip-grand-judge] [--json]",
       );
     }
     const effort = parseEffortFlag(flags);
     const judges = resolveCliJudges(flags, effort);
     const concurrency = parsePositiveIntFlag(strFlag(flags, "concurrency"), "concurrency");
-    const providerConcurrency = parsePositiveIntFlag(strFlag(flags, "provider-concurrency"), "provider-concurrency");
+    const providerConcurrency = parseProviderConcurrencyFlag(strFlag(flags, "provider-concurrency"));
+    const judgeStageConcurrency = parsePositiveIntFlag(strFlag(flags, "judge-stage-concurrency"), "judge-stage-concurrency");
+    const hostMaxConcurrency = parsePositiveIntFlag(strFlag(flags, "host-max-concurrency"), "host-max-concurrency");
+    const hostWaitTimeoutMs = parseNonNegativeIntFlag(strFlag(flags, "host-wait-timeout"), "host-wait-timeout");
+    const noWaitHost = flags["no-wait-host"] === true;
+    const cells = parseCellsFlag(strFlag(flags, "cells"));
+    const force = flags.force === true;
+    const updateArchive = flags["update-archive"] === true;
+    if (updateArchive && judges.length > 1) {
+      throw new Error("Cannot combine --update-archive with multiple judges (use --out <dir> instead)");
+    }
+    if (updateArchive && cells && cells.length > 0) {
+      throw new Error("Cannot combine --update-archive with partial --cells subset rejudge");
+    }
     const ts = new Date().toISOString().replace(/[-:T.Z]/g, "").slice(0, 14);
+    const isSingleDirTarget =
+      targets.length === 1 && fs.existsSync(targets[0]!) && fs.statSync(targets[0]!).isDirectory();
     const jobOutDir = path.resolve(
       strFlag(flags, "out") ??
-        (targets.length === 1 && fs.existsSync(targets[0]!) && fs.statSync(targets[0]!).isDirectory()
-          ? targets[0]!
+        (isSingleDirTarget
+          ? cells
+            ? path.join(targets[0]!, "rejudge-cells", `job-${ts}-${process.pid}`)
+            : targets[0]!
           : path.join(process.cwd(), "results", `rejudge-${ts}`)),
     );
 
@@ -748,10 +937,16 @@ async function main(): Promise<void> {
         judges,
         assessmentPath: strFlag(flags, "assessment"),
         outDir: strFlag(flags, "out"),
-        updateArchive: flags["update-archive"] === true,
+        updateArchive,
         benchmarksFile: strFlag(flags, "benchmarks-file"),
         concurrency,
         providerConcurrency,
+        judgeStageConcurrency,
+        cells,
+        force,
+        hostMaxConcurrency,
+        hostWaitTimeoutMs,
+        noWaitHost,
         skipGrandJudge: flags["skip-grand-judge"] === true,
       });
 

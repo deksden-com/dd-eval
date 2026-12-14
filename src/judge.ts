@@ -503,6 +503,7 @@ export function buildFailedStageJudgment(spec: StageAssessmentSpec, errorMessage
       },
     ],
     summary: `Judge evaluation failed: ${errorMessage}`,
+    judgeFailed: true,
   };
 }
 
