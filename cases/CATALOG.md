@@ -87,6 +87,22 @@ _Примечания к контрольному срезу `sdlc-balanced` (`5
 - **Честный разбор `codex-luna-only@sdlc-balanced`:** несмотря на `8/8` чеков и `85.9` Code Outcome по Claude, в до-фиксовом прогоне `446ac4` все 4 ревьюера `plan-review` поймали `pickup_timeout`, однако скрипт `review-summary.json` зафиксировал `approve`, что вызвало 5 ремонтных раундов на `code` и снизило `Flow` до `79.4` Claude.
 - _Значения с `†` — замеры из `coordinator.sqlite`: `11/14` ходов у `agy-neon-only`, `13/15` у `agy-hydrogen-only`, `19/20` у `codex-luna-only`._
 
+#### Матрица `gpt-6.1-terra` и гибрида `gpt-6.2-sol + gpt-6.1-terra` (4 ячейки на `L4` × 3 судьи)
+
+| Дата | Eval ID | Конфигурация | Flow | Консенсус (3 судьи) | Claude | Codex (`sol-xhigh`) | Agy (`neon-xhigh`) | Checks | Repairs | Works | Total Tokens* | Uncached In | Output | Время |
+|---|---|---|---|---:|---:|---:|---:|:---:|---:|---:|---:|---:|---:|---:|
+| 2026-12-14 | `eval_workspace-invitations-v3_20261214064937_9b4aaf` | `profile:codex-sol-terra` (`sol high` + `terra xhigh`) | `sdlc-balanced` (`shared-fork`) | **94.1** | **90.1** | 95.6 | 96.7 | 8/8 | 0 | 19 | 14,816,951* | 790,366 | 145,753 | 3735.9s |
+| 2026-12-14 | `eval_workspace-invitations-v3_20261214064937_9b4aaf` | `profile:codex-terra-only` (`gpt-6.1-terra xhigh`) | `sdlc-free` (`shared-fork`) | **90.2** | **87.0** | 92.2 | 91.4 | 8/8 | 1 | 9 | 14,223,083† | 346,509† | 78,686† | 3325.0s |
+| 2026-12-14 | `eval_workspace-invitations-v3_20261214064937_9b4aaf` | `profile:codex-sol-terra` (`sol high` + `terra xhigh`) | `sdlc-free` (`shared-fork`) | **89.1** | **86.2** | 90.6 | 90.5 | 7/8 (`test-web`) | 1 | 12 | 16,944,013† | 633,325† | 107,808† | 4722.1s |
+| 2026-12-14 | `eval_workspace-invitations-v3_20261214064937_9b4aaf` | `profile:codex-terra-only` (`gpt-6.1-terra xhigh`) | `sdlc-balanced` (`shared-fork`) | **85.1** | **81.7** | 86.1 | 87.6 | 7/8 (`test-browser`) | 2 | 16 | 18,673,955* | 827,884 | 117,815 | 4063.4s |
+
+_Примечания к матрице `Terra` / `Sol+Terra` (`9b4aaf`):_
+- **`codex-sol-terra@sdlc-balanced` — #2 результат всей L4-выборки по Claude (`90.1`) и #1 среди `sdlc-balanced` (`94.1` 3J):** `0` repairs, `8/8` чеков, `0` дефектов у Claude и Agy, прирост `+8.4` по Claude / `+9.0` по 3J относительно `codex-terra-only@sdlc-balanced` при `-21%` total tokens (`14.8M` vs `18.7M`) и `-64%` uncached in относительно `codex-sol-luna@deep` (`790k` vs `2.22M`).
+- **Причины двух `7/8` сбоев:**
+  - `codex-sol-terra@sdlc-free` (`test-web`): тест `WorkspaceApp.test.tsx:168` (`shows a new link once and discards a late creation after workspace changes`) превысил дефолтный 5000ms таймаут Vitest под параллельной нагрузкой (`5426ms`); при этом Claude выставил essential `PASS` (`86.2`), а Codex (`90.6`) и Agy (`90.5`) — `FAIL`.
+  - `codex-terra-only@sdlc-balanced` (`test-browser`): все 3 новых сценария `invitations.spec.ts` прошли, но существующий `core.spec.ts:86` упал в ожидании `Active project` (план не включал `core.spec.ts` ни в один `verify_cmd`, пропустил порядок блокировок `direct-add` vs `accept`, что потребовало `reduce-fix`, и оставил устаревшую заметку о блокере в `roadmap.md`).
+- **Доля `.memory-bank` в rollout-логах Codex и живучесть рантайма:** `8.4%` (`18/215` вызовов у `sol-terra@balanced`), `5.7%` (`17/296` у `sol-terra@free`), `4.7%` (`14/301` у `terra-only@balanced`), `6.3%` (`13/207` у `terra-only@free`). На обоих `sdlc-free` прогонах (`†`: `9/10` и `12/13` измеренных ходов в SQLite) зафиксировано по одному успешному `work.transient_retry` после `240s` idle-таймаута без потери прогона.
+
 ### L3: `workspace-roles-and-members-v3` (Judge: `claude`)
 
 | Дата | Eval ID | Конфигурация | Flow | Combined | Outcome | Flow | Checks | Repairs | Works | Total Tokens* | Uncached In | Output | Время |

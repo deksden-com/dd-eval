@@ -185,5 +185,51 @@
         "prime": { "mode": "shared-fork", "effort": "low" }
       }
     }
+  },
+  "codex-terra-only": {
+    "harness": "codex",
+    "model": "gpt-6.1-terra",
+    "effort": "xhigh",
+    "runtimeEnvMode": "inherit",
+    "stages": {
+      "plan-review": {
+        "model": "gpt-6.1-terra",
+        "effort": "xhigh",
+        "prime": { "mode": "shared-fork", "effort": "low" }
+      },
+      "code-review": {
+        "model": "gpt-6.1-terra",
+        "effort": "xhigh",
+        "prime": { "mode": "shared-fork", "effort": "low" }
+      },
+      "code": {
+        "model": "gpt-6.1-terra",
+        "effort": "xhigh",
+        "prime": { "mode": "shared-fork", "effort": "low" }
+      }
+    }
+  },
+  "codex-sol-terra": {
+    "harness": "codex",
+    "model": "gpt-6.2-sol",
+    "effort": "high",
+    "runtimeEnvMode": "inherit",
+    "stages": {
+      "plan-review": {
+        "model": "gpt-6.2-sol",
+        "effort": "high",
+        "prime": { "mode": "shared-fork", "effort": "low" }
+      },
+      "code-review": {
+        "model": "gpt-6.2-sol",
+        "effort": "high",
+        "prime": { "mode": "shared-fork", "effort": "low" }
+      },
+      "code": {
+        "model": "gpt-6.1-terra",
+        "effort": "xhigh",
+        "prime": { "mode": "shared-fork", "effort": "low" }
+      }
+    }
   }
 }
