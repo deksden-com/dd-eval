@@ -1,4 +1,4 @@
-import type { MatrixEvalReport } from "./types.js";
+import type { ExecutionSummaryReport, MatrixEvalReport } from "./types.js";
 
 function escapeCell(s: string): string {
   return s.replace(/\|/g, "\\|").replace(/\r?\n/g, " ");
@@ -117,5 +117,42 @@ export function renderMarkdownReport(report: MatrixEvalReport): string {
     }
   }
 
+  return `${lines.join("\n")}\n`;
+}
+
+/**
+ * Renders a concise Markdown execution summary for judge-free runs (`judgeMode: "none"`).
+ */
+export function renderExecutionSummaryMarkdown(summary: ExecutionSummaryReport): string {
+  const lines: string[] = [
+    `# dd-eval Execution Summary (No Judge): \`${summary.caseId}\``,
+    "",
+    `- **Eval ID:** \`${summary.evalId}\``,
+    `- **Created:** ${summary.createdAt}`,
+    `- **Status:** ${summary.status}`,
+    `- **Cells Executed:** ${summary.cells.length}`,
+    "",
+    "| Cell | Run Status | Checks | Works | Repairs | HITL | Tokens | Time | Error |",
+    "|---|---|---:|---:|---:|---:|---:|---:|---|",
+  ];
+  let sawPartial = false;
+  for (const c of summary.cells) {
+    const partial = c.usage?.completeness === "partial";
+    if (partial) sawPartial = true;
+    const chk = c.checksTotal > 0 ? `${c.checksPassed}/${c.checksTotal}` : "n/a";
+    lines.push(
+      `| \`${escapeCell(c.label)}\` | ${c.runStatus} | ${chk} | ${c.totalWorks} | ${c.repairRounds} | ${c.hitlTurns} | ${fmtTokens(c.usage?.totalTokens, partial)} | ${fmtSec(c.durationMs)} | ${c.error ? escapeCell(c.error) : "—"} |`,
+    );
+  }
+  if (sawPartial) {
+    lines.push("", "_`*` indicates `UsageSnapshot.completeness === \"partial\"`._");
+  }
+  lines.push(
+    "",
+    "To judge this run later:",
+    "```bash",
+    `dd-eval rejudge . --judges claude`,
+    "```",
+  );
   return `${lines.join("\n")}\n`;
 }

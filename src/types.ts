@@ -156,6 +156,7 @@ export interface StageJudgment {
   goldenCoverage: GoldenCoverageItem[];
   criticalDefects: CriticalDefect[];
   summary: string;
+  judgeFailed?: boolean;
 }
 
 export interface CellEvalArtifact {
@@ -194,6 +195,39 @@ export interface MatrixRankingEntry {
   allEssentialPassed: boolean;
 }
 
+export type JudgeMode = "pipelined" | "after-all" | "none";
+
+export interface ExecutionCellSummary {
+  cellId: string;
+  label: string;
+  harness: string;
+  model: string | null;
+  flow: string;
+  runId: string;
+  runStatus: string;
+  checksPassed: number;
+  checksTotal: number;
+  allChecksPassed: boolean;
+  totalWorks: number;
+  repairRounds: number;
+  hitlTurns: number;
+  durationMs: number;
+  usage: UsageSnapshot | null;
+  error?: string;
+}
+
+export interface ExecutionSummaryReport {
+  evalId: string;
+  caseId: string;
+  caseDir: string;
+  caseTier?: string | null;
+  caseComplexity?: number | null;
+  caseFlow?: string;
+  createdAt: string;
+  status: "completed" | "failed";
+  cells: ExecutionCellSummary[];
+}
+
 export interface MatrixEvalReport {
   evalId: string;
   caseId: string;
@@ -204,6 +238,11 @@ export interface MatrixEvalReport {
   createdAt: string;
   judgeHarness: string;
   judgeModel: string | null;
+  judgeEffort?: EffortLevel | null;
+  judgeSlug?: string;
+  assessmentHash?: string;
+  judgeMode?: JudgeMode;
+  executionSummary?: ExecutionSummaryReport;
   cells: CellEvalReport[];
   ranking: MatrixRankingEntry[];
   grandJudgeSummary: string | null;
