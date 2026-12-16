@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { LocalCoordinator } from "@deksden-com/dd-flow-cli";
 import { MockHarnessAdapter } from "@deksden-com/dd-harness";
 import { afterEach, describe, expect, it } from "vitest";
 import { archiveEvalDir, buildBenchmarkEntries, extractEvalArchive, recordBenchmarkEntries } from "../src/archive.js";
@@ -19,7 +20,7 @@ import {
   runMatrixEval,
 } from "../src/matrix-runner.js";
 import { renderMarkdownReport } from "../src/report.js";
-import { aggregateRunUsage, rankCells, scoreAxis } from "../src/scoring.js";
+import { aggregateRunUsage, extractFlowMetrics, normalizeTurnUsage, rankCells, scoreAxis } from "../src/scoring.js";
 
 const EVAL_ROOT = fileURLToPath(new URL("..", import.meta.url));
 const LIBRARY_DIR = fileURLToPath(new URL("../../dd-memorybank", import.meta.url));
@@ -1111,4 +1112,199 @@ scopes:
     );
     expect(() => parseFlags(["rejudge", arch1, "--bogus=1"])).toThrow(/Unknown flag: --bogus/);
   }, 60_000);
+
+  it("normalizes cross-harness exclusive vs inclusive inputTokens so agy/claude/opencode/mixed runs compute honest tokensUncached", () => {
+    // Direct unit checks on normalizeTurnUsage
+    const codexTurn = normalizeTurnUsage(
+      {
+        inputTokens: 1000,
+        outputTokens: 50,
+        reasoningTokens: null,
+        cacheReadTokens: 800,
+        totalTokens: 1050,
+        costUsd: null,
+        completeness: "partial",
+      },
+      "codex",
+    );
+    expect(codexTurn.inputTokens).toBe(1000); // unchanged: codex already includes cacheReadTokens
+
+    const agyTurn = normalizeTurnUsage(
+      {
+        inputTokens: 200,
+        outputTokens: 40,
+        reasoningTokens: 10,
+        cacheReadTokens: 900,
+        totalTokens: 240,
+        costUsd: null,
+        completeness: "partial",
+      },
+      "agy",
+    );
+    expect(agyTurn.inputTokens).toBe(1100);
+    expect(agyTurn.totalTokens).toBe(1150);
+
+    const openCodeTurn = normalizeTurnUsage(
+      {
+        inputTokens: 150,
+        outputTokens: 30,
+        reasoningTokens: 20,
+        cacheReadTokens: 850,
+        totalTokens: 1050,
+        costUsd: null,
+        completeness: "partial",
+      },
+      "opencode",
+    );
+    expect(openCodeTurn.inputTokens).toBe(1000);
+    expect(openCodeTurn.totalTokens).toBe(1050);
+
+    // Claude cache creation on first turn (cacheReadTokens: null, cacheCreate inside totalTokens)
+    const claudeWarmupTurn = normalizeTurnUsage(
+      {
+        inputTokens: 100,
+        outputTokens: 50,
+        reasoningTokens: null,
+        cacheReadTokens: null,
+        totalTokens: 5150,
+        costUsd: 0.03,
+        completeness: "complete",
+      },
+      "claude",
+    );
+    expect(claudeWarmupTurn.inputTokens).toBe(5100);
+    expect(claudeWarmupTurn.cacheReadTokens).toBeNull();
+    expect(claudeWarmupTurn.totalTokens).toBe(5150);
+
+    // Unmeasured cacheReadTokens with no cacheCreate stays unchanged and preserves null totalTokens
+    const agyUnmeasured = normalizeTurnUsage(
+      {
+        inputTokens: 120,
+        outputTokens: 20,
+        reasoningTokens: null,
+        cacheReadTokens: null,
+        totalTokens: null,
+        costUsd: null,
+        completeness: "partial",
+      },
+      "agy",
+    );
+    expect(agyUnmeasured.inputTokens).toBe(120);
+    expect(agyUnmeasured.totalTokens).toBeNull();
+
+    // End-to-end extractFlowMetrics -> buildBenchmarkEntries on a mixed codex + agy + opencode + claude run
+    const tmp = makeTmp("dd-eval-usage-");
+    const dbPath = path.join(tmp, "coordinator.sqlite");
+    const coordinator = new LocalCoordinator(dbPath);
+    try {
+      const run = coordinator.registerRun({
+        flow: { name: "sdlc-balanced", version: 1, entry: "specify", rootDir: tmp, stages: {} },
+        repoRoot: tmp,
+        baseCommit: "0000000000000000000000000000000000000000",
+        taskPrompt: "Mixed harness usage test",
+      });
+      // Codex turn: 800 cached + 200 uncached = 1000 inputTokens
+      coordinator.recordEvent(run.runId, null, "work.agent_turn", {
+        harness: "codex",
+        usage: {
+          inputTokens: 1000,
+          outputTokens: 50,
+          reasoningTokens: null,
+          cacheReadTokens: 800,
+          totalTokens: 1050,
+          costUsd: null,
+          completeness: "partial",
+        },
+      });
+      // Agy turn: 300 uncached + 1200 cacheRead (exclusive) -> normalized input = 1500
+      coordinator.recordEvent(run.runId, null, "work.agent_turn", {
+        harness: "agy",
+        usage: {
+          inputTokens: 300,
+          outputTokens: 70,
+          reasoningTokens: 20,
+          cacheReadTokens: 1200,
+          totalTokens: 370,
+          costUsd: null,
+          completeness: "partial",
+        },
+      });
+      // OpenCode turn: 150 uncached + 650 cacheRead (exclusive) -> normalized input = 800
+      coordinator.recordEvent(run.runId, null, "work.agent_turn", {
+        harness: "opencode",
+        usage: {
+          inputTokens: 150,
+          outputTokens: 20,
+          reasoningTokens: 10,
+          cacheReadTokens: 650,
+          totalTokens: 830,
+          costUsd: null,
+          completeness: "partial",
+        },
+      });
+      // Claude turn: 100 input + 400 cacheRead + 200 cacheCreate (total = 730 with 30 output) -> normalized input = 700
+      coordinator.recordEvent(run.runId, null, "work.agent_turn", {
+        harness: "claude",
+        usage: {
+          inputTokens: 100,
+          outputTokens: 30,
+          reasoningTokens: null,
+          cacheReadTokens: 400,
+          totalTokens: 730,
+          costUsd: 0.02,
+          completeness: "complete",
+        },
+      });
+
+      const fm = extractFlowMetrics(coordinator, run.runId, 12_000);
+      expect(fm.usage?.inputTokens).toBe(4000); // 1000 + 1500 + 800 + 700
+      expect(fm.usage?.cacheReadTokens).toBe(3050); // 800 + 1200 + 650 + 400
+      expect(fm.usage?.outputTokens).toBe(170);
+      expect(fm.usage?.totalTokens).toBe(4200); // 1050 + 1590 + 830 + 730
+
+      const [entry] = buildBenchmarkEntries(
+        {
+          evalId: "eval_usage_test",
+          caseId: "c1",
+          caseDir: tmp,
+          createdAt: "2026-12-17T00:00:00.000Z",
+          judgeHarness: "claude",
+          judgeModel: null,
+          judgeEffort: null,
+          judgeSlug: "claude",
+          assessmentHash: "h1",
+          grandJudgeSummary: null,
+          cells: [
+            {
+              cell: { id: "cell1", label: "sota", harness: "codex", profileName: "sota", flow: "sdlc-balanced" },
+              caseId: "c1",
+              runId: run.runId,
+              runHomeDir: tmp,
+              repoCheckoutDir: tmp,
+              diffPatchPath: path.join(tmp, "diff.patch"),
+              resultBundlePath: path.join(tmp, "res.bundle"),
+              baseCommit: "0000",
+              headCommit: "1111",
+              flowMetrics: fm,
+              checks: [],
+              judgments: {},
+              overallOutcomeScore: 90,
+              overallFlowScore: 90,
+              combinedScore: 90,
+              allChecksPassed: true,
+              allEssentialPassed: true,
+            },
+          ],
+          ranking: [],
+        },
+        null,
+      );
+      expect(entry!.tokensInput).toBe(4000);
+      expect(entry!.tokensCached).toBe(3050);
+      expect(entry!.tokensUncached).toBe(950); // 200 (codex) + 300 (agy) + 150 (opencode) + 300 (claude input+cacheCreate)
+      expect(entry!.tokensTotal).toBe(4200);
+    } finally {
+      coordinator.close();
+    }
+  });
 });

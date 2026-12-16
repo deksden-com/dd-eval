@@ -231,5 +231,37 @@
         "prime": { "mode": "shared-fork", "effort": "low" }
       }
     }
+  },
+  "sota-codex-agy-v1": {
+    "harness": "codex",
+    "model": "gpt-6.2-sol",
+    "effort": "xhigh",
+    "runtimeEnvMode": "inherit",
+    "stages": {
+      "specify": {
+        "harness": "codex",
+        "model": "gpt-6.2-sol",
+        "effort": "xhigh"
+      },
+      "plan": {
+        "harness": "codex",
+        "model": "gpt-6.3-astra",
+        "effort": "high"
+      },
+      "plan-review": {
+        "harness": "codex",
+        "model": "gpt-6.2-sol",
+        "effort": "xhigh"
+      },
+      "code": {
+        "harness": "agy",
+        "model": "gemini-4-neon-high"
+      },
+      "code-review": {
+        "harness": "codex",
+        "model": "gpt-6.2-sol",
+        "effort": "xhigh"
+      }
+    }
   }
 }

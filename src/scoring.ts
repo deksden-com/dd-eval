@@ -61,6 +61,50 @@ export function scoreAxis(
   };
 }
 
+const EXCLUSIVE_INPUT_HARNESSES = new Set(["agy", "claude", "opencode"]);
+
+/**
+ * Normalizes adapter turn UsageSnapshot so `inputTokens` is always cache-inclusive
+ * across harnesses (codex/grok already report cache-inclusive `inputTokens`, whereas
+ * agy/claude/opencode report non-cached `inputTokens` separately from `cacheReadTokens`,
+ * and claude also tracks `cache_creation_input_tokens` inside `totalTokens`).
+ */
+export function normalizeTurnUsage(usage: UsageSnapshot, harness?: string | null): UsageSnapshot {
+  if (!harness || !EXCLUSIVE_INPUT_HARNESSES.has(harness)) {
+    return usage;
+  }
+  if (typeof usage.inputTokens !== "number" || !Number.isFinite(usage.inputTokens)) {
+    return usage;
+  }
+  const hasCacheRead = typeof usage.cacheReadTokens === "number" && Number.isFinite(usage.cacheReadTokens);
+  const baseCacheRead = hasCacheRead ? usage.cacheReadTokens! : 0;
+  const hasOutput = typeof usage.outputTokens === "number" && Number.isFinite(usage.outputTokens);
+  const outputForMax = hasOutput ? usage.outputTokens! : 0;
+  const reasoningForMax =
+    typeof usage.reasoningTokens === "number" && Number.isFinite(usage.reasoningTokens) ? usage.reasoningTokens : 0;
+  const hasTotal = typeof usage.totalTokens === "number" && Number.isFinite(usage.totalTokens);
+
+  // Claude counts cache_creation_input_tokens in totalTokens but omits it from both inputTokens and cacheReadTokens.
+  const claudeCacheCreate =
+    harness === "claude" && hasTotal && hasOutput
+      ? Math.max(0, usage.totalTokens! - (usage.inputTokens + baseCacheRead + outputForMax))
+      : 0;
+
+  if (!hasCacheRead && claudeCacheCreate === 0) {
+    return usage;
+  }
+
+  const normalizedInput = usage.inputTokens + baseCacheRead + claudeCacheCreate;
+  const normalizedTotal = hasTotal
+    ? Math.max(usage.totalTokens!, normalizedInput + outputForMax + reasoningForMax)
+    : null;
+  return {
+    ...usage,
+    inputTokens: normalizedInput,
+    totalTokens: normalizedTotal,
+  };
+}
+
 /**
  * Aggregates honest UsageSnapshot across all `work.agent_turn` events in a run.
  * Preserves `null` whenever a counter was unmeasured (null/undefined/NaN) on ANY turn (never fakes `0`).
@@ -131,7 +175,8 @@ export function extractFlowMetrics(
   for (const ev of events) {
     if (ev.type === "work.agent_turn") {
       if (ev.payload?.usage && typeof ev.payload.usage === "object") {
-        usages.push(ev.payload.usage as UsageSnapshot);
+        const turnHarness = typeof ev.payload?.harness === "string" ? ev.payload.harness : null;
+        usages.push(normalizeTurnUsage(ev.payload.usage as UsageSnapshot, turnHarness));
       } else {
         usages.push(UNMEASURED_USAGE);
       }
