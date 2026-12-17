@@ -28,6 +28,22 @@ import type {
   RiskCatalogSeverity,
 } from "./types.js";
 
+export type ExtractedSignalKind =
+  | "golden_candidate"
+  | "critical_defect"
+  | "audit_dispute"
+  | "plan_code_review"
+  | "risk_audit_triggered";
+
+export interface ResolvedSignalSource {
+  signalId: string;
+  kind: ExtractedSignalKind;
+  sources: string[];
+  cells: string[];
+  stage: string;
+  evidence: string;
+}
+
 export interface ExtractedRiskCandidate {
   domain: string;
   mergeIntoExistingId?: string;
@@ -39,24 +55,32 @@ export interface ExtractedRiskCandidate {
   acceptedAlternatives: string;
   evidence: string;
   sourceSignal: string;
+  signalIds?: string[];
+  resolvedSources?: ResolvedSignalSource[];
 }
 
 export interface ExtractedDuplicateUpdate {
   existingId: string;
   evidence: string;
   note: string;
+  signalIds?: string[];
+  resolvedSources?: ResolvedSignalSource[];
 }
 
 export interface ExtractedDisputeRefinement {
   existingId: string;
   proposedClarification: string;
   evidence: string;
+  signalIds?: string[];
+  resolvedSources?: ResolvedSignalSource[];
 }
 
 export interface ExtractedAutoRejected {
   rejectedRuleId: string;
   signalSummary: string;
   reason: string;
+  signalIds?: string[];
+  resolvedSources?: ResolvedSignalSource[];
 }
 
 export interface ExtractRisksReport {
@@ -84,12 +108,20 @@ export interface ExtractRisksReport {
 
 interface RawSignalItem {
   source: string;
-  kind: "golden_candidate" | "critical_defect" | "audit_dispute" | "plan_code_review" | "risk_audit_triggered";
+  kind: ExtractedSignalKind;
   cellId: string;
   stage: string;
   severity: string;
   text: string;
   evidence: string;
+}
+
+interface IndexedSignalItem extends RawSignalItem {
+  signalId: string;
+  sources: string[];
+  cells: string[];
+  evidences: string[];
+  count: number;
 }
 
 const SKIP_SCAN_DIRS = new Set([".git", "repo", "node_modules", "_attempts", "dist", ".vite"]);
@@ -115,8 +147,9 @@ const EXTRACT_RISKS_JSON_SCHEMA = JSON.stringify({
           accepted_alternatives: { type: "string" },
           evidence: { type: "string" },
           source_signal: { type: "string" },
+          signal_ids: { type: "array", items: { type: "string" } },
         },
-        required: ["domain", "severity", "stages", "title", "failure_mode", "how_to_verify", "evidence", "source_signal"],
+        required: ["domain", "severity", "stages", "title", "failure_mode", "how_to_verify", "signal_ids"],
         additionalProperties: false,
       },
     },
@@ -128,8 +161,9 @@ const EXTRACT_RISKS_JSON_SCHEMA = JSON.stringify({
           existing_id: { type: "string" },
           evidence: { type: "string" },
           note: { type: "string" },
+          signal_ids: { type: "array", items: { type: "string" } },
         },
-        required: ["existing_id", "evidence", "note"],
+        required: ["existing_id", "signal_ids", "note"],
         additionalProperties: false,
       },
     },
@@ -141,8 +175,9 @@ const EXTRACT_RISKS_JSON_SCHEMA = JSON.stringify({
           existing_id: { type: "string" },
           proposed_clarification: { type: "string" },
           evidence: { type: "string" },
+          signal_ids: { type: "array", items: { type: "string" } },
         },
-        required: ["existing_id", "proposed_clarification", "evidence"],
+        required: ["existing_id", "proposed_clarification", "signal_ids"],
         additionalProperties: false,
       },
     },
@@ -154,8 +189,9 @@ const EXTRACT_RISKS_JSON_SCHEMA = JSON.stringify({
           rejected_rule_id: { type: "string" },
           signal_summary: { type: "string" },
           reason: { type: "string" },
+          signal_ids: { type: "array", items: { type: "string" } },
         },
-        required: ["rejected_rule_id", "signal_summary", "reason"],
+        required: ["rejected_rule_id", "signal_ids", "signal_summary", "reason"],
         additionalProperties: false,
       },
     },
@@ -301,40 +337,46 @@ function extractSignalsFromCollected(targets: string[]): {
         for (const [scope, j] of Object.entries(cell.judgments ?? {})) {
           if (!j || j.judgeFailed) continue;
           for (const gc of j.goldenCandidates ?? []) {
+            const stmt = typeof gc?.statement === "string" ? gc.statement : "";
+            if (!stmt.trim()) continue;
             goldenCandidatesCount += 1;
             signals.push({
               source: `report(${judgeSlug})`,
               kind: "golden_candidate",
               cellId,
               stage: scope,
-              severity: `${gc.kind}${gc.severity ? `/${gc.severity}` : ""}`,
-              text: gc.statement,
-              evidence: gc.evidence,
+              severity: `${String(gc.kind ?? "unknown")}${gc.severity ? `/${String(gc.severity)}` : ""}`,
+              text: stmt,
+              evidence: typeof gc.evidence === "string" ? gc.evidence : "",
             });
           }
           for (const df of j.criticalDefects ?? []) {
-            if (!df.message || df.message.startsWith("Judge failed")) continue;
+            const msg = typeof df?.message === "string" ? df.message : "";
+            if (!msg.trim() || msg.startsWith("Judge failed")) continue;
             criticalDefectsCount += 1;
             signals.push({
               source: `report(${judgeSlug})`,
               kind: "critical_defect",
               cellId,
-              stage: df.stage || scope,
-              severity: `${df.severity}/${df.attribution}`,
-              text: df.message,
-              evidence: df.evidence ?? rPath,
+              stage: (typeof df.stage === "string" && df.stage) || scope,
+              severity: `${String(df.severity ?? "unknown")}/${String(df.attribution ?? "unknown")}`,
+              text: msg,
+              evidence: typeof df.evidence === "string" && df.evidence ? df.evidence : rPath,
             });
           }
           for (const ad of j.auditDisputes ?? []) {
+            const adId = typeof ad?.id === "string" ? ad.id : "";
+            const adReason = typeof ad?.reason === "string" ? ad.reason : "";
+            if (!adId || !adReason) continue;
             auditDisputesCount += 1;
             signals.push({
               source: `report(${judgeSlug})`,
               kind: "audit_dispute",
               cellId,
               stage: scope,
-              severity: `dispute:${ad.id}`,
-              text: `${ad.id}: ${ad.reason}`,
-              evidence: ad.evidence,
+              severity: `dispute:${adId}`,
+              text: `${adId}: ${adReason}`,
+              evidence: typeof ad.evidence === "string" ? ad.evidence : "",
             });
           }
         }
@@ -347,15 +389,16 @@ function extractSignalsFromCollected(targets: string[]): {
         if (typeof ra.caseId === "string" && ra.caseId.trim()) caseIds.add(ra.caseId.trim());
         for (const dom of ra.domains ?? []) {
           for (const f of dom.findings ?? []) {
-            if (f.status === "triggered") {
+            if (f.status === "triggered" && typeof f.id === "string" && typeof f.summary === "string") {
+              const stagesArr = Array.isArray(f.stagesAffected) ? f.stagesAffected.map(String) : [];
               signals.push({
                 source: `risk-audit(${ra.catalogVersion ?? "?"})`,
                 kind: "risk_audit_triggered",
-                cellId: ra.cellId ?? "unknown",
-                stage: f.stagesAffected.join(",") || dom.domain,
-                severity: f.severity,
+                cellId: typeof ra.cellId === "string" && ra.cellId ? ra.cellId : "unknown",
+                stage: stagesArr.join(",") || String(dom.domain ?? "unknown"),
+                severity: typeof f.severity === "string" ? f.severity : "material",
                 text: `${f.id}: ${f.summary}`,
-                evidence: f.evidence,
+                evidence: typeof f.evidence === "string" ? f.evidence : "",
               });
             }
           }
@@ -445,67 +488,103 @@ function extractSignalsFromCollected(targets: string[]): {
   }
 }
 
-function selectPrioritizedSignals(signals: RawSignalItem[], maxSignals = 140): {
-  selected: RawSignalItem[];
+function selectPrioritizedSignals(
+  signals: RawSignalItem[],
+  maxSignals = 140,
+): {
+  selected: IndexedSignalItem[];
+  signalById: Map<string, IndexedSignalItem>;
   dedupedTotal: number;
 } {
   // Collapse exact/near-duplicate signals across cells & judges before applying cap
-  const grouped = new Map<string, RawSignalItem & { count: number; cells: Set<string> }>();
+  const grouped = new Map<
+    string,
+    RawSignalItem & { count: number; sources: Set<string>; cells: Set<string>; evidences: Set<string> }
+  >();
   for (const s of signals) {
     const normText = s.text.toLowerCase().replace(/[^a-z0-9а-яё]+/g, " ").trim().slice(0, 140);
     const key = `${s.kind}|${s.stage}|${normText}`;
+    const ev = collapseWhitespace(s.evidence);
     const existing = grouped.get(key);
     if (!existing) {
-      grouped.set(key, { ...s, count: 1, cells: new Set([s.cellId]) });
+      grouped.set(key, {
+        ...s,
+        count: 1,
+        sources: new Set(s.source.trim() ? [s.source.trim()] : []),
+        cells: new Set(s.cellId.trim() ? [s.cellId.trim()] : []),
+        evidences: new Set(ev ? [ev] : []),
+      });
     } else {
       existing.count += 1;
-      existing.cells.add(s.cellId);
+      if (s.source.trim()) existing.sources.add(s.source.trim());
+      if (s.cellId.trim()) existing.cells.add(s.cellId.trim());
+      if (ev) existing.evidences.add(ev);
     }
   }
-  const deduped = Array.from(grouped.values()).map((g) => ({
-    ...g,
+  const deduped: Array<Omit<IndexedSignalItem, "signalId">> = Array.from(grouped.values()).map((g) => ({
+    source: g.source,
+    kind: g.kind,
+    cellId: g.cellId,
+    stage: g.stage,
+    severity: g.severity,
+    evidence: g.evidence,
+    count: g.count,
+    sources: [...g.sources],
+    cells: [...g.cells],
+    evidences: [...g.evidences],
     text: g.count > 1 ? `(${g.count}x across ${[...g.cells].slice(0, 3).join(",")}) ${g.text}` : g.text,
   }));
 
-  const priorityOrder: RawSignalItem["kind"][] = [
+  const priorityOrder: ExtractedSignalKind[] = [
     "audit_dispute",
     "golden_candidate",
     "risk_audit_triggered",
     "plan_code_review",
     "critical_defect",
   ];
-  const buckets = new Map<RawSignalItem["kind"], RawSignalItem[]>(priorityOrder.map((k) => [k, []]));
+  const buckets = new Map<ExtractedSignalKind, Array<Omit<IndexedSignalItem, "signalId">>>(
+    priorityOrder.map((k) => [k, []]),
+  );
   for (const item of deduped) {
     buckets.get(item.kind)?.push(item);
   }
 
   // Reserve guaranteed slots for high-value categories before filling remainder
-  const quotas: Record<RawSignalItem["kind"], number> = {
+  const quotas: Record<ExtractedSignalKind, number> = {
     audit_dispute: 30,
     golden_candidate: 40,
     risk_audit_triggered: 25,
     plan_code_review: 25,
     critical_defect: 20,
   };
-  const chosen: RawSignalItem[] = [];
-  const leftovers: RawSignalItem[] = [];
+  const chosen: Array<Omit<IndexedSignalItem, "signalId">> = [];
+  const leftovers: Array<Omit<IndexedSignalItem, "signalId">> = [];
   for (const kind of priorityOrder) {
     const list = buckets.get(kind) ?? [];
-    const q = quotas[kind];
-    chosen.push(...list.slice(0, q));
-    leftovers.push(...list.slice(q));
+    const remaining = Math.max(0, maxSignals - chosen.length);
+    const take = Math.min(quotas[kind], remaining);
+    chosen.push(...list.slice(0, take));
+    leftovers.push(...list.slice(take));
   }
   for (const item of leftovers) {
     if (chosen.length >= maxSignals) break;
     chosen.push(item);
   }
-  return { selected: chosen.slice(0, maxSignals), dedupedTotal: deduped.length };
+  const selected: IndexedSignalItem[] = chosen.slice(0, maxSignals).map((item, idx) => ({
+    ...item,
+    signalId: `SIG-${String(idx + 1).padStart(3, "0")}`,
+  }));
+  const signalById = new Map<string, IndexedSignalItem>(selected.map((item) => [item.signalId, item]));
+  return { selected, signalById, dedupedTotal: deduped.length };
 }
 
-export function buildExtractRisksPrompt(params: {
+function prepareExtractRisksPrompt(params: {
   catalog: RiskCatalog;
   signals: RawSignalItem[];
-}): string {
+}): {
+  prompt: string;
+  signalById: Map<string, IndexedSignalItem>;
+} {
   const catalogIndex = params.catalog.domains
     .map((dom) => {
       const rows = dom.entries.map(
@@ -517,28 +596,30 @@ export function buildExtractRisksPrompt(params: {
     .join("\n\n");
 
   const MAX_SIGNALS = 140;
-  const { selected: trimmedSignals, dedupedTotal } = selectPrioritizedSignals(params.signals, MAX_SIGNALS);
+  const { selected: trimmedSignals, signalById, dedupedTotal } = selectPrioritizedSignals(params.signals, MAX_SIGNALS);
   const signalsBlock = trimmedSignals
-    .map(
-      (s, i) =>
-        `${i + 1}. [${s.kind} | ${s.source} | cell=${s.cellId} | stage=${s.stage} | ${s.severity}] ${collapseWhitespace(s.text)} *(evidence: \`${collapseWhitespace(s.evidence).replace(/`/g, " ").slice(0, 180)}\`)*`,
-    )
+    .map((s) => {
+      const evText = collapseWhitespace(s.evidences.slice(0, 2).join("; ") || s.evidence)
+        .replace(/`/g, " ")
+        .slice(0, 180);
+      return `- [${s.signalId}] [${s.kind} | ${s.sources.slice(0, 3).join(",")} | cell=${s.cells.slice(0, 3).join(",")} | stage=${s.stage} | ${s.severity}] ${collapseWhitespace(s.text)} *(evidence: \`${evText}\`)*`;
+    })
     .join("\n");
   const omittedNote =
     dedupedTotal > MAX_SIGNALS
       ? `\n[... ${dedupedTotal - MAX_SIGNALS} additional deduplicated signal(s) truncated ...]`
       : "";
 
-  return [
+  const prompt = [
     `You are an independent, strict Risk Catalog Curator for eval case \`${params.catalog.caseId}\` (catalog \`${params.catalog.catalogVersion}\`).`,
     `Analyze the collected run signals against the existing Memory Bank risk catalog and the \`rejected/\` suppression rules.`,
     `STRICT RULES:`,
-    `- NEVER invent speculative risks; ONLY propose \`new_candidates\` for concrete, verified, production-relevant defects or strong decisions backed by cited \`evidence\`.`,
+    `- NEVER invent speculative risks; ONLY propose \`new_candidates\` for concrete, verified, production-relevant defects or strong decisions backed by cited \`signal_ids\` or verified \`file:line\` \`evidence\`.`,
     `- **Deduplicate strictly:** If a signal is ALREADY covered by an existing \`id\` in the catalog (even in different words), DO NOT put it in \`new_candidates\`; place it in \`duplicate_updates\` with that \`existing_id\`.`,
     `- **Prefer extending similar entries:** If a novel failure mode belongs to the same code boundary or risk class as an existing catalog entry (e.g., a new timestamp-parsing variant under \`CONC-04\`), set optional \`merge_into_existing_id\` on that \`new_candidates\` item to the existing entry's ID instead of proposing an overlapping standalone entry.`,
     `- **Apply \`rejected/\` suppression:** If a signal matches any rule in the Rejected Categories suppression list (judge JSON/quota crash, fixed runner/docker bug, dev-only Vite logging, out-of-scope pre-existing helper), place it in \`auto_rejected\` referencing the \`REJ-*\` rule.`,
     `- **Handle \`audit_dispute\` signals:** Every judge dispute against a domain audit finding MUST be evaluated for \`dispute_refinements\` (proposing a sharper verification rule or \`Accepted Alternative\` under \`existing_id\`) so future audits avoid false positives.`,
-    `- **Cite grounded sources only:** NEVER cite internal prompt signal numbers such as \`Signal 31\` or \`Signals 1, 5\`; cite only concrete \`cellId\`, judge/review source, and \`file:line\` evidence.`,
+    `- **Link signals via \`signal_ids\`:** Every item in \`new_candidates\`, \`duplicate_updates\`, \`dispute_refinements\`, and \`auto_rejected\` MUST list the exact \`SIG-NNN\` ID(s) from the Collected Run Signals list in \`signal_ids\`. Do NOT manually copy \`cellId\`, judge names, or signal numbers into prose; the renderer resolves \`signal_ids\` deterministically. Provide optional \`evidence\` only if you verified an additional \`file:line\` reference beyond the linked signal.`,
     `- \`domain\` in \`new_candidates\` MUST be one of: ${params.catalog.domains.map((d) => `\`${d.id}\``).join(", ")}.`,
     `- NEVER modify any files on disk; reply with ONLY a single valid JSON object matching the schema.`,
     "",
@@ -564,14 +645,14 @@ export function buildExtractRisksPrompt(params: {
             failure_mode: "Clear description of what fails and why",
             how_to_verify: "Concrete verification steps grounded in files/tests",
             accepted_alternatives: "Optional valid alternatives not to flag",
-            evidence: "Exact file/artifact reference from signal",
-            source_signal: "Which report/review item surfaced this",
+            signal_ids: ["SIG-001"],
+            evidence: "Optional additional file:line verified beyond signal_ids",
           },
         ],
         duplicate_updates: [
           {
             existing_id: params.catalog.domains[0]?.entries[0]?.id ?? "SEC-01",
-            evidence: "file:line or run id",
+            signal_ids: ["SIG-001"],
             note: "Why this is already covered + optional extra symptom note",
           },
         ],
@@ -579,12 +660,13 @@ export function buildExtractRisksPrompt(params: {
           {
             existing_id: params.catalog.domains[0]?.entries[0]?.id ?? "CONC-02",
             proposed_clarification: "Rule / accepted alternative update to eliminate false positive",
-            evidence: "Judge dispute evidence",
+            signal_ids: ["SIG-001"],
           },
         ],
         auto_rejected: [
           {
             rejected_rule_id: "REJ-03",
+            signal_ids: ["SIG-001"],
             signal_summary: "Short description of rejected signal",
             reason: "Matches dev-only Vite tooling suppression rule",
           },
@@ -595,11 +677,109 @@ export function buildExtractRisksPrompt(params: {
     ),
     "```",
   ].join("\n");
+
+  return { prompt, signalById };
+}
+
+export function buildExtractRisksPrompt(params: {
+  catalog: RiskCatalog;
+  signals: RawSignalItem[];
+}): string {
+  return prepareExtractRisksPrompt(params).prompt;
+}
+
+const UNGROUNDED_PLACEHOLDERS = new Set(["n/a", "na", "none", "null", "undefined", "-", "unknown"]);
+
+function isBareSignalReference(val: string): boolean {
+  const clean = collapseWhitespace(val);
+  if (!clean) return true;
+  if (/^(?:signals?\s*#?\d+|sig-\d+)(?:[\s,;]+#?\d+)*$/i.test(clean)) return true;
+  const hasFileOrLineRef = /([a-z0-9_-]+\.[a-z0-9]{1,8}|[a-z0-9_/-]+:\d+|\/[a-z0-9_.-]+)/i.test(clean);
+  if (/\bsignals?\s*#?\d+\b/i.test(clean) && !hasFileOrLineRef) return true;
+  return false;
+}
+
+function isGroundedEvidenceText(val: string): boolean {
+  const clean = collapseWhitespace(val);
+  if (!clean) return false;
+  if (UNGROUNDED_PLACEHOLDERS.has(clean.toLowerCase())) return false;
+  return !isBareSignalReference(clean);
+}
+
+function resolveSignalIds(
+  rawIds: unknown,
+  signalById: Map<string, IndexedSignalItem>,
+): { signalIds: string[]; resolvedSources: ResolvedSignalSource[] } {
+  if (!Array.isArray(rawIds)) {
+    return { signalIds: [], resolvedSources: [] };
+  }
+  const seen = new Set<string>();
+  const signalIds: string[] = [];
+  const resolvedSources: ResolvedSignalSource[] = [];
+  for (const raw of rawIds) {
+    if (typeof raw !== "string") continue;
+    const trimmed = raw.trim();
+    const numMatch = /^SIG-(\d+)$/i.exec(trimmed);
+    const norm = numMatch ? `SIG-${numMatch[1]!.padStart(3, "0")}` : trimmed.toUpperCase();
+    if (!norm || seen.has(norm)) continue;
+    const item = signalById.get(norm);
+    if (!item) continue;
+    seen.add(norm);
+    signalIds.push(item.signalId);
+    resolvedSources.push({
+      signalId: item.signalId,
+      kind: item.kind,
+      sources: item.sources,
+      cells: item.cells,
+      stage: item.stage,
+      evidence: collapseWhitespace(item.evidences.slice(0, 3).join("; ") || item.evidence),
+    });
+  }
+  return { signalIds, resolvedSources };
+}
+
+function hydrateEvidence(resolved: ResolvedSignalSource[], rawEvidence: string): string {
+  const parts: string[] = [];
+  const seen = new Set<string>();
+  const pushSegments = (val: string, strictGrounding: boolean): void => {
+    for (const seg of val.split(";")) {
+      const clean = collapseWhitespace(seg);
+      if (!clean) continue;
+      if (strictGrounding && !isGroundedEvidenceText(clean)) continue;
+      const key = clean.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      parts.push(clean);
+    }
+  };
+  for (const r of resolved) {
+    pushSegments(r.evidence, false);
+  }
+  pushSegments(rawEvidence, true);
+  return parts.join("; ");
+}
+
+function hydrateSourceSignal(resolved: ResolvedSignalSource[], rawSourceSignal: string): string {
+  if (resolved.length > 0) {
+    return resolved
+      .map((r) => {
+        const srcLabel = r.sources.slice(0, 2).join(",") || "signal";
+        const cellLabel = r.cells.slice(0, 2).join(",") || "unknown";
+        return `${r.signalId} (${srcLabel}, cell=${cellLabel}, ${r.stage})`;
+      })
+      .join("; ");
+  }
+  const clean = collapseWhitespace(rawSourceSignal);
+  if (!clean || UNGROUNDED_PLACEHOLDERS.has(clean.toLowerCase()) || isBareSignalReference(clean)) {
+    return "extracted signal";
+  }
+  return clean;
 }
 
 function parseExtractRisksResponse(
   catalog: RiskCatalog,
   parsed: Record<string, unknown>,
+  signalById: Map<string, IndexedSignalItem> = new Map(),
 ): Pick<ExtractRisksReport, "newCandidates" | "duplicateUpdates" | "disputeRefinements" | "autoRejected"> {
   if (
     !Array.isArray(parsed.new_candidates) ||
@@ -627,18 +807,20 @@ function parseExtractRisksResponse(
       const howToVerify = typeof raw.how_to_verify === "string" ? raw.how_to_verify.trim() : "";
       const acceptedAlternatives =
         typeof raw.accepted_alternatives === "string" ? raw.accepted_alternatives.trim() : "";
-      const evidence = typeof raw.evidence === "string" ? collapseWhitespace(raw.evidence) : "";
-      const sourceSignal = typeof raw.source_signal === "string" ? collapseWhitespace(raw.source_signal) : "";
+      const rawEvidence = typeof raw.evidence === "string" ? collapseWhitespace(raw.evidence) : "";
+      const rawSourceSignal = typeof raw.source_signal === "string" ? collapseWhitespace(raw.source_signal) : "";
       const stages = Array.isArray(raw.stages)
         ? Array.from(new Set(raw.stages.map((s) => String(s).trim().toLowerCase()).filter((s) => VALID_STAGES.has(s))))
         : [];
+      const { signalIds, resolvedSources } = resolveSignalIds(raw.signal_ids, signalById);
+      const evidence = hydrateEvidence(resolvedSources, rawEvidence);
       if (
         !validDomains.has(domain) ||
         !VALID_SEVERITIES.has(sevRaw as RiskCatalogSeverity) ||
         !title ||
         !failureMode ||
         !howToVerify ||
-        !evidence ||
+        (resolvedSources.length === 0 && !evidence) ||
         stages.length === 0
       ) {
         continue;
@@ -655,8 +837,10 @@ function parseExtractRisksResponse(
         failureMode,
         howToVerify,
         acceptedAlternatives,
-        evidence,
-        sourceSignal: sourceSignal || "extracted signal",
+        evidence: evidence || "n/a",
+        sourceSignal: hydrateSourceSignal(resolvedSources, rawSourceSignal),
+        signalIds,
+        resolvedSources,
       });
     }
   }
@@ -666,10 +850,18 @@ function parseExtractRisksResponse(
     for (const raw of parsed.duplicate_updates as Array<Record<string, unknown>>) {
       if (!raw || typeof raw !== "object") continue;
       const existingId = canonicalEntryIds.get(String(raw.existing_id ?? "").trim().toLowerCase());
-      const evidence = typeof raw.evidence === "string" ? collapseWhitespace(raw.evidence) : "";
+      const rawEvidence = typeof raw.evidence === "string" ? collapseWhitespace(raw.evidence) : "";
       const note = typeof raw.note === "string" ? collapseWhitespace(raw.note) : "";
-      if (!existingId || !note) continue;
-      duplicateUpdates.push({ existingId, evidence: evidence || "n/a", note });
+      const { signalIds, resolvedSources } = resolveSignalIds(raw.signal_ids, signalById);
+      const evidence = hydrateEvidence(resolvedSources, rawEvidence);
+      if (!existingId || !note || (resolvedSources.length === 0 && !evidence)) continue;
+      duplicateUpdates.push({
+        existingId,
+        evidence: evidence || "n/a",
+        note,
+        signalIds,
+        resolvedSources,
+      });
     }
   }
 
@@ -680,9 +872,17 @@ function parseExtractRisksResponse(
       const existingId = canonicalEntryIds.get(String(raw.existing_id ?? "").trim().toLowerCase());
       const proposedClarification =
         typeof raw.proposed_clarification === "string" ? collapseWhitespace(raw.proposed_clarification) : "";
-      const evidence = typeof raw.evidence === "string" ? collapseWhitespace(raw.evidence) : "";
-      if (!existingId || !proposedClarification) continue;
-      disputeRefinements.push({ existingId, proposedClarification, evidence: evidence || "n/a" });
+      const rawEvidence = typeof raw.evidence === "string" ? collapseWhitespace(raw.evidence) : "";
+      const { signalIds, resolvedSources } = resolveSignalIds(raw.signal_ids, signalById);
+      const evidence = hydrateEvidence(resolvedSources, rawEvidence);
+      if (!existingId || !proposedClarification || (resolvedSources.length === 0 && !evidence)) continue;
+      disputeRefinements.push({
+        existingId,
+        proposedClarification,
+        evidence: evidence || "n/a",
+        signalIds,
+        resolvedSources,
+      });
     }
   }
 
@@ -693,12 +893,31 @@ function parseExtractRisksResponse(
       const rejectedRuleId = typeof raw.rejected_rule_id === "string" ? collapseWhitespace(raw.rejected_rule_id) : "REJ";
       const signalSummary = typeof raw.signal_summary === "string" ? collapseWhitespace(raw.signal_summary) : "";
       const reason = typeof raw.reason === "string" ? collapseWhitespace(raw.reason) : "";
-      if (!signalSummary || !reason) continue;
-      autoRejected.push({ rejectedRuleId: rejectedRuleId || "REJ", signalSummary, reason });
+      const { signalIds, resolvedSources } = resolveSignalIds(raw.signal_ids, signalById);
+      if (!signalSummary || !reason || resolvedSources.length === 0) continue;
+      autoRejected.push({
+        rejectedRuleId: rejectedRuleId || "REJ",
+        signalSummary,
+        reason,
+        signalIds,
+        resolvedSources,
+      });
     }
   }
 
   return { newCandidates, duplicateUpdates, disputeRefinements, autoRejected };
+}
+
+function formatSourcesInline(sources?: ResolvedSignalSource[]): string {
+  if (!sources || sources.length === 0) return "";
+  const summary = sources
+    .map((r) => {
+      const srcLabel = r.sources.slice(0, 2).join(",") || "signal";
+      const cellLabel = r.cells.slice(0, 2).join(",") || "unknown";
+      return `${r.signalId} [${srcLabel}, cell=${cellLabel}, ${r.stage}]`;
+    })
+    .join("; ");
+  return `sources: \`${collapseWhitespace(summary).replace(/`/g, "'")}\``;
 }
 
 export function renderExtractRisksInboxMarkdown(report: ExtractRisksReport): string {
@@ -752,7 +971,10 @@ export function renderExtractRisksInboxMarkdown(report: ExtractRisksReport): str
     lines.push("_None._", "");
   } else {
     for (const d of report.duplicateUpdates) {
-      lines.push(`- **\`${safeTick(d.existingId)}\`**: ${safeTick(d.note)} *(evidence: \`${safeTick(d.evidence)}\`)*`);
+      const meta = [formatSourcesInline(d.resolvedSources), `evidence: \`${safeTick(d.evidence)}\``]
+        .filter(Boolean)
+        .join("; ");
+      lines.push(`- **\`${safeTick(d.existingId)}\`**: ${safeTick(d.note)} *(${meta})*`);
     }
     lines.push("");
   }
@@ -762,9 +984,10 @@ export function renderExtractRisksInboxMarkdown(report: ExtractRisksReport): str
     lines.push("_None._", "");
   } else {
     for (const r of report.disputeRefinements) {
-      lines.push(
-        `- **\`${safeTick(r.existingId)}\`**: ${safeTick(r.proposedClarification)} *(evidence: \`${safeTick(r.evidence)}\`)*`,
-      );
+      const meta = [formatSourcesInline(r.resolvedSources), `evidence: \`${safeTick(r.evidence)}\``]
+        .filter(Boolean)
+        .join("; ");
+      lines.push(`- **\`${safeTick(r.existingId)}\`**: ${safeTick(r.proposedClarification)} *(${meta})*`);
     }
     lines.push("");
   }
@@ -774,7 +997,13 @@ export function renderExtractRisksInboxMarkdown(report: ExtractRisksReport): str
     lines.push("_None._", "");
   } else {
     for (const r of report.autoRejected) {
-      lines.push(`- **\`${safeTick(r.rejectedRuleId)}\`**: ${safeTick(r.signalSummary)} — _${safeTick(r.reason)}_`);
+      const srcText = formatSourcesInline(r.resolvedSources);
+      const resolvedEv = hydrateEvidence(r.resolvedSources ?? [], "");
+      const metaParts = [srcText, resolvedEv ? `evidence: \`${safeTick(resolvedEv)}\`` : ""].filter(Boolean);
+      const suffix = metaParts.length > 0 ? ` *(${metaParts.join("; ")})*` : "";
+      lines.push(
+        `- **\`${safeTick(r.rejectedRuleId)}\`**: ${safeTick(r.signalSummary)} — _${safeTick(r.reason)}_${suffix}`,
+      );
     }
     lines.push("");
   }
@@ -848,7 +1077,7 @@ export async function extractRisksFromTargets(opts: ExtractRisksOptions): Promis
     }
     await assertJudgePreflightAuth(adapter, extractorSpec.harness);
 
-    const prompt = buildExtractRisksPrompt({ catalog, signals: collected.signals });
+    const { prompt, signalById } = prepareExtractRisksPrompt({ catalog, signals: collected.signals });
     const codexEnv =
       adapter.name === "codex" || adapter.name === "codex-app-server"
         ? (() => {
@@ -922,7 +1151,7 @@ export async function extractRisksFromTargets(opts: ExtractRisksOptions): Promis
       throw new Error("Extractor mutated active risk-catalog files in read-only mode");
     }
 
-    const parsedSections = parseExtractRisksResponse(catalog, extractedObj);
+    const parsedSections = parseExtractRisksResponse(catalog, extractedObj, signalById);
     const stamp = new Date().toISOString().replace(/[-:T.Z]/g, "").slice(0, 14);
     const rand = crypto.randomBytes(3).toString("hex");
     const inboxPath = opts.outPath

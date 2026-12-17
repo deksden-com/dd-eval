@@ -881,8 +881,8 @@ domains:
               failure_mode: "TTL boundary 720 rejects valid requests.",
               how_to_verify: "Check schema.ts and API boundary test.",
               accepted_alternatives: "Inclusive 1..720 range.",
-              evidence: "routes.ts:45",
-              source_signal: "critical_defect",
+              signal_ids: ["sig-4", "SIG-004", "SIG-999"],
+              evidence: "routes.ts:4",
             },
             {
               domain: "security",
@@ -892,8 +892,19 @@ domains:
               title: "Separate Novel Security Finding",
               failure_mode: "Something novel.",
               how_to_verify: "Check test.",
+              signal_ids: [],
               evidence: "sec.ts:9",
-              source_signal: "golden_candidate",
+              source_signal: "Signal 12",
+            },
+            {
+              domain: "security", // dropped: only bogus signal_ids + bare "Signal 31" evidence
+              severity: "material",
+              stages: ["code"],
+              title: "Ungrounded Finding",
+              failure_mode: "No proof.",
+              how_to_verify: "Check.",
+              signal_ids: ["SIG-999"],
+              evidence: "See Signal 31",
             },
             {
               domain: "nonexistent-domain", // dropped by domain allowlist
@@ -902,26 +913,40 @@ domains:
               title: "Invalid domain",
               failure_mode: "x",
               how_to_verify: "y",
+              signal_ids: ["SIG-004"],
               evidence: "z",
-              source_signal: "s",
             },
           ],
           duplicate_updates: [
-            { existing_id: "sec-01", evidence: "schema.ts:10", note: "Confirmed existing rule covers this." },
-            { existing_id: "SEC-999", evidence: "bad", note: "Should be dropped." },
+            { existing_id: "sec-01", signal_ids: ["SIG-003"], evidence: "schema.ts:10", note: "Confirmed existing rule covers this." },
+            { existing_id: "sec-01", signal_ids: ["SIG-999"], evidence: "n/a", note: "Ungrounded duplicate must be dropped." },
+            { existing_id: "SEC-999", signal_ids: ["SIG-003"], evidence: "bad", note: "Should be dropped." },
           ],
           dispute_refinements: [
             {
               existing_id: "SEC-02",
               proposed_clarification: "Check URL.pathname after new URL(...) before flagging.",
-              evidence: "LoginPage.tsx:14",
+              signal_ids: ["SIG-001"],
+            },
+            {
+              existing_id: "SEC-02",
+              proposed_clarification: "Ungrounded refinement must be dropped.",
+              signal_ids: ["SIG-999"],
+              evidence: "See Signal 5",
             },
           ],
           auto_rejected: [
             {
               rejected_rule_id: "REJ-03",
+              signal_ids: ["SIG-002"],
               signal_summary: "Vite dev proxy logger prints token path",
               reason: "Matches dev-only Vite tooling suppression list.",
+            },
+            {
+              rejected_rule_id: "REJ-03",
+              signal_ids: ["SIG-999"],
+              signal_summary: "Ungrounded auto reject must be dropped",
+              reason: "No valid signal id.",
             },
           ],
         }),
@@ -935,28 +960,55 @@ domains:
       adapters: { codex: mockExtractor },
     });
 
+    expect(seenSignalsPrompt).toContain("[SIG-001]");
+    expect(seenSignalsPrompt).toContain("[SIG-002]");
+    expect(seenSignalsPrompt).toContain("[SIG-003]");
+    expect(seenSignalsPrompt).toContain("[SIG-004]");
+    expect(seenSignalsPrompt).toContain("Link signals via `signal_ids`");
     expect(seenSignalsPrompt).toContain("Missing TTL bound check");
     expect(seenSignalsPrompt).toContain("cell=c1");
     expect(seenSignalsPrompt).toContain("REJ-03");
     expect(seenSignalsPrompt).toContain("merge_into_existing_id");
-    expect(seenSignalsPrompt).toContain("NEVER cite internal prompt signal numbers");
     expect(res.newCandidates).toHaveLength(2);
     expect(res.newCandidates[0]?.domain).toBe("concurrency");
     expect(res.newCandidates[0]?.mergeIntoExistingId).toBe("CONC-01");
+    expect(res.newCandidates[0]?.signalIds).toEqual(["SIG-004"]);
+    expect(res.newCandidates[0]?.evidence).toBe("routes.ts:45; routes.ts:4");
+    expect(res.newCandidates[0]?.sourceSignal).toContain("SIG-004");
+    expect(res.newCandidates[0]?.sourceSignal).toContain("report(claude)");
+    expect(res.newCandidates[0]?.sourceSignal).toContain("cell=c1");
     expect(res.newCandidates[1]?.domain).toBe("security");
     expect(res.newCandidates[1]?.mergeIntoExistingId).toBeUndefined();
+    expect(res.newCandidates[1]?.evidence).toBe("sec.ts:9");
+    expect(res.newCandidates[1]?.sourceSignal).toBe("extracted signal");
+    expect(res.duplicateUpdates).toHaveLength(1);
     expect(res.duplicateUpdates.map((d) => d.existingId)).toEqual(["SEC-01"]);
+    expect(res.duplicateUpdates[0]?.signalIds).toEqual(["SIG-003"]);
+    expect(res.disputeRefinements).toHaveLength(1);
     expect(res.disputeRefinements.map((d) => d.existingId)).toEqual(["SEC-02"]);
+    expect(res.disputeRefinements[0]?.evidence).toBe("LoginPage.tsx:14");
+    expect(res.autoRejected).toHaveLength(1);
     expect(res.autoRejected.map((d) => d.rejectedRuleId)).toEqual(["REJ-03"]);
+    expect(res.autoRejected[0]?.signalIds).toEqual(["SIG-002"]);
     expect(fs.existsSync(res.inboxPath)).toBe(true);
     expect(res.inboxPath.startsWith(path.join(caseDir, "risk-catalog", "inbox"))).toBe(true);
 
     const inboxMd = fs.readFileSync(res.inboxPath, "utf8");
     expect(inboxMd).toContain("[EXTEND `CONC-01`]");
     expect(inboxMd).toContain("**Merge Into Existing Entry:** `CONC-01`");
+    expect(inboxMd).toContain("SIG-004 (report(claude), cell=c1, code)");
+    expect(inboxMd).toContain("`routes.ts:45; routes.ts:4`");
+    expect(inboxMd).not.toContain("SIG-999");
+    expect(inboxMd).not.toContain("Signal 12");
+    expect(inboxMd).not.toContain("Ungrounded Finding");
+    expect(inboxMd).not.toContain("Ungrounded duplicate");
+    expect(inboxMd).not.toContain("Ungrounded refinement");
+    expect(inboxMd).not.toContain("Ungrounded auto reject");
     expect(inboxMd).toContain("[NEW]: [security / material] Separate Novel Security Finding");
     expect(inboxMd).toContain("TTL 720 Hour Boundary Check");
     expect(inboxMd).toContain("REJ-03");
+    expect(inboxMd).toContain("vite.config.ts:9");
+    expect(inboxMd).toContain("LoginPage.tsx:14");
 
     // Active catalog and assessment.yaml MUST remain untouched
     expect(fs.readFileSync(path.join(caseDir, "risk-catalog", "index.md"), "utf8")).toBe(beforeIndex);
