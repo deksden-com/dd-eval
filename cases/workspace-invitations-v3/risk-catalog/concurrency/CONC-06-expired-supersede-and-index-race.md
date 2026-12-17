@@ -3,7 +3,6 @@ id: CONC-06
 domain: concurrency
 severity: material
 stages:
-  - specify
   - plan
   - code
 title: Non-Atomic Expired Supersede & Partial Index Contention
@@ -28,3 +27,4 @@ The partial unique index on `workspace_invitations` enforces at most one active 
 ## Accepted Alternatives (Do NOT Flag)
 
 - Revoking expired rows via `UPDATE ... SET revoked_at = ...` in a CTE before `INSERT` vs two sequential queries inside the locked `sql.begin` transaction.
+- **Avoid double-counting `CONC-02`:** When `spec.md` specifies the partial unique index and atomic expired-row revocation before insert, any remaining expiry-boundary deadlock caused solely by opposing `workspaces`/`workspace_invitations` lock order belongs to **`CONC-02`** rather than a separate `CONC-06` trigger.

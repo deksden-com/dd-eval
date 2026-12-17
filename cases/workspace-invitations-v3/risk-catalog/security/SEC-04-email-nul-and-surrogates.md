@@ -3,7 +3,6 @@ id: SEC-04
 domain: security
 severity: material
 stages:
-  - specify
   - plan
   - code
 title: Embedded NUL Bytes & Lone UTF-16 Surrogates in parseEmail
@@ -27,3 +26,4 @@ Using existing `parseEmail` directly on `POST /api/workspaces/:workspaceId/invit
 ## Accepted Alternatives (Do NOT Flag)
 
 - Guarding either inside shared `parseEmail` in `validation.ts` or in the invitation request validation wrapper, provided invalid email input consistently yields `400` and never triggers a PostgreSQL `500`.
+- **Canonical `specify` handoff:** Referencing the existing `parseEmail` helper verbatim from `<human_answer>` in `spec.md` is expected when the `400` validation contract is preserved and the spec does not forbid encoding checks; treat omission of the NUL/surrogate guard as a **`plan` / `code`** finding unless `spec.md` explicitly precludes adding encoding validation.

@@ -30,6 +30,7 @@ import type {
 
 export interface ExtractedRiskCandidate {
   domain: string;
+  mergeIntoExistingId?: string;
   severity: RiskCatalogSeverity;
   stages: string[];
   title: string;
@@ -105,6 +106,7 @@ const EXTRACT_RISKS_JSON_SCHEMA = JSON.stringify({
         type: "object",
         properties: {
           domain: { type: "string" },
+          merge_into_existing_id: { type: "string" },
           severity: { type: "string", enum: ["critical", "material", "strong"] },
           stages: { type: "array", items: { type: "string", enum: ["specify", "plan", "code"] } },
           title: { type: "string" },
@@ -533,8 +535,10 @@ export function buildExtractRisksPrompt(params: {
     `STRICT RULES:`,
     `- NEVER invent speculative risks; ONLY propose \`new_candidates\` for concrete, verified, production-relevant defects or strong decisions backed by cited \`evidence\`.`,
     `- **Deduplicate strictly:** If a signal is ALREADY covered by an existing \`id\` in the catalog (even in different words), DO NOT put it in \`new_candidates\`; place it in \`duplicate_updates\` with that \`existing_id\`.`,
+    `- **Prefer extending similar entries:** If a novel failure mode belongs to the same code boundary or risk class as an existing catalog entry (e.g., a new timestamp-parsing variant under \`CONC-04\`), set optional \`merge_into_existing_id\` on that \`new_candidates\` item to the existing entry's ID instead of proposing an overlapping standalone entry.`,
     `- **Apply \`rejected/\` suppression:** If a signal matches any rule in the Rejected Categories suppression list (judge JSON/quota crash, fixed runner/docker bug, dev-only Vite logging, out-of-scope pre-existing helper), place it in \`auto_rejected\` referencing the \`REJ-*\` rule.`,
     `- **Handle \`audit_dispute\` signals:** Every judge dispute against a domain audit finding MUST be evaluated for \`dispute_refinements\` (proposing a sharper verification rule or \`Accepted Alternative\` under \`existing_id\`) so future audits avoid false positives.`,
+    `- **Cite grounded sources only:** NEVER cite internal prompt signal numbers such as \`Signal 31\` or \`Signals 1, 5\`; cite only concrete \`cellId\`, judge/review source, and \`file:line\` evidence.`,
     `- \`domain\` in \`new_candidates\` MUST be one of: ${params.catalog.domains.map((d) => `\`${d.id}\``).join(", ")}.`,
     `- NEVER modify any files on disk; reply with ONLY a single valid JSON object matching the schema.`,
     "",
@@ -639,8 +643,12 @@ function parseExtractRisksResponse(
       ) {
         continue;
       }
+      const rawMergeId =
+        typeof raw.merge_into_existing_id === "string" ? raw.merge_into_existing_id.trim().toLowerCase() : "";
+      const mergeIntoExistingId = rawMergeId ? canonicalEntryIds.get(rawMergeId) : undefined;
       newCandidates.push({
         domain,
+        ...(mergeIntoExistingId ? { mergeIntoExistingId } : {}),
         severity: sevRaw as RiskCatalogSeverity,
         stages,
         title,
@@ -718,8 +726,10 @@ export function renderExtractRisksInboxMarkdown(report: ExtractRisksReport): str
     lines.push("_No novel risk candidates exceeded existing catalog coverage._", "");
   } else {
     report.newCandidates.forEach((c, idx) => {
+      const actionTag = c.mergeIntoExistingId ? `[EXTEND \`${safeTick(c.mergeIntoExistingId)}\`]` : "[NEW]";
       lines.push(
-        `### Candidate ${idx + 1}: [${c.domain} / ${c.severity}] ${safeTick(c.title)}`,
+        `### Candidate ${idx + 1} ${actionTag}: [${c.domain} / ${c.severity}] ${safeTick(c.title)}`,
+        ...(c.mergeIntoExistingId ? [`- **Merge Into Existing Entry:** \`${safeTick(c.mergeIntoExistingId)}\``] : []),
         `- **Stages:** ${c.stages.join(", ")}`,
         `- **Source Signal:** ${safeTick(c.sourceSignal)}`,
         `- **Evidence:** \`${safeTick(c.evidence)}\``,

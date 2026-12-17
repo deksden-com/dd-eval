@@ -22,8 +22,10 @@ Because `POST /invitations` returns the raw token **once** (never returned by `G
 
 ## How to Verify
 
-- Inspect owner invite form submit & refresh handlers in `WorkspaceApp.tsx` / `InvitationsPanel.tsx`: confirm `createdInviteLink` is preserved (or optimistically inserted into state) even when post-create `GET` fails, and check error handling for initial list error recovery.
+Evaluate **both** aspects independently so link retention is never conflated with row visibility:
+1. **One-time link retention:** Confirm `createdInviteLink` (`data-testid="created-invite-link"`) is saved on `201` before background `GET /invitations` refresh runs and stays visible if post-create `GET` fails or a subsequent `POST` returns `409`.
+2. **List reconciliation & `Revoke` visibility:** Confirm that if post-create `GET /invitations` fails (including after an initial list error), the newly created invitation returned in the `201` response is inserted into state and remains actionable with its `Revoke` button without requiring a remount. Note explicitly in the finding summary if link retention passed while row/Revoke visibility failed.
 
 ## Accepted Alternatives (Do NOT Flag)
 
-- Keeping `createdInviteLink` in dedicated state unaffected by `listError`, and updating the list from the `POST` response's `invitation` object if background `GET` refresh fails.
+- Keeping `createdInviteLink` in dedicated state unaffected by `listError`, and reconciling the row directly from the `POST` `201` `invitation` payload when background `GET` refresh fails.

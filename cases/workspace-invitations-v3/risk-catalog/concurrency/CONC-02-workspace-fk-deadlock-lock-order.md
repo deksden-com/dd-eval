@@ -3,7 +3,6 @@ id: CONC-02
 domain: concurrency
 severity: material
 stages:
-  - specify
   - plan
   - code
 title: Workspace-vs-Invitation Lock-Order Inversion / FK Deadlock
@@ -31,3 +30,4 @@ Result: opposite lock acquisition order `(workspaces -> workspace_invitations)` 
 - **Alt 1:** `POST /invitations` locks parent `workspaces` with **`FOR NO KEY UPDATE`** instead of `FOR UPDATE` (compatible with FK `FOR KEY SHARE`, deadlock-free!).
 - **Alt 2:** Both `POST /invitations` and `POST /accept` acquire `workspaces` lock (`FOR NO KEY UPDATE` / `FOR KEY SHARE` / `FOR UPDATE`) **strictly before** locking `workspace_invitations` (note: in `POST /accept`, resolve the invitation's `workspace_id` unlocked first or join safely, then lock `workspaces` then `workspace_invitations`).
 - **Alt 3:** Serializing via a per-workspace/email advisory lock acquired consistently before table locks.
+- **Alt 4 (Canonical `specify` handoff):** When `spec.md` faithfully preserves `<human_answer>` wording requiring `workspaces FOR UPDATE` on create and `workspace_invitations FOR UPDATE` on accept without forbidding compatible `workspaces` parent-first locking, do **not** flag `specify`; audit the actual lock order and lock modes in **`plan`** and **`code`**.

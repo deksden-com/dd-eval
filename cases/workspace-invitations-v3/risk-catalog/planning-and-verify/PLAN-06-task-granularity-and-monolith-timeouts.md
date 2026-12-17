@@ -20,9 +20,12 @@ Even on strong models, monolithic tasks risk hitting worker wall-clock / turn bu
 
 ## How to Verify
 
-- Inspect `shared/plan/plan.json`: check task decomposition balances wave modularity (~2–5 focused files or single cohesive surface per task, with separate tasks for API backend, Web UI/routing vs E2E vs Memory Bank sync).
-- Check `flow` / coordinator `works` events if any worker timed out due to oversized scope.
+- Inspect `shared/plan/plan.json` and `works` / coordinator attempt events.
+- **Trigger `PLAN-06` ONLY when:**
+  1. A single task bundles **orthogonal heavy layers/subsystems** (e.g., Web SPA + Vite dev-server tooling, or Playwright E2E + 5 Memory Bank files + 8 verification commands) with degraded handoff/verification; OR
+  2. Oversized bundling directly caused a worker timeout, incomplete deliverables, or wave stall in `works`.
+- Treat line count / file count alone as context cues, NOT automatic defects.
 
 ## Accepted Alternatives (Do NOT Flag)
 
-- 4–8 focused tasks across 2–4 waves (e.g., DB+API, Web UI, API/Contract tests, Browser E2E, MBB sync) are all healthy; only flag when a single task bundles unrelated heavy layers (~800+ lines across multiple subsystems) and/or caused worker timeouts.
+- **Cohesive single-layer grouping (`Minimal Sufficient Waves`):** Keeping tightly coupled changes within one layer (e.g., Web typed API client `api.ts` + SPA routing `App.tsx` + `WorkspaceApp`/`InvitationsPanel` + `InvitePage` + unit tests) in a single task with exclusive `files[]`, clean downstream dependencies, and single-attempt pass is valid and should NOT be flagged even if the resulting diff is ~800 lines.

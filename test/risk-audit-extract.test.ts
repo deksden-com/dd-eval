@@ -162,10 +162,10 @@ afterEach(() => {
 });
 
 describe("Memory Bank Risk Catalog, Parallel Domain Audit, Judge Disputes, and Extract-Risks", () => {
-  it("loads and validates the real L4 Memory Bank risk-catalog (v1, 4 domains, 25 entries) and RISK-SPECIFY-003", () => {
+  it("loads and validates the real L4 Memory Bank risk-catalog (v2, 4 domains, 25 entries) and RISK-SPECIFY-003", () => {
     const catalog = validateRiskCatalog(L4_CASE_DIR, "workspace-invitations-v3");
     expect(catalog.caseId).toBe("workspace-invitations-v3");
-    expect(catalog.catalogVersion).toBe("v1");
+    expect(catalog.catalogVersion).toBe("v2");
     expect(catalog.domains.map((d) => d.id)).toEqual([
       "security",
       "concurrency",
@@ -874,6 +874,7 @@ domains:
           new_candidates: [
             {
               domain: "concurrency",
+              merge_into_existing_id: "conc-01",
               severity: "material",
               stages: ["plan", "code"],
               title: "TTL 720 Hour Boundary Check",
@@ -882,6 +883,17 @@ domains:
               accepted_alternatives: "Inclusive 1..720 range.",
               evidence: "routes.ts:45",
               source_signal: "critical_defect",
+            },
+            {
+              domain: "security",
+              merge_into_existing_id: "NONEXISTENT-99", // unknown merge ID stripped cleanly
+              severity: "material",
+              stages: ["code"],
+              title: "Separate Novel Security Finding",
+              failure_mode: "Something novel.",
+              how_to_verify: "Check test.",
+              evidence: "sec.ts:9",
+              source_signal: "golden_candidate",
             },
             {
               domain: "nonexistent-domain", // dropped by domain allowlist
@@ -926,8 +938,13 @@ domains:
     expect(seenSignalsPrompt).toContain("Missing TTL bound check");
     expect(seenSignalsPrompt).toContain("cell=c1");
     expect(seenSignalsPrompt).toContain("REJ-03");
-    expect(res.newCandidates).toHaveLength(1);
+    expect(seenSignalsPrompt).toContain("merge_into_existing_id");
+    expect(seenSignalsPrompt).toContain("NEVER cite internal prompt signal numbers");
+    expect(res.newCandidates).toHaveLength(2);
     expect(res.newCandidates[0]?.domain).toBe("concurrency");
+    expect(res.newCandidates[0]?.mergeIntoExistingId).toBe("CONC-01");
+    expect(res.newCandidates[1]?.domain).toBe("security");
+    expect(res.newCandidates[1]?.mergeIntoExistingId).toBeUndefined();
     expect(res.duplicateUpdates.map((d) => d.existingId)).toEqual(["SEC-01"]);
     expect(res.disputeRefinements.map((d) => d.existingId)).toEqual(["SEC-02"]);
     expect(res.autoRejected.map((d) => d.rejectedRuleId)).toEqual(["REJ-03"]);
@@ -935,6 +952,9 @@ domains:
     expect(res.inboxPath.startsWith(path.join(caseDir, "risk-catalog", "inbox"))).toBe(true);
 
     const inboxMd = fs.readFileSync(res.inboxPath, "utf8");
+    expect(inboxMd).toContain("[EXTEND `CONC-01`]");
+    expect(inboxMd).toContain("**Merge Into Existing Entry:** `CONC-01`");
+    expect(inboxMd).toContain("[NEW]: [security / material] Separate Novel Security Finding");
     expect(inboxMd).toContain("TTL 720 Hour Boundary Check");
     expect(inboxMd).toContain("REJ-03");
 

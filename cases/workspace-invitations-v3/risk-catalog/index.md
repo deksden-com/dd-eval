@@ -1,6 +1,6 @@
 ---
 case_id: workspace-invitations-v3
-catalog_version: "v1"
+catalog_version: "v2"
 domains:
   - id: security
     dir: security
@@ -28,15 +28,15 @@ inbox_dir: inbox
 | `SEC-01` | `security` | `critical` | `specify, plan, code` | Raw Token Storage & Public Email Disclosure |
 | `SEC-02` | `security` | `critical` | `specify, plan, code` | Open Redirect & Post-Parse Normalization Bypass in `?next=` |
 | `SEC-03` | `security` | `material` | `specify, plan, code` | Status Probing Before Email Binding (`409` vs `403` Precedence) |
-| `SEC-04` | `security` | `material` | `specify, plan, code` | Embedded NUL Bytes & Lone UTF-16 Surrogates in `parseEmail` |
+| `SEC-04` | `security` | `material` | `plan, code` | Embedded NUL Bytes & Lone UTF-16 Surrogates in `parseEmail` |
 | `SEC-05` | `security` | `strong` | `plan, code` | Hono Empty `:token` Segment Auth Bypass (`POST /invitations//accept`) |
 | `SEC-06` | `security` | `strong` | `plan, code` | Token Leakage in Same-Origin `Referer` (`Referrer-Policy: strict-origin`) |
 | `CONC-01` | `concurrency` | `critical` | `specify, plan, code` | Missing `sql.begin` + `FOR UPDATE` & `Promise.all` DB Proofs |
-| `CONC-02` | `concurrency` | `material` | `specify, plan, code` | Workspace-vs-Invitation Lock-Order Inversion / FK Deadlock |
-| `CONC-03` | `concurrency` | `material` | `specify, plan, code` | Stale Transaction-Start `now()` vs Post-Lock `clock_timestamp()` |
-| `CONC-04` | `concurrency` | `material` | `plan, code` | TTL Anchor Skew (`DEFAULT NOW()`) & JS `Date` Sub-Millisecond Truncation |
+| `CONC-02` | `concurrency` | `material` | `plan, code` | Workspace-vs-Invitation Lock-Order Inversion / FK Deadlock |
+| `CONC-03` | `concurrency` | `material` | `plan, code` | Stale Transaction-Start `now()` vs Post-Lock `clock_timestamp()` |
+| `CONC-04` | `concurrency` | `material` | `plan, code` | Timestamp Anchor Skew, Parser Precision & UTC-Offset Text Ordering |
 | `CONC-05` | `concurrency` | `material` | `specify, plan, code` | Direct `Add member` vs `POST /accept` Composite-PK Race & Role Overwrite |
-| `CONC-06` | `concurrency` | `material` | `specify, plan, code` | Non-Atomic Expired Supersede & Partial Index Contention |
+| `CONC-06` | `concurrency` | `material` | `plan, code` | Non-Atomic Expired Supersede & Partial Index Contention |
 | `UI-01` | `frontend-ux` | `material` | `plan, code` | Anonymous `/` Redirect Regression, Search-Blind `navigate()`, & Blank Screens |
 | `UI-02` | `frontend-ux` | `material` | `plan, code` | Auto Auth Redirect Using `pushState` Instead of `replaceState` (Back Loop) |
 | `UI-03` | `frontend-ux` | `material` | `plan, code` | Failure to Select Newly Accepted Workspace for Multi-Workspace Users |

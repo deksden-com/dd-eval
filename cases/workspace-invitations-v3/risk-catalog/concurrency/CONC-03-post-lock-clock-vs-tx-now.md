@@ -3,7 +3,6 @@ id: CONC-03
 domain: concurrency
 severity: material
 stages:
-  - specify
   - plan
   - code
 title: Stale Transaction-Start now() vs Post-Lock clock_timestamp()
@@ -29,3 +28,4 @@ If `POST /accept` or `POST /invitations` (reissue) enters `sql.begin`, blocks wa
 
 - Using `clock_timestamp()` directly in the post-lock SQL `WHERE` / `UPDATE` predicate (`expires_at <= clock_timestamp()`), or reading `SELECT clock_timestamp()::text AS now_text` after the lock is acquired and comparing with `::text::timestamptz`.
 - Using `statement_timestamp()` in a **subsequent** SQL statement executed strictly after the lock statement finishes (though `clock_timestamp()` is preferred and clearest).
+- **Canonical `specify` handoff:** Accepting literal `expires_at <= now()` / `revoked_at = now()` notation in `spec.md` as shorthand for current database time per `<human_answer>` is NOT a `specify` defect when `plan` and `code` upgrade post-lock checks to `clock_timestamp()` / post-lock `statement_timestamp()`; trigger only at the stage (`plan` and/or `code`) whose accepted artifact uses pre-lock `now()`.
