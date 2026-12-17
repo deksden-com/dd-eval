@@ -1366,8 +1366,14 @@ scopes:
     );
     expect(l4Assessment.scopes.plan?.golden.knownRisks.map((r) => r.id)).toContain("RISK-PLAN-003");
     expect(l4Assessment.scopes.plan?.golden.knownRisks.map((r) => r.id)).toContain("RISK-PLAN-004");
+    expect(l4Assessment.scopes.plan?.golden.knownRisks.map((r) => r.id)).toContain("RISK-PLAN-005");
+    expect(l4Assessment.scopes.plan?.golden.knownRisks.map((r) => r.id)).toContain("RISK-PLAN-006");
+    expect(l4Assessment.scopes.plan?.golden.acceptedStrongDecisions.map((s) => s.id)).toContain("STRONG-PLAN-002");
     expect(l4Assessment.scopes.code?.golden.knownRisks.map((r) => r.id)).toContain("RISK-CODE-003");
     expect(l4Assessment.scopes.code?.golden.knownRisks.map((r) => r.id)).toContain("RISK-CODE-004");
+    expect(l4Assessment.scopes.code?.golden.knownRisks.map((r) => r.id)).toContain("RISK-CODE-005");
+    expect(l4Assessment.scopes.code?.golden.knownRisks.map((r) => r.id)).toContain("RISK-CODE-006");
+    expect(l4Assessment.scopes.code?.golden.acceptedStrongDecisions.map((s) => s.id)).toContain("STRONG-CODE-002");
 
     const prompt = buildStageJudgePrompt(l4Assessment.scopes.plan!, "## Evidence\nok", "Task");
     expect(prompt).toContain("REVIEW-CYCLE FAIRNESS");
@@ -1515,6 +1521,16 @@ scopes:
         id: "RISK-PLAN-004",
         status: "not_applicable",
         evidence: "plan.json:120; app.tsx:10",
+      },
+      {
+        id: "RISK-PLAN-005",
+        status: "not_evaluated",
+        evidence: "Judge omitted this risk from risk_checks",
+      },
+      {
+        id: "RISK-PLAN-006",
+        status: "not_evaluated",
+        evidence: "Judge omitted this risk from risk_checks",
       },
     ]);
     expect(judgment.goldenCandidates).toEqual([
