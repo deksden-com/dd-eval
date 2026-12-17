@@ -114,6 +114,16 @@ export function renderMarkdownReport(report: MatrixEvalReport): string {
           lines.push(`- **[${d.severity.toUpperCase()}]** (${d.attribution}): ${d.message}`);
         }
       }
+
+      if (j.goldenCandidates && j.goldenCandidates.length > 0) {
+        lines.push("", "**Suggested Golden Set Candidates (Advisory — Human Review):**");
+        for (const c of j.goldenCandidates) {
+          const sevTag = c.severity ? ` / ${c.severity}` : "";
+          const safeStatement = c.statement.replace(/\r?\n+/g, " ").trim();
+          const safeEvidence = c.evidence.replace(/\r?\n+/g, " ").replace(/`/g, "\\`").trim();
+          lines.push(`- **[${c.kind.toUpperCase()}${sevTag}]** ${safeStatement} *(evidence: \`${safeEvidence}\`)*`);
+        }
+      }
     }
   }
 

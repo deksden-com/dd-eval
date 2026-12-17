@@ -8,9 +8,9 @@ import { LocalCoordinator } from "@deksden-com/dd-flow-cli";
 import { MockHarnessAdapter } from "@deksden-com/dd-harness";
 import { afterEach, describe, expect, it } from "vitest";
 import { archiveEvalDir, buildBenchmarkEntries, extractEvalArchive, recordBenchmarkEntries } from "../src/archive.js";
-import { loadCaseCatalog, loadEvalCase, parseMatrixSpec, resolveHitlAnswer } from "../src/case-loader.js";
+import { loadAssessmentFile, loadCaseCatalog, loadEvalCase, parseMatrixSpec, resolveHitlAnswer } from "../src/case-loader.js";
 import { parseFlags, resolveRejudgeTargets, validateCommandFlags } from "../src/cli.js";
-import { collectStageEvidence, extractJsonObject, runGrandJudge } from "../src/judge.js";
+import { buildStageJudgePrompt, collectStageEvidence, extractJsonObject, judgeStage, runGrandJudge } from "../src/judge.js";
 import {
   formatJudgeSlug,
   parseJudgeSpec,
@@ -694,6 +694,9 @@ scopes:
           flow_scores: [{ id: "wave", score: 9.0, evidence: ["ok"], rationale: "ok", attribution: "none" }],
           golden_coverage: [{ id: "G-CODE", status: "met", evidence: "feature.txt" }],
           critical_defects: [{ severity: "medium", attribution: "worker", message: "minor test nit" }],
+          golden_candidates: [
+            { kind: "known_risk", severity: "material", statement: "Preserved across rejudge.", evidence: "feature.txt:1" },
+          ],
         }),
       };
     }, { name: "agy" });
@@ -707,6 +710,9 @@ scopes:
       });
       expect(agyRep.cells[0]!.combinedScore).toBe(report.cells[0]!.combinedScore);
       expect(agyRep.cells[0]!.judgments.code!.criticalDefects[0]?.attribution).toBe("worker");
+      expect(agyRep.cells[0]!.judgments.code!.goldenCandidates).toEqual([
+        { kind: "known_risk", severity: "material", statement: "Preserved across rejudge.", evidence: "feature.txt:1" },
+      ]);
       expect(agyExtraArgs).toBeDefined();
       expect(agyExtraArgs).toContain("--add-dir");
       expect(agyExtraArgs).not.toContain("--disallowedTools");
@@ -719,9 +725,25 @@ scopes:
           outcome_scores?: { items?: { properties?: { score?: { minimum?: number; maximum?: number } } } };
           flow_scores?: { items?: { properties?: { score?: { minimum?: number; maximum?: number } } } };
           critical_defects?: { items?: { properties?: { attribution?: { enum?: string[] } } } };
+          golden_candidates?: {
+            items?: {
+              required?: string[];
+              properties?: { kind?: { enum?: string[] }; severity?: { enum?: string[] } };
+            };
+          };
         };
       };
       expect(schemaObj.required).toEqual(["summary", "outcome_scores", "flow_scores", "golden_coverage", "critical_defects"]);
+      expect(
+        (schemaObj.properties?.golden_candidates as { maxItems?: number } | undefined)?.maxItems,
+      ).toBe(3);
+      expect(schemaObj.properties?.golden_candidates?.items?.required).toEqual(["kind", "statement", "evidence"]);
+      expect(schemaObj.properties?.golden_candidates?.items?.properties?.kind?.enum).toEqual([
+        "known_risk",
+        "accepted_strong_decision",
+        "accepted_alternative",
+      ]);
+      expect(schemaObj.properties?.golden_candidates?.items?.properties?.severity?.enum).toEqual(["critical", "material"]);
       expect(schemaObj.additionalProperties).toBe(false);
       expect(schemaObj.properties?.outcome_scores?.items?.properties?.score).toMatchObject({ minimum: 0, maximum: 10 });
       expect(schemaObj.properties?.flow_scores?.items?.properties?.score).toMatchObject({ minimum: 0, maximum: 10 });
@@ -1306,5 +1328,188 @@ scopes:
     } finally {
       coordinator.close();
     }
+  });
+
+  it("enforces review-cycle fairness guidance, parses advisory golden_candidates, renders them in report.md, and validates L4 known_risks", async () => {
+    const l4Assessment = loadAssessmentFile(
+      path.join(EVAL_ROOT, "cases", "workspace-invitations-v3", "assessment.yaml"),
+      "workspace-invitations-v3",
+    );
+    expect(l4Assessment.scopes.plan?.golden.knownRisks.map((r) => r.id)).toContain("RISK-PLAN-003");
+    expect(l4Assessment.scopes.plan?.golden.knownRisks.map((r) => r.id)).toContain("RISK-PLAN-004");
+    expect(l4Assessment.scopes.code?.golden.knownRisks.map((r) => r.id)).toContain("RISK-CODE-003");
+    expect(l4Assessment.scopes.code?.golden.knownRisks.map((r) => r.id)).toContain("RISK-CODE-004");
+
+    const prompt = buildStageJudgePrompt(l4Assessment.scopes.plan!, "## Evidence\nok", "Task");
+    expect(prompt).toContain("REVIEW-CYCLE FAIRNESS");
+    expect(prompt).toContain("GOLDEN SET CANDIDATES (OPTIONAL, NON-SCORING)");
+    expect(prompt).toContain('"kind": "known_risk" | "accepted_strong_decision" | "accepted_alternative"');
+    expect(prompt).toContain('"golden_candidates": []');
+
+    const tmp = makeTmp("dd-eval-gc-");
+    const runHome = path.join(tmp, "flow-home");
+    fs.mkdirSync(runHome, { recursive: true });
+    const mockJudge = new MockHarnessAdapter(() => ({
+      output: JSON.stringify({
+        summary: "Stage passed cleanly after 1 review cycle.",
+        outcome_scores: l4Assessment.scopes.plan!.outcome.map((c) => ({
+          id: c.id,
+          score: 9.0,
+          evidence: ["plan.json"],
+          rationale: "ok",
+          attribution: "none",
+        })),
+        flow_scores: l4Assessment.scopes.plan!.flow.map((c) => ({
+          id: c.id,
+          score: 9.0,
+          evidence: ["events"],
+          rationale: "ok",
+          attribution: "none",
+        })),
+        golden_coverage: l4Assessment.scopes.plan!.golden.requiredOutcomes.map((g) => ({
+          id: g.id,
+          status: "met",
+          evidence: "plan.json",
+        })),
+        critical_defects: [],
+        golden_candidates: [
+          {
+            kind: "known_risk",
+            severity: "material",
+            statement: "Forgetting to revoke superseded pending invite\natomically before inserting active row.",
+            evidence: "routes/_invitations.ts:88\nline 2",
+          },
+          {
+            kind: " ACCEPTED_STRONG_DECISION ",
+            severity: "material", // should be stripped when kind != known_risk
+            statement: "Extracting parseSafeNext as a pure helper tested independently.",
+            evidence: "LoginPage.tsx:4",
+          },
+          {
+            kind: "bogus_kind", // unrecognized kind -> dropped instead of coerced to known_risk
+            statement: "Should be ignored.",
+            evidence: "foo.ts:1",
+          },
+          {
+            kind: "known_risk",
+            statement: "", // invalid empty statement -> dropped
+            evidence: "foo.ts:2",
+          },
+          {
+            kind: "accepted_alternative",
+            statement: "Using FOR NO KEY UPDATE on workspaces.",
+            evidence: "routes/invitations.ts:55",
+          },
+          {
+            kind: "known_risk",
+            statement: "4th valid candidate truncated by max 3 cap.",
+            evidence: "foo.ts:99",
+          },
+        ],
+      }),
+    }), { name: "codex" });
+
+    const judgment = await judgeStage({
+      adapter: mockJudge,
+      spec: l4Assessment.scopes.plan!,
+      artifact: {
+        cell: { id: "c1", label: "c1", harness: "codex", flow: "sdlc-balanced" },
+        caseId: "workspace-invitations-v3",
+        runId: "run_test_gc",
+        runHomeDir: runHome,
+        repoCheckoutDir: tmp,
+        baseCommit: "0000",
+        headCommit: "1111",
+        flowMetrics: {
+          runId: "run_test_gc",
+          runStatus: "completed",
+          stagesVisited: ["specify", "plan"],
+          totalWorks: 4,
+          repairRounds: 0,
+          hitlTurns: 1,
+          durationMs: 100_000,
+          usage: null,
+        },
+        checks: [],
+      },
+      taskPrompt: "Task prompt",
+    });
+
+    expect(judgment.goldenCandidates).toEqual([
+      {
+        kind: "known_risk",
+        severity: "material",
+        statement: "Forgetting to revoke superseded pending invite atomically before inserting active row.",
+        evidence: "routes/_invitations.ts:88 line 2",
+      },
+      {
+        kind: "accepted_strong_decision",
+        statement: "Extracting parseSafeNext as a pure helper tested independently.",
+        evidence: "LoginPage.tsx:4",
+      },
+      {
+        kind: "accepted_alternative",
+        statement: "Using FOR NO KEY UPDATE on workspaces.",
+        evidence: "routes/invitations.ts:55",
+      },
+    ]);
+
+    const md = renderMarkdownReport({
+      evalId: "eval_gc",
+      caseId: "workspace-invitations-v3",
+      caseDir: tmp,
+      createdAt: "2026-12-17T00:00:00.000Z",
+      judgeHarness: "codex",
+      judgeModel: null,
+      judgeEffort: null,
+      judgeSlug: "codex",
+      assessmentHash: "h1",
+      grandJudgeSummary: null,
+      cells: [
+        {
+          cell: { id: "c1", label: "c1", harness: "codex", flow: "sdlc-balanced" },
+          caseId: "workspace-invitations-v3",
+          runId: "run_test_gc",
+          runHomeDir: runHome,
+          repoCheckoutDir: tmp,
+          baseCommit: "0000",
+          headCommit: "1111",
+          flowMetrics: {
+            runId: "run_test_gc",
+            runStatus: "completed",
+            stagesVisited: ["specify", "plan"],
+            totalWorks: 4,
+            repairRounds: 0,
+            hitlTurns: 1,
+            durationMs: 100_000,
+            usage: null,
+          },
+          checks: [],
+          judgments: { plan: judgment },
+          overallOutcomeScore: judgment.outcomeWeighted,
+          overallFlowScore: judgment.flowWeighted,
+          combinedScore: 90,
+          allChecksPassed: true,
+          allEssentialPassed: true,
+        },
+      ],
+      ranking: [
+        {
+          rank: 1,
+          cellId: "c1",
+          label: "c1",
+          combinedScore: 90,
+          overallOutcomeScore: judgment.outcomeWeighted,
+          overallFlowScore: judgment.flowWeighted,
+          allChecksPassed: true,
+          allEssentialPassed: true,
+        },
+      ],
+    });
+    expect(md).not.toContain("NaNs");
+    expect(md).toContain("**Suggested Golden Set Candidates (Advisory — Human Review):**");
+    expect(md).toContain("- **[KNOWN_RISK / material]** Forgetting to revoke superseded pending invite atomically before inserting active row. *(evidence: `routes/_invitations.ts:88 line 2`)*");
+    expect(md).toContain("- **[ACCEPTED_STRONG_DECISION]** Extracting parseSafeNext as a pure helper tested independently. *(evidence: `LoginPage.tsx:4`)*");
+    expect(md).toContain("- **[ACCEPTED_ALTERNATIVE]** Using FOR NO KEY UPDATE on workspaces. *(evidence: `routes/invitations.ts:55`)*");
   });
 });

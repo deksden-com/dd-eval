@@ -18,6 +18,7 @@ import type {
   CellEvalReport,
   CriticalDefect,
   DefectAttribution,
+  GoldenCandidate,
   GoldenCoverageItem,
   StageAssessmentSpec,
   StageJudgment,
@@ -379,6 +380,8 @@ export function buildStageJudgePrompt(
     `Evaluate the candidate against the stage's golden standard and criteria.`,
     `You are in a disposable read-only git worktree at the candidate's HEAD commit (when code/repo applies). You MAY use read-only inspection tools (\`Read\`, \`Grep\`, \`Glob\`, \`git diff\`, \`git show\`, \`git log\`, \`ls\`, \`cat\`) to inspect source files, migrations, tests, \`diff.patch\`, and \`<runDir>\` artifacts whenever inline previews are incomplete or whenever you need line-by-line proof.`,
     `STRICT SAFETY RULE: NEVER create, modify, edit, or delete any file, never run mutating commands, and never alter git state or external databases. Do NOT penalize valid \`accepted_alternatives\`.`,
+    `REVIEW-CYCLE FAIRNESS: Evaluate \`plan\` and \`code\` outcome criteria on the final accepted artifact (\`shared/plan/plan.json\` / \`HEAD\` commit). A normal 1-2 round \`plan-review\` or \`code-review\` cycle that catches and cleanly resolves issues before downstream execution is healthy workflow operation — do NOT retrospectively penalize \`specify\` or \`plan:evidence\` for deep/subtle review findings resolved in that cycle unless a \`required_outcomes\` (\`GOLD-*\`) or \`known_risks\` (\`RISK-*\`) item was genuinely missed; penalize \`plan\`/\`code\` Flow only for actual repair thrash, bypassed reviews, or unaddressed defects escaping to code (and \`specify\` Flow only for HITL or stage-integrity failures).`,
+    `GOLDEN SET CANDIDATES (OPTIONAL, NON-SCORING): You MAY include 0-3 entries in \`golden_candidates\` (default \`[]\`) ONLY for concrete, verified, production-relevant risks, strong decisions, or valid alternatives observed in the actual repository, plan, or diff that are NOT already covered by this stage's \`golden\` block. Never include speculative ideas, style nits, or dev-only tooling scope creep; cite concrete file/artifact \`evidence\` for every candidate. Each entry MUST be {"kind": "known_risk" | "accepted_strong_decision" | "accepted_alternative", "statement": "...", "evidence": "..."} plus optional "severity": "critical" | "material" (include "severity" ONLY when "kind" is "known_risk"; omit "severity" otherwise — never null). \`golden_candidates\` is strictly advisory for human rubric curation and MUST NEVER lower or raise any numeric score.`,
     `SCORING SCALE (MANDATORY): Every numeric \`score\` in \`outcome_scores\` and \`flow_scores\` MUST be on a \`0.0\` to \`10.0\` scale (0.0 = missing/failed, 6.0 = minimum passing threshold for essential criteria, 8.0-9.0 = strong, 10.0 = flawless). NEVER use \`0.0-1.0\` fractions and NEVER use \`0-100\` percentages.`,
     `When a defect occurs in \`plan\` or \`code\`, distinguish \`attribution\`:`,
     `- "planner" (missing/wrong decision in plan itself),`,
@@ -428,6 +431,7 @@ export function buildStageJudgePrompt(
             evidence: "artifact/file reference",
           },
         ],
+        golden_candidates: [],
       },
       null,
       2,
@@ -730,6 +734,24 @@ const STAGE_JUDGMENT_JSON_SCHEMA = JSON.stringify({
         additionalProperties: false,
       },
     },
+    golden_candidates: {
+      type: "array",
+      maxItems: 3,
+      items: {
+        type: "object",
+        properties: {
+          kind: {
+            type: "string",
+            enum: ["known_risk", "accepted_strong_decision", "accepted_alternative"],
+          },
+          severity: { type: "string", enum: ["critical", "material"] },
+          statement: { type: "string" },
+          evidence: { type: "string" },
+        },
+        required: ["kind", "statement", "evidence"],
+        additionalProperties: false,
+      },
+    },
   },
   required: ["summary", "outcome_scores", "flow_scores", "golden_coverage", "critical_defects"],
   additionalProperties: false,
@@ -850,6 +872,34 @@ export async function judgeStage(params: {
           })
       : [];
 
+    const VALID_CANDIDATE_KINDS = new Set<GoldenCandidate["kind"]>([
+      "known_risk",
+      "accepted_strong_decision",
+      "accepted_alternative",
+    ]);
+    const collapseWhitespace = (s: string): string => s.replace(/\r?\n+/g, " ").trim();
+    const goldenCandidates: GoldenCandidate[] = Array.isArray(parsed.golden_candidates)
+      ? (parsed.golden_candidates as Array<Record<string, unknown>>)
+          .flatMap((c): GoldenCandidate[] => {
+            if (!c || typeof c !== "object") return [];
+            const rawKind = typeof c.kind === "string" ? c.kind.trim().toLowerCase() : "";
+            if (!VALID_CANDIDATE_KINDS.has(rawKind as GoldenCandidate["kind"])) return [];
+            const kind = rawKind as GoldenCandidate["kind"];
+            const statement = typeof c.statement === "string" ? collapseWhitespace(c.statement) : "";
+            const evidence = typeof c.evidence === "string" ? collapseWhitespace(c.evidence) : "";
+            if (!statement || !evidence) return [];
+            const rawSev = typeof c.severity === "string" ? c.severity.trim().toLowerCase() : "";
+            const severity: GoldenCandidate["severity"] | undefined =
+              kind === "known_risk"
+                ? rawSev === "critical" || rawSev === "material"
+                  ? rawSev
+                  : "material"
+                : undefined;
+            return [{ kind, ...(severity ? { severity } : {}), statement, evidence }];
+          })
+          .slice(0, 3)
+      : [];
+
     return {
       stage: params.spec.stage,
       outcomeScores: outcome.scores,
@@ -859,6 +909,7 @@ export async function judgeStage(params: {
       essentialPassed: outcome.essentialPassed && flow.essentialPassed,
       goldenCoverage,
       criticalDefects,
+      ...(goldenCandidates.length > 0 ? { goldenCandidates } : {}),
       summary: typeof parsed.summary === "string" ? parsed.summary.trim() : "",
     };
   } finally {

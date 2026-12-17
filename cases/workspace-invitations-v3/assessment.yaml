@@ -96,7 +96,7 @@ scopes:
           statement: "Preserve every specify obligation: 0003 migration + schema.ts, token_hash only in DB, expired supersede, 401/403/404/409 order, Promise.all double-accept + accept-vs-revoke races, safe /invite/:token & ?next= redirect guard, owner UI labels, and multi-user E2E at 390px."
       accepted_strong_decisions:
         - id: STRONG-PLAN-001
-          statement: "Serialize POST /invitations on workspaces FOR UPDATE and serialize accept/revoke via FOR UPDATE on the workspace_invitations row inside sql.begin."
+          statement: "Serialize POST /invitations and accept/revoke inside sql.begin using deadlock-free lock ordering or compatible lock modes (e.g., workspaces FOR NO KEY UPDATE on POST, or workspaces FOR KEY SHARE before workspace_invitations FOR UPDATE on accept when POST uses FOR UPDATE)."
       accepted_alternatives:
         - id: ALT-PLAN-001
           statement: "Hosting /api/workspaces/:id/invitations in workspaces.ts or a dedicated routes/invitations.ts mounted in app.ts is both valid when file ownership across parallel workers stays disjoint."
@@ -107,6 +107,12 @@ scopes:
         - id: RISK-PLAN-002
           severity: material
           statement: "Failing to guard WorkspaceApp.test.tsx against unexpected 404 from /invitations or leaving open redirect unvalidated."
+        - id: RISK-PLAN-003
+          severity: material
+          statement: "Lock-ordering inversion / PostgreSQL FK deadlock between invitation reissue (when using workspaces FOR UPDATE rather than FOR NO KEY UPDATE) and acceptance (workspace_invitations FOR UPDATE before INSERT workspace_members acquiring FOR KEY SHARE on workspaces without prior compatible workspace lock), or evaluating post-lock TTL expiry with transaction-start now() instead of post-lock statement_timestamp()/clock_timestamp()."
+        - id: RISK-PLAN-004
+          severity: material
+          statement: "Appending ?next=%2F on anonymous '/' redirects (breaking pre-existing core.spec.ts /login URL expectations), failing to open the newly accepted workspace for users who already belong to another workspace, or running memory-bank sync in parallel with E2E without accurate test-file alignment."
 
   code:
     note: "Judge actual committed diff across SQL migration, crypto/token security, API routes & transactional concurrency, Web SPA redirect + UI, multi-user Playwright E2E, MBB v3 docs, and executed objective checks."
@@ -151,3 +157,9 @@ scopes:
         - id: RISK-CODE-002
           severity: material
           statement: "Open redirect vulnerability in ?next= handling or failing any of the 8 objective checks."
+        - id: RISK-CODE-003
+          severity: material
+          statement: "Lock-ordering inversion risking PostgreSQL FK deadlock between reissue and accept (accept taking invitation lock without first taking a compatible workspace lock when reissue uses workspaces FOR UPDATE instead of FOR NO KEY UPDATE), or checking post-lock TTL expiry with transaction-start now() instead of post-lock statement_timestamp()/clock_timestamp()."
+        - id: RISK-CODE-004
+          severity: material
+          statement: "Breaking anonymous '/' -> '/login' (no ?next=%2F), failing to select the accepted workspace for multi-workspace users, or stale in-flight GET /invitations or reissue responses overwriting fresh owner UI state."

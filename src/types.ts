@@ -146,6 +146,13 @@ export interface CriticalDefect {
   evidence?: string;
 }
 
+export interface GoldenCandidate {
+  kind: "known_risk" | "accepted_strong_decision" | "accepted_alternative";
+  severity?: "critical" | "material";
+  statement: string;
+  evidence: string;
+}
+
 export interface StageJudgment {
   stage: string;
   outcomeScores: CriterionScore[];
@@ -155,6 +162,7 @@ export interface StageJudgment {
   essentialPassed: boolean;
   goldenCoverage: GoldenCoverageItem[];
   criticalDefects: CriticalDefect[];
+  goldenCandidates?: GoldenCandidate[];
   summary: string;
   judgeFailed?: boolean;
 }
