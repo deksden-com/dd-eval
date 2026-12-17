@@ -14,8 +14,10 @@ import { withFileLock } from "./file-lock.js";
 import { scoreAxis } from "./scoring.js";
 import type {
   AssessmentSpec,
+  AuditDisputeItem,
   CellEvalArtifact,
   CellEvalReport,
+  CellRiskAuditReport,
   CriticalDefect,
   DefectAttribution,
   GoldenCandidate,
@@ -80,7 +82,10 @@ function findBalancedJsonObjects(text: string): Record<string, unknown>[] {
   return results;
 }
 
-export function extractJsonObject(raw: string): Record<string, unknown> {
+export function extractJsonObject(
+  raw: string,
+  preferredKeys: string[] = ["outcome_scores", "flow_scores", "summary"],
+): Record<string, unknown> {
   const trimmed = raw.trim();
   // 1. Direct JSON
   try {
@@ -92,11 +97,11 @@ export function extractJsonObject(raw: string): Record<string, unknown> {
     // try balanced scanning
   }
 
-  // 2. Prefer the last balanced JSON object that looks like a StageJudgment (or last valid object)
+  // 2. Prefer the last balanced JSON object matching preferred keys (or last valid object)
   const objects = findBalancedJsonObjects(trimmed);
   for (let i = objects.length - 1; i >= 0; i--) {
     const obj = objects[i]!;
-    if ("outcome_scores" in obj || "flow_scores" in obj || "summary" in obj) {
+    if (preferredKeys.some((k) => k in obj)) {
       return obj;
     }
   }
@@ -261,6 +266,10 @@ export function collectStageEvidence(artifact: CellEvalArtifact, stage: string, 
     parts.push("## Objective Product Checks", JSON.stringify(artifact.checks, null, 2));
   }
 
+  if (artifact.riskAudit) {
+    parts.push(formatRiskAuditForJudgeEvidence(artifact.riskAudit));
+  }
+
   const lifecycleSections = readCoordinatorLifecycleEvidence(artifact.runHomeDir, artifact.runId);
   if (lifecycleSections.length > 0) {
     parts.push(...lifecycleSections);
@@ -371,17 +380,55 @@ export function collectStageEvidence(artifact: CellEvalArtifact, stage: string, 
   return parts.join("\n\n");
 }
 
+function formatRiskAuditForJudgeEvidence(ra: CellRiskAuditReport): string {
+  const clean = (s: string): string => s.replace(/[\r\n`]+/g, " ").trim();
+  const lines: string[] = [
+    `## Domain Risk Audit Report (Catalog \`${clean(ra.catalogVersion)}\`, Auditor: \`${clean(ra.auditorHarness)}${ra.auditorModel ? `:${clean(ra.auditorModel)}` : ""}\`)`,
+    `- **Summary:** total=${ra.summary.total}, triggered=${ra.summary.triggered} (critical=${ra.summary.criticalTriggered}, material=${ra.summary.materialTriggered}, strong=${ra.summary.strongTriggered}), mitigated=${ra.summary.mitigated}, not_applicable=${ra.summary.notApplicable}, not_evaluated=${ra.summary.notEvaluated}`,
+  ];
+  const allFindings = ra.domains.flatMap((d) => d.findings);
+  const flagged = allFindings.filter((f) => f.status === "triggered" || f.status === "not_evaluated");
+  if (flagged.length > 0) {
+    lines.push("- **Flagged / Attention Findings:**");
+    for (const f of flagged) {
+      const stagesStr = f.stagesAffected.length > 0 ? f.stagesAffected.join(",") : "unspecified";
+      lines.push(
+        `  - \`${clean(f.id)}\` [${f.domain}/${f.severity}/${f.status.toUpperCase()} | stages: ${stagesStr}]: ${clean(f.summary)} *(evidence: \`${clean(f.evidence)}\`)*`,
+      );
+    }
+  }
+  const cleanByDomain = ra.domains
+    .map((d) => {
+      const ids = d.findings
+        .filter((f) => f.status === "mitigated" || f.status === "not_applicable")
+        .map((f) => `${clean(f.id)}(${f.status === "mitigated" ? "ok" : "n/a"})`);
+      return ids.length > 0 ? `${d.domain}: ${ids.join(", ")}` : null;
+    })
+    .filter((v): v is string => Boolean(v));
+  if (cleanByDomain.length > 0) {
+    lines.push(`- **Verified Mitigated / N/A by Domain:** ${cleanByDomain.join(" | ")}`);
+  }
+  return lines.join("\n");
+}
+
 export function buildStageJudgePrompt(
   spec: StageAssessmentSpec,
   evidence: string,
   taskPrompt: string,
+  opts?: { hasRiskAudit?: boolean },
 ): string {
+  const hasRiskAudit = Boolean(opts?.hasRiskAudit);
   return [
     `You are an independent, strict, read-only investigative evaluation Judge for stage \`${spec.stage}\`.`,
     `Evaluate the candidate against the stage's golden standard and criteria.`,
     `You are in a disposable read-only git worktree at the candidate's HEAD commit (when code/repo applies). You MAY use read-only inspection tools (\`Read\`, \`Grep\`, \`Glob\`, \`git diff\`, \`git show\`, \`git log\`, \`ls\`, \`cat\`) to inspect source files, migrations, tests, \`diff.patch\`, and \`<runDir>\` artifacts whenever inline previews are incomplete or whenever you need line-by-line proof.`,
     `STRICT SAFETY RULE: NEVER create, modify, edit, or delete any file, never run mutating commands, and never alter git state or external databases. Do NOT penalize valid \`accepted_alternatives\`.`,
     `REVIEW-CYCLE FAIRNESS: Evaluate \`plan\` and \`code\` outcome criteria on the final accepted artifact (\`shared/plan/plan.json\` / \`HEAD\` commit). A normal 1-2 round \`plan-review\` or \`code-review\` cycle that catches and cleanly resolves issues before downstream execution is healthy workflow operation — do NOT retrospectively penalize \`specify\` or \`plan:evidence\` for deep/subtle review findings resolved in that cycle unless a \`required_outcomes\` (\`GOLD-*\`) or \`known_risks\` (\`RISK-*\`) item was genuinely missed; penalize \`plan\`/\`code\` Flow only for actual repair thrash, bypassed reviews, or unaddressed defects escaping to code (and \`specify\` Flow only for HITL or stage-integrity failures).`,
+    ...(hasRiskAudit
+      ? [
+          `DOMAIN RISK AUDIT VERIFICATION: The Candidate Evidence includes a \`Domain Risk Audit Report\` pre-checked across the case risk catalog. Do NOT redundantly re-audit items already marked \`mitigated\` or \`not_applicable\` unless contradictory evidence appears in your inspection. For EVERY item marked \`triggered\` relevant to stage \`${spec.stage}\` (note: \`severity: strong\` entries are advisory hardening bonuses, NOT penalties), verify its cited \`evidence\` directly with read-only tools: if confirmed for \`critical\`/\`material\`, reflect it in \`outcome_scores\` and \`critical_defects\`; if the auditor was wrong or missed a valid mitigation/alternative, do NOT penalize and instead report the false positive in \`audit_disputes\` (\`{"id": "...", "reason": "...", "evidence": "exact file/line disproof"}\`).`,
+        ]
+      : []),
     spec.golden.knownRisks.length > 0
       ? `KNOWN RISKS AUDIT: Inspect the stage artifact for this stage (\`spec.md\` + HITL events for \`specify\`, final \`plan.json\`/\`plan.md\` for \`plan\`, \`HEAD\`/diff for \`code\`) against EVERY entry in \`golden.knownRisks\` (\`RISK-*\`) and emit one entry per \`RISK-*\` ID in \`risk_checks\`: {"id": "RISK-...", "status": "mitigated" | "triggered" | "not_applicable", "evidence": "exact artifact/file/line proof"}. Use "mitigated" when the risk applies to the design and is actively prevented/handled; "not_applicable" when the design structurally avoids the risk condition; "triggered" when the risk occurs or remains unmitigated for this stage (every "triggered" risk MUST be reflected in the corresponding outcome score, and in \`critical_defects\` when severity is \`critical\` or \`material\`).`
       : `KNOWN RISKS AUDIT: \`golden.knownRisks\` is empty for this stage, so emit \`"risk_checks": []\`.`,
@@ -440,6 +487,7 @@ export function buildStageJudgePrompt(
             evidence: "artifact/file reference",
           },
         ],
+        ...(hasRiskAudit ? { audit_disputes: [] } : {}),
         golden_candidates: [],
       },
       null,
@@ -581,7 +629,7 @@ async function withRepoLock<T>(repoDir: string, fn: () => T | Promise<T>): Promi
   }
 }
 
-async function prepareJudgeWorkspace(artifact: CellEvalArtifact): Promise<{
+export async function prepareJudgeWorkspace(artifact: CellEvalArtifact): Promise<{
   cwd: string;
   codexHomeDir: string;
   isGitWorktree: boolean;
@@ -765,6 +813,19 @@ const STAGE_JUDGMENT_JSON_SCHEMA = JSON.stringify({
         additionalProperties: false,
       },
     },
+    audit_disputes: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          id: { type: "string" },
+          reason: { type: "string" },
+          evidence: { type: "string" },
+        },
+        required: ["id", "reason", "evidence"],
+        additionalProperties: false,
+      },
+    },
     golden_candidates: {
       type: "array",
       maxItems: 3,
@@ -788,21 +849,25 @@ const STAGE_JUDGMENT_JSON_SCHEMA = JSON.stringify({
   additionalProperties: false,
 });
 
-function buildReadOnlyJudgeProfile(adapterName: string, artifact: CellEvalArtifact): HarnessProfile | undefined {
+export function buildReadOnlyJudgeProfile(
+  adapterName: string,
+  artifact: CellEvalArtifact,
+  opts?: { extraAllowedDirs?: string[]; jsonSchema?: string; profileName?: string },
+): HarnessProfile | undefined {
   if (adapterName !== "claude" && adapterName !== "agy") return undefined;
   const runDir = path.join(artifact.runHomeDir, "runs", artifact.runId);
   const cellRoot = path.dirname(artifact.runHomeDir);
-  const extraDirs = [runDir, cellRoot].filter((d) => fs.existsSync(d));
+  const extraDirs = [runDir, cellRoot, ...(opts?.extraAllowedDirs ?? [])].filter((d) => fs.existsSync(d));
   const extraArgs: string[] = [];
   for (const dir of extraDirs) {
     extraArgs.push("--add-dir", dir);
   }
   if (adapterName === "agy") {
-    extraArgs.push("--json-schema", STAGE_JUDGMENT_JSON_SCHEMA);
+    extraArgs.push("--json-schema", opts?.jsonSchema ?? STAGE_JUDGMENT_JSON_SCHEMA);
   }
   if (extraArgs.length === 0) return undefined;
   return {
-    name: "dd-eval-read-only-judge",
+    name: opts?.profileName ?? "dd-eval-read-only-judge",
     harness: adapterName,
     runtimeEnvMode: "inherit",
     extraArgs,
@@ -821,7 +886,9 @@ export async function judgeStage(params: {
   const ws = await prepareJudgeWorkspace(params.artifact);
   try {
     const evidence = collectStageEvidence(params.artifact, params.spec.stage, ws.isGitWorktree ? ws.cwd : undefined);
-    const prompt = buildStageJudgePrompt(params.spec, evidence, params.taskPrompt);
+    const prompt = buildStageJudgePrompt(params.spec, evidence, params.taskPrompt, {
+      hasRiskAudit: Boolean(params.artifact.riskAudit),
+    });
     const readOnlyProfile = buildReadOnlyJudgeProfile(params.adapter.name, params.artifact);
 
     const startHead = ws.isGitWorktree
@@ -965,6 +1032,27 @@ export async function judgeStage(params: {
       }
     }
 
+    const auditDisputes: AuditDisputeItem[] = [];
+    if (params.artifact.riskAudit && Array.isArray(parsed.audit_disputes)) {
+      const validAuditIds = new Map(
+        params.artifact.riskAudit.domains
+          .flatMap((d) => d.findings)
+          .map((f) => [f.id.trim().toLowerCase(), f.id] as const),
+      );
+      const seenDisputes = new Set<string>();
+      for (const raw of parsed.audit_disputes as Array<Record<string, unknown>>) {
+        if (!raw || typeof raw !== "object") continue;
+        const cleanId = typeof raw.id === "string" ? raw.id.replace(/[\r\n`]+/g, " ").trim() : "";
+        const canonicalId = validAuditIds.get(cleanId.toLowerCase());
+        if (!canonicalId || seenDisputes.has(canonicalId)) continue;
+        const reason = typeof raw.reason === "string" ? collapseWhitespace(raw.reason) : "";
+        const evidence = coerceEvidence(raw.evidence);
+        if (!reason || !evidence) continue;
+        seenDisputes.add(canonicalId);
+        auditDisputes.push({ id: canonicalId, reason, evidence });
+      }
+    }
+
     const VALID_CANDIDATE_KINDS = new Set<GoldenCandidate["kind"]>([
       "known_risk",
       "accepted_strong_decision",
@@ -1001,6 +1089,7 @@ export async function judgeStage(params: {
       essentialPassed: outcome.essentialPassed && flow.essentialPassed,
       goldenCoverage,
       ...(riskChecks.length > 0 ? { riskChecks } : {}),
+      ...(auditDisputes.length > 0 ? { auditDisputes } : {}),
       criticalDefects,
       ...(goldenCandidates.length > 0 ? { goldenCandidates } : {}),
       summary: typeof parsed.summary === "string" ? parsed.summary.trim() : "",

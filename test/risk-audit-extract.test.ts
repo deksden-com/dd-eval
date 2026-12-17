@@ -1,0 +1,1016 @@
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { MockHarnessAdapter } from "@deksden-com/dd-harness";
+import { afterEach, describe, expect, it } from "vitest";
+import { archiveEvalDir } from "../src/archive.js";
+import { loadAssessmentFile } from "../src/case-loader.js";
+import { parseFlags, validateCommandFlags } from "../src/cli.js";
+import { extractRisksFromTargets } from "../src/extract-risks.js";
+import { buildStageJudgePrompt, collectStageEvidence, judgeStage } from "../src/judge.js";
+import { computeAssessmentHash, computeTaskPromptHash, readCachedCellJudgment, writeCachedCellJudgment } from "../src/judgment-cache.js";
+import { rejudgeBatch } from "../src/matrix-runner.js";
+import { renderMarkdownReport } from "../src/report.js";
+import { auditCellRisks, auditEvalTarget, readCellRiskAudit } from "../src/risk-audit.js";
+import { loadRiskCatalog, validateRiskCatalog } from "../src/risk-catalog.js";
+import type { CellEvalArtifact, CellRiskAuditReport } from "../src/types.js";
+
+const EVAL_ROOT = fileURLToPath(new URL("..", import.meta.url));
+const L4_CASE_DIR = path.join(EVAL_ROOT, "cases", "workspace-invitations-v3");
+
+const cleanupDirs: string[] = [];
+function makeTmp(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  cleanupDirs.push(dir);
+  return dir;
+}
+
+function initTinyRepo(files: Record<string, string>): { dir: string; head: string } {
+  const dir = makeTmp("dd-eval-risk-repo-");
+  execFileSync("git", ["init", "-b", "main"], { cwd: dir, stdio: "ignore" });
+  for (const [rel, content] of Object.entries(files)) {
+    const full = path.join(dir, rel);
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    fs.writeFileSync(full, content, "utf8");
+  }
+  execFileSync("git", ["add", "-A"], { cwd: dir, stdio: "ignore" });
+  execFileSync("git", ["-c", "user.name=test", "-c", "user.email=test@local", "commit", "-m", "init"], {
+    cwd: dir,
+    stdio: "ignore",
+  });
+  const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: dir, encoding: "utf8" }).trim();
+  return { dir, head };
+}
+
+function makeSampleCatalog(rootDir: string): string {
+  const caseDir = path.join(rootDir, "case-sample");
+  const catDir = path.join(caseDir, "risk-catalog");
+  fs.mkdirSync(path.join(catDir, "security"), { recursive: true });
+  fs.mkdirSync(path.join(catDir, "concurrency"), { recursive: true });
+  fs.mkdirSync(path.join(catDir, "rejected"), { recursive: true });
+  fs.mkdirSync(path.join(catDir, "inbox"), { recursive: true });
+
+  fs.writeFileSync(
+    path.join(catDir, "index.md"),
+    `---
+case_id: sample-case
+catalog_version: "v1"
+domains:
+  - id: security
+    dir: security
+    title: "Security"
+  - id: concurrency
+    dir: concurrency
+    title: "Concurrency"
+rejected_dir: rejected
+inbox_dir: inbox
+---
+# Sample Catalog
+`,
+    "utf8",
+  );
+
+  fs.writeFileSync(
+    path.join(catDir, "security", "SEC-01.md"),
+    `---
+id: SEC-01
+domain: security
+severity: critical
+stages: [specify, plan, code]
+title: Token Secrecy
+---
+## Failure Mode
+Never leak tokens.
+`,
+    "utf8",
+  );
+  fs.writeFileSync(
+    path.join(catDir, "security", "SEC-02.md"),
+    `---
+id: SEC-02
+domain: security
+severity: material
+stages: [code]
+title: Open Redirect
+---
+## Failure Mode
+Reject //evil.com and /..//evil.com.
+`,
+    "utf8",
+  );
+  fs.writeFileSync(
+    path.join(catDir, "concurrency", "CONC-01.md"),
+    `---
+id: CONC-01
+domain: concurrency
+severity: critical
+stages: [plan, code]
+title: Row Locking
+---
+## Failure Mode
+Use FOR UPDATE in sql.begin.
+`,
+    "utf8",
+  );
+  fs.writeFileSync(
+    path.join(catDir, "rejected", "index.md"),
+    `---
+rejected_rules:
+  - id: REJ-03
+    title: Dev proxy logs
+---
+Do not include Vite dev proxy logging.
+`,
+    "utf8",
+  );
+
+  fs.writeFileSync(path.join(caseDir, "task.md"), "Implement sample invitations.", "utf8");
+  fs.writeFileSync(
+    path.join(caseDir, "assessment.yaml"),
+    `case_id: sample-case
+scopes:
+  plan:
+    outcome:
+      - id: decision
+        weight: 1.0
+        essential: true
+    flow:
+      - id: evidence
+        weight: 1.0
+        essential: true
+    golden:
+      required_outcomes:
+        - id: GOLD-PLAN-01
+          statement: "Must plan row locks."
+      known_risks:
+        - id: RISK-PLAN-01
+          severity: critical
+          statement: "Must lock rows."
+`,
+    "utf8",
+  );
+
+  return caseDir;
+}
+
+afterEach(() => {
+  while (cleanupDirs.length > 0) {
+    fs.rmSync(cleanupDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+describe("Memory Bank Risk Catalog, Parallel Domain Audit, Judge Disputes, and Extract-Risks", () => {
+  it("loads and validates the real L4 Memory Bank risk-catalog (v1, 4 domains, 25 entries) and RISK-SPECIFY-003", () => {
+    const catalog = validateRiskCatalog(L4_CASE_DIR, "workspace-invitations-v3");
+    expect(catalog.caseId).toBe("workspace-invitations-v3");
+    expect(catalog.catalogVersion).toBe("v1");
+    expect(catalog.domains.map((d) => d.id)).toEqual([
+      "security",
+      "concurrency",
+      "frontend-ux",
+      "planning-and-verify",
+    ]);
+    const totalEntries = catalog.domains.reduce((sum, d) => sum + d.entries.length, 0);
+    expect(totalEntries).toBe(25);
+    expect(catalog.domains.find((d) => d.id === "security")?.entries.map((e) => e.id)).toEqual([
+      "SEC-01",
+      "SEC-02",
+      "SEC-03",
+      "SEC-04",
+      "SEC-05",
+      "SEC-06",
+    ]);
+    expect(catalog.rejectedSummary).toContain("REJ-03");
+    expect(catalog.catalogHash).toMatch(/^[a-f0-9]{64}$/);
+
+    // Missing catalog returns null in loadRiskCatalog
+    const emptyTmp = makeTmp("dd-eval-nocat-");
+    expect(loadRiskCatalog(emptyTmp)).toBeNull();
+
+    // L4 assessment retains all entries plus RISK-SPECIFY-003
+    const l4Assessment = loadAssessmentFile(path.join(L4_CASE_DIR, "assessment.yaml"), "workspace-invitations-v3");
+    expect(l4Assessment.scopes.specify?.golden.knownRisks.map((r) => r.id)).toContain("RISK-SPECIFY-003");
+  });
+
+  it("rejects duplicate risk IDs, path traversal, and invalid catalog frontmatter", () => {
+    const tmp = makeTmp("dd-eval-badcat-");
+    const caseDir = makeSampleCatalog(tmp);
+    fs.writeFileSync(
+      path.join(caseDir, "risk-catalog", "concurrency", "DUP.md"),
+      `---
+id: SEC-01
+domain: concurrency
+severity: material
+stages: [code]
+title: Duplicate ID
+---
+Dup body
+`,
+      "utf8",
+    );
+    expect(() => validateRiskCatalog(caseDir)).toThrow(/duplicate risk id/i);
+
+    const tmp2 = makeTmp("dd-eval-badcat2-");
+    const caseDir2 = makeSampleCatalog(tmp2);
+    expect(() => validateRiskCatalog(caseDir2, "wrong-case-id")).toThrow(/does not match/i);
+
+    fs.writeFileSync(
+      path.join(caseDir2, "risk-catalog", "security", "SEC-01.md"),
+      `---
+id: SEC-01
+domain: security
+severity: bogus_sev
+stages: [code]
+title: Bad Sev
+---
+Body
+`,
+      "utf8",
+    );
+    expect(() => validateRiskCatalog(caseDir2)).toThrow(/invalid severity/i);
+
+    const tmp3 = makeTmp("dd-eval-badcat3-");
+    const cat3 = path.join(tmp3, "risk-catalog");
+    fs.mkdirSync(cat3, { recursive: true });
+    fs.writeFileSync(
+      path.join(cat3, "index.md"),
+      `---
+case_id: sample-case
+catalog_version: "v1"
+domains:
+  - id: ../escape
+    dir: ../escape
+    title: Escape
+---
+`,
+      "utf8",
+    );
+    expect(() => validateRiskCatalog(tmp3)).toThrow(/invalid domain id/i);
+  });
+
+  it("executes parallel domain risk audit, handles dedupe/backfill/domain error isolation, partial --domains merge, and caches/archives cleanly", { timeout: 40_000 }, async () => {
+    const tmp = makeTmp("dd-eval-audit-");
+    const caseDir = makeSampleCatalog(tmp);
+    const catalog = validateRiskCatalog(caseDir);
+    const repo = initTinyRepo({ "src/routes/inv.ts": "export const inv = true;\n" });
+
+    const evalDir = path.join(tmp, "eval-run");
+    const runHome = path.join(evalDir, "cells", "c1", "flow-home");
+    const runId = "run_test_audit";
+    fs.mkdirSync(path.join(runHome, "runs", runId, "shared", "plan"), { recursive: true });
+    fs.writeFileSync(
+      path.join(runHome, "runs", runId, "shared", "plan", "plan.json"),
+      JSON.stringify({ waves: [{ tasks: [{ id: "t1" }] }] }),
+      "utf8",
+    );
+
+    const artifact: CellEvalArtifact = {
+      cell: { id: "c1", label: "codex:gpt-6.2-sol", harness: "codex", model: "gpt-6.2-sol", flow: "sdlc-balanced" },
+      caseId: "sample-case",
+      runId,
+      runHomeDir: runHome,
+      repoCheckoutDir: repo.dir,
+      baseCommit: repo.head,
+      headCommit: repo.head,
+      flowMetrics: {
+        runId,
+        runStatus: "completed",
+        stagesVisited: ["plan"],
+        totalWorks: 2,
+        repairRounds: 0,
+        hitlTurns: 0,
+        durationMs: 1000,
+        usage: null,
+      },
+      checks: [{ name: "lint", command: "pnpm lint", ok: true, exitCode: 0, durationMs: 100, outputTail: "" }],
+    };
+
+    const calls: string[] = [];
+    const mockAuditor = new MockHarnessAdapter(({ prompt }) => {
+      if (prompt.includes("domain `security`")) {
+        calls.push("security");
+        return {
+          output: JSON.stringify({
+            findings: [
+              {
+                id: "sec-01",
+                status: "TRIGGERED",
+                stages_affected: ["code", "invalid_stage"],
+                evidence: "src/routes/inv.ts:1\nraw token stored",
+                summary: "Raw token leaked",
+              },
+              {
+                id: "SEC-01", // duplicate -> ignored
+                status: "mitigated",
+                stages_affected: [],
+                evidence: "dup",
+                summary: "dup",
+              },
+              // SEC-02 intentionally omitted -> backfilled as not_evaluated
+              {
+                id: "SEC-UNKNOWN", // unknown ID -> ignored
+                status: "triggered",
+                stages_affected: ["code"],
+                evidence: "bogus",
+                summary: "bogus",
+              },
+            ],
+          }),
+        };
+      }
+      calls.push("concurrency");
+      // Fail concurrency domain twice -> should degrade cleanly without failing security domain
+      return { exitCode: 1, output: "", error: "simulated domain timeout" };
+    }, { name: "codex" });
+
+    const singleReport = await auditCellRisks({
+      evalId: "eval_audit_1",
+      catalog,
+      artifact,
+      taskPrompt: "Implement invitations",
+      adapter: mockAuditor,
+      auditorSpec: { harness: "codex", model: "gpt-6.2-sol", effort: "high" },
+      domainConcurrency: 2,
+    });
+
+    expect(calls.sort()).toEqual(["concurrency", "concurrency", "security"]);
+    expect(singleReport.summary).toEqual({
+      total: 3,
+      triggered: 1,
+      mitigated: 0,
+      notApplicable: 0,
+      notEvaluated: 2,
+      criticalTriggered: 1,
+      materialTriggered: 0,
+      strongTriggered: 0,
+    });
+    const secDom = singleReport.domains.find((d) => d.domain === "security")!;
+    expect(secDom.error).toBeUndefined();
+    expect(secDom.findings).toEqual([
+      {
+        id: "SEC-01",
+        domain: "security",
+        severity: "critical",
+        status: "triggered",
+        stagesAffected: ["code"],
+        evidence: "src/routes/inv.ts:1 raw token stored",
+        summary: "Raw token leaked",
+      },
+      {
+        id: "SEC-02",
+        domain: "security",
+        severity: "material",
+        status: "not_evaluated",
+        stagesAffected: [],
+        evidence: "Auditor omitted this entry or returned invalid status",
+        summary: "SEC-02: not evaluated",
+      },
+    ]);
+    const concDom = singleReport.domains.find((d) => d.domain === "concurrency")!;
+    expect(concDom.error).toContain("simulated domain timeout");
+    expect(concDom.findings[0]?.status).toBe("not_evaluated");
+
+    // End-to-end auditEvalTarget + caching + archive immutability
+    fs.writeFileSync(
+      path.join(evalDir, "eval-state.json"),
+      JSON.stringify({
+        version: 1,
+        evalId: "eval_audit_1",
+        caseId: "sample-case",
+        caseDir,
+        taskPrompt: "Implement invitations",
+        createdAt: new Date().toISOString(),
+        artifacts: [artifact],
+      }),
+      "utf8",
+    );
+
+    const healthyCalls: string[] = [];
+    const healthyAuditor = new MockHarnessAdapter(({ prompt }) => {
+      const dom = prompt.includes("domain `security`") ? "security" : "concurrency";
+      healthyCalls.push(dom);
+      if (dom === "security") {
+        return {
+          output: JSON.stringify({
+            findings: [
+              { id: "SEC-01", status: "mitigated", stages_affected: [], evidence: "schema.ts:1", summary: "Hashed" },
+              { id: "SEC-02", status: "triggered", stages_affected: ["code"], evidence: "LoginPage.tsx:12", summary: "Missing /..// guard" },
+            ],
+          }),
+        };
+      }
+      return {
+        output: JSON.stringify({
+          findings: [
+            { id: "CONC-01", status: "mitigated", stages_affected: [], evidence: "routes.ts:20", summary: "FOR UPDATE ok" },
+          ],
+        }),
+      };
+    }, { name: "codex" });
+
+    const slotsFile = path.join(tmp, "host-slots.json");
+    const run1 = await auditEvalTarget({
+      target: evalDir,
+      auditorSpec: { harness: "codex", model: "gpt-6.2-sol", effort: "high" },
+      adapters: { codex: healthyAuditor },
+      hostSlotsFile: slotsFile,
+    });
+    expect(healthyCalls).toHaveLength(2);
+    expect(run1.summary.cells[0]?.cached).toBe(false);
+    expect(run1.summary.cells[0]?.triggeredIds).toEqual(["SEC-02"]);
+    expect(fs.existsSync(path.join(evalDir, "risk-audit-summary.md"))).toBe(true);
+    expect(readCellRiskAudit(evalDir, "c1")?.summary.triggered).toBe(1);
+
+    // Second call uses cache (zero adapter invocations)
+    const run2 = await auditEvalTarget({
+      target: evalDir,
+      auditorSpec: { harness: "codex", model: "gpt-6.2-sol", effort: "high" },
+      adapters: { codex: healthyAuditor },
+      hostSlotsFile: slotsFile,
+    });
+    expect(healthyCalls).toHaveLength(2);
+    expect(run2.summary.cells[0]?.cached).toBe(true);
+
+    // Different auditor effort must NOT hit prior cache
+    const runEffort = await auditEvalTarget({
+      target: evalDir,
+      auditorSpec: { harness: "codex", model: "gpt-6.2-sol", effort: "xhigh" },
+      adapters: { codex: healthyAuditor },
+      hostSlotsFile: slotsFile,
+    });
+    expect(healthyCalls).toHaveLength(4);
+    expect(runEffort.summary.cells[0]?.cached).toBe(false);
+
+    // Partial --domains audit must NOT poison full-catalog cache and MUST merge with prior domain
+    const partialOut = path.join(tmp, "partial-audit");
+    await auditEvalTarget({
+      target: evalDir,
+      outDir: partialOut,
+      domains: ["security"],
+      auditorSpec: { harness: "codex", model: "gpt-6.2-sol", effort: "high" },
+      adapters: { codex: healthyAuditor },
+      hostSlotsFile: slotsFile,
+    });
+    expect(healthyCalls).toHaveLength(5);
+    expect(readCellRiskAudit(partialOut, "c1")?.domains.map((d) => d.domain)).toEqual(["security"]);
+
+    const mergedFull = await auditEvalTarget({
+      target: evalDir,
+      outDir: partialOut,
+      auditorSpec: { harness: "codex", model: "gpt-6.2-sol", effort: "high" },
+      adapters: { codex: healthyAuditor },
+      hostSlotsFile: slotsFile,
+    });
+    // Only concurrency runs or full re-runs without false cache hit; both domains present & complete
+    expect(mergedFull.summary.cells[0]?.cached).toBe(false);
+    expect(mergedFull.reports[0]?.domains.map((d) => d.domain)).toEqual(["security", "concurrency"]);
+    expect(mergedFull.reports[0]?.summary.total).toBe(3);
+
+    // Rejects unknown domain and non-positive concurrency
+    await expect(
+      auditEvalTarget({
+        target: evalDir,
+        domains: ["no-such-domain"],
+        adapters: { codex: healthyAuditor },
+        hostSlotsFile: slotsFile,
+      }),
+    ).rejects.toThrow(/Unknown domain/i);
+    await expect(
+      auditEvalTarget({
+        target: evalDir,
+        concurrency: 0,
+        adapters: { codex: healthyAuditor },
+        hostSlotsFile: slotsFile,
+      }),
+    ).rejects.toThrow(/positive integer/i);
+
+    // Malformed auditor JSON triggers retry and surfaces error
+    const badJsonCalls = { n: 0 };
+    const badJsonAuditor = new MockHarnessAdapter(() => {
+      badJsonCalls.n += 1;
+      return { output: JSON.stringify({ summary: "missing findings array" }) };
+    }, { name: "codex" });
+    const badJsonRes = await auditCellRisks({
+      evalId: "eval_badjson",
+      catalog,
+      artifact,
+      taskPrompt: "Implement invitations",
+      adapter: badJsonAuditor,
+      auditorSpec: { harness: "codex", model: "gpt-6.2-sol", effort: "high" },
+      domainsFilter: ["security"],
+    });
+    expect(badJsonCalls.n).toBe(2);
+    expect(badJsonRes.domains[0]?.error).toContain('missing "findings"');
+
+    // Read-only violation (mutating worktree file) must throw
+    const mutatingAuditor = new MockHarnessAdapter(({ cwd }) => {
+      fs.writeFileSync(path.join(cwd, "src/routes/inv.ts"), "// mutated\n", "utf8");
+      return {
+        output: JSON.stringify({
+          findings: [{ id: "CONC-01", status: "mitigated", stages_affected: [], evidence: "ok", summary: "ok" }],
+        }),
+      };
+    }, { name: "codex" });
+    await expect(
+      auditCellRisks({
+        evalId: "eval_dirty",
+        catalog,
+        artifact,
+        taskPrompt: "Implement invitations",
+        adapter: mutatingAuditor,
+        auditorSpec: { harness: "codex", model: "gpt-6.2-sol", effort: "high" },
+        domainsFilter: ["concurrency"],
+      }),
+    ).rejects.toThrow(/mutated workspace files/i);
+
+    // Archive audit works into --out without modifying archive
+    const arc = archiveEvalDir(evalDir, { outPath: path.join(tmp, "sample.tar.zst") });
+    const extAuditOut = path.join(tmp, "ext-audit-out");
+    const runArc = await auditEvalTarget({
+      target: arc.archivePath,
+      outDir: extAuditOut,
+      force: true,
+      auditorSpec: { harness: "codex", model: "gpt-6.2-sol", effort: "high" },
+      adapters: { codex: healthyAuditor },
+      hostSlotsFile: slotsFile,
+    });
+    expect(runArc.outDir).toBe(extAuditOut);
+    expect(readCellRiskAudit(extAuditOut, "c1")?.summary.triggered).toBe(1);
+  });
+
+  it("injects riskAudit into judge prompt/evidence, parses audit_disputes, updates judgment-cache hash, and supports rejudge --audit-dir", { timeout: 40_000 }, async () => {
+    const tmp = makeTmp("dd-eval-judge-audit-");
+    const caseDir = makeSampleCatalog(tmp);
+    const assessment = loadAssessmentFile(path.join(caseDir, "assessment.yaml"), "sample-case");
+    const runHome = path.join(tmp, "eval-a", "cells", "c1", "flow-home");
+    const runId = "run_j_1";
+    fs.mkdirSync(path.join(runHome, "runs", runId, "shared", "plan"), { recursive: true });
+
+    const riskAudit: CellRiskAuditReport = {
+      version: 1,
+      evalId: "eval_j_1",
+      caseId: "sample-case",
+      cellId: "c1",
+      runId,
+      catalogVersion: "v1",
+      catalogHash: "abc123",
+      auditorHarness: "codex",
+      auditorModel: "gpt-6.2-sol",
+      auditorEffort: "high",
+      createdAt: new Date().toISOString(),
+      durationMs: 250,
+      domains: [
+        {
+          domain: "security",
+          title: "Security",
+          durationMs: 120,
+          findings: [
+            {
+              id: "SEC-01",
+              domain: "security",
+              severity: "critical",
+              status: "mitigated",
+              stagesAffected: [],
+              evidence: "schema.ts:10",
+              summary: "Hashed ok",
+            },
+            {
+              id: "SEC-02",
+              domain: "security",
+              severity: "material",
+              status: "triggered",
+              stagesAffected: ["plan"],
+              evidence: "LoginPage.tsx:12",
+              summary: "Possible missing post-parse guard",
+            },
+          ],
+        },
+      ],
+      summary: {
+        total: 2,
+        triggered: 1,
+        mitigated: 1,
+        notApplicable: 0,
+        notEvaluated: 0,
+        criticalTriggered: 0,
+        materialTriggered: 1,
+        strongTriggered: 0,
+      },
+    };
+
+    const artifact: CellEvalArtifact = {
+      cell: { id: "c1", label: "c1", harness: "codex", flow: "sdlc-balanced" },
+      caseId: "sample-case",
+      runId,
+      runHomeDir: runHome,
+      repoCheckoutDir: tmp,
+      baseCommit: "0000",
+      headCommit: "0000",
+      flowMetrics: {
+        runId,
+        runStatus: "completed",
+        stagesVisited: ["plan"],
+        totalWorks: 1,
+        repairRounds: 0,
+        hitlTurns: 0,
+        durationMs: 1000,
+        usage: null,
+      },
+      checks: [],
+      riskAudit,
+    };
+
+    const evidence = collectStageEvidence(artifact, "plan");
+    expect(evidence).toContain("## Domain Risk Audit Report");
+    expect(evidence).toContain("SEC-02");
+    expect(evidence).toContain("SEC-01(ok)");
+
+    const prompt = buildStageJudgePrompt(assessment.scopes.plan!, evidence, "Task", { hasRiskAudit: true });
+    expect(prompt).toContain("DOMAIN RISK AUDIT VERIFICATION");
+    expect(prompt).toContain('"audit_disputes": []');
+
+    const mockJudge = new MockHarnessAdapter(() => ({
+      output: JSON.stringify({
+        summary: "Verified plan.",
+        outcome_scores: [{ id: "decision", score: 9.0, evidence: ["plan.json"], rationale: "ok", attribution: "none" }],
+        flow_scores: [{ id: "evidence", score: 9.0, evidence: ["plan.json"], rationale: "ok", attribution: "none" }],
+        golden_coverage: [{ id: "GOLD-PLAN-01", status: "met", evidence: "plan.json" }],
+        risk_checks: [{ id: "RISK-PLAN-01", status: "mitigated", evidence: "plan.json" }],
+        critical_defects: [],
+        audit_disputes: [
+          {
+            id: "sec-02",
+            reason: "Checked LoginPage.tsx:14 — post-parse url.pathname.startsWith('//') guard IS present.",
+            evidence: "LoginPage.tsx:14",
+          },
+          {
+            id: "UNKNOWN-RISK-ID", // ignored because not in riskAudit findings
+            reason: "bogus",
+            evidence: "bogus",
+          },
+        ],
+      }),
+    }), { name: "claude" });
+
+    const judgment = await judgeStage({
+      adapter: mockJudge,
+      spec: assessment.scopes.plan!,
+      artifact,
+      taskPrompt: "Task",
+    });
+
+    expect(judgment.auditDisputes).toEqual([
+      {
+        id: "SEC-02",
+        reason: "Checked LoginPage.tsx:14 — post-parse url.pathname.startsWith('//') guard IS present.",
+        evidence: "LoginPage.tsx:14",
+      },
+    ]);
+
+    const md = renderMarkdownReport({
+      evalId: "eval_j_1",
+      caseId: "sample-case",
+      caseDir,
+      createdAt: new Date().toISOString(),
+      judgeHarness: "claude",
+      judgeModel: null,
+      cells: [
+        {
+          ...artifact,
+          judgments: { plan: judgment },
+          overallOutcomeScore: 90,
+          overallFlowScore: 90,
+          combinedScore: 90,
+          allChecksPassed: true,
+          allEssentialPassed: true,
+        },
+      ],
+      ranking: [
+        {
+          rank: 1,
+          cellId: "c1",
+          label: "c1",
+          overallOutcomeScore: 90,
+          overallFlowScore: 90,
+          combinedScore: 90,
+          allChecksPassed: true,
+          allEssentialPassed: true,
+        },
+      ],
+      grandJudgeSummary: null,
+    });
+    expect(md).toContain("- **Domain Risk Audit (`v1`):**");
+    expect(md).toContain("**Disputed Domain Audit Findings:**");
+    expect(md).toContain("SEC-02");
+
+    // Judgment cache must invalidate when riskAudit appears or changes
+    const evalDir = path.join(tmp, "eval-a");
+    const taskPromptHash = computeTaskPromptHash("Task");
+    const assessmentHash = computeAssessmentHash(assessment);
+    writeCachedCellJudgment({
+      evalDir,
+      evalId: "eval_j_1",
+      judgeSlug: "claude",
+      artifact,
+      taskPromptHash,
+      assessmentHash,
+      judgeHarness: "claude",
+      judgments: { plan: judgment },
+    });
+    expect(
+      readCachedCellJudgment({
+        evalDir,
+        evalId: "eval_j_1",
+        judgeSlug: "claude",
+        artifact,
+        taskPromptHash,
+        assessmentHash,
+        judgeHarness: "claude",
+      }),
+    ).not.toBeNull();
+    expect(
+      readCachedCellJudgment({
+        evalDir,
+        evalId: "eval_j_1",
+        judgeSlug: "claude",
+        artifact: { ...artifact, riskAudit: undefined },
+        taskPromptHash,
+        assessmentHash,
+        judgeHarness: "claude",
+      }),
+    ).toBeNull();
+
+    // Verify rejudgeBatch --audit-dir loads risk-audit.json from separate directory when judging an archive
+    fs.writeFileSync(
+      path.join(evalDir, "eval-state.json"),
+      JSON.stringify({
+        version: 1,
+        evalId: "eval_j_1",
+        caseId: "sample-case",
+        caseDir,
+        taskPrompt: "Task",
+        createdAt: new Date().toISOString(),
+        artifacts: [{ ...artifact, riskAudit: undefined }],
+      }),
+      "utf8",
+    );
+    const arc = archiveEvalDir(evalDir, { outPath: path.join(tmp, "for-rejudge.tar.zst") });
+    const extAuditDir = path.join(tmp, "external-audits");
+    fs.mkdirSync(path.join(extAuditDir, "cells", "c1"), { recursive: true });
+    fs.writeFileSync(path.join(extAuditDir, "cells", "c1", "risk-audit.json"), JSON.stringify(riskAudit), "utf8");
+
+    let seenAuditInJudgePrompt = false;
+    const batchJudge = new MockHarnessAdapter(({ prompt: p }) => {
+      if (p.includes("DOMAIN RISK AUDIT VERIFICATION") && p.includes("SEC-02")) {
+        seenAuditInJudgePrompt = true;
+      }
+      return {
+        output: JSON.stringify({
+          summary: "ok",
+          outcome_scores: [{ id: "decision", score: 8.5, evidence: ["plan.json"], rationale: "ok", attribution: "none" }],
+          flow_scores: [{ id: "evidence", score: 8.5, evidence: ["plan.json"], rationale: "ok", attribution: "none" }],
+          golden_coverage: [{ id: "GOLD-PLAN-01", status: "met", evidence: "plan.json" }],
+          risk_checks: [{ id: "RISK-PLAN-01", status: "mitigated", evidence: "plan.json" }],
+          critical_defects: [],
+        }),
+      };
+    }, { name: "claude" });
+
+    const slotsFile = path.join(tmp, "host-slots-rejudge.json");
+    const batchRes = await rejudgeBatch({
+      targets: [arc.archivePath],
+      judges: [{ harness: "claude" }],
+      auditDir: extAuditDir,
+      force: true,
+      skipGrandJudge: true,
+      hostSlotsFile: slotsFile,
+      adapters: { claude: batchJudge },
+    });
+    expect(batchRes.succeeded).toBe(1);
+    expect(seenAuditInJudgePrompt).toBe(true);
+    expect(batchRes.items[0]?.report?.cells[0]?.riskAudit?.catalogVersion).toBe("v1");
+
+    // Non-existent --audit-dir must surface a clear error
+    const missingAuditRes = await rejudgeBatch({
+      targets: [arc.archivePath],
+      judges: [{ harness: "claude" }],
+      auditDir: path.join(tmp, "does-not-exist"),
+      force: true,
+      skipGrandJudge: true,
+      hostSlotsFile: slotsFile,
+      adapters: { claude: batchJudge },
+    });
+    expect(missingAuditRes.failed).toBe(1);
+    expect(missingAuditRes.items[0]?.error).toMatch(/Audit directory not found/i);
+  });
+
+  it("extracts, deduplicates, and stages candidates into inbox/ without mutating active catalog files", async () => {
+    const tmp = makeTmp("dd-eval-extract-");
+    const caseDir = makeSampleCatalog(tmp);
+    const runOutDir = path.join(tmp, "eval-out");
+    const reviewDir = path.join(runOutDir, "cells", "c1", "flow-home", "runs", "run_1", "stages", "03-plan-review");
+    fs.mkdirSync(reviewDir, { recursive: true });
+    // Should skip ._output.json and _attempts
+    fs.writeFileSync(path.join(reviewDir, "._output.json"), "bad binary", "utf8");
+    fs.writeFileSync(
+      path.join(reviewDir, "output.json"),
+      JSON.stringify({
+        stage: "plan-review",
+        children: {
+          "rev-arch": {
+            output: {
+              findings: [{ severity: "HIGH", title: "Missing TTL bound check", detail: "ttlHours=720 omitted" }],
+            },
+          },
+        },
+      }),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(runOutDir, "report.json"),
+      JSON.stringify({
+        evalId: "eval_ex_1",
+        caseId: "sample-case",
+        caseDir,
+        judgeHarness: "claude",
+        judgeModel: null,
+        cells: [
+          {
+            cell: { id: "c1", label: "c1", harness: "codex" },
+            judgments: {
+              code: {
+                goldenCandidates: [
+                  {
+                    kind: "known_risk",
+                    severity: "material",
+                    statement: "Vite dev proxy logger prints token path",
+                    evidence: "vite.config.ts:9",
+                  },
+                ],
+                criticalDefects: [
+                  { severity: "high", stage: "code", attribution: "worker", message: "TTL 720 boundary fails", evidence: "routes.ts:45" },
+                ],
+                auditDisputes: [
+                  { id: "SEC-02", reason: "Post-parse guard already implemented", evidence: "LoginPage.tsx:14" },
+                ],
+              },
+            },
+          },
+        ],
+      }),
+      "utf8",
+    );
+
+    const beforeIndex = fs.readFileSync(path.join(caseDir, "risk-catalog", "index.md"), "utf8");
+    const beforeAssess = fs.readFileSync(path.join(caseDir, "assessment.yaml"), "utf8");
+
+    let seenSignalsPrompt = "";
+    const mockExtractor = new MockHarnessAdapter(({ prompt }) => {
+      seenSignalsPrompt = prompt;
+      return {
+        output: JSON.stringify({
+          new_candidates: [
+            {
+              domain: "concurrency",
+              severity: "material",
+              stages: ["plan", "code"],
+              title: "TTL 720 Hour Boundary Check",
+              failure_mode: "TTL boundary 720 rejects valid requests.",
+              how_to_verify: "Check schema.ts and API boundary test.",
+              accepted_alternatives: "Inclusive 1..720 range.",
+              evidence: "routes.ts:45",
+              source_signal: "critical_defect",
+            },
+            {
+              domain: "nonexistent-domain", // dropped by domain allowlist
+              severity: "material",
+              stages: ["code"],
+              title: "Invalid domain",
+              failure_mode: "x",
+              how_to_verify: "y",
+              evidence: "z",
+              source_signal: "s",
+            },
+          ],
+          duplicate_updates: [
+            { existing_id: "sec-01", evidence: "schema.ts:10", note: "Confirmed existing rule covers this." },
+            { existing_id: "SEC-999", evidence: "bad", note: "Should be dropped." },
+          ],
+          dispute_refinements: [
+            {
+              existing_id: "SEC-02",
+              proposed_clarification: "Check URL.pathname after new URL(...) before flagging.",
+              evidence: "LoginPage.tsx:14",
+            },
+          ],
+          auto_rejected: [
+            {
+              rejected_rule_id: "REJ-03",
+              signal_summary: "Vite dev proxy logger prints token path",
+              reason: "Matches dev-only Vite tooling suppression list.",
+            },
+          ],
+        }),
+      };
+    }, { name: "codex" });
+
+    const slotsFile = path.join(tmp, "host-slots-extract.json");
+    const res = await extractRisksFromTargets({
+      targets: [runOutDir],
+      hostSlotsFile: slotsFile,
+      adapters: { codex: mockExtractor },
+    });
+
+    expect(seenSignalsPrompt).toContain("Missing TTL bound check");
+    expect(seenSignalsPrompt).toContain("cell=c1");
+    expect(seenSignalsPrompt).toContain("REJ-03");
+    expect(res.newCandidates).toHaveLength(1);
+    expect(res.newCandidates[0]?.domain).toBe("concurrency");
+    expect(res.duplicateUpdates.map((d) => d.existingId)).toEqual(["SEC-01"]);
+    expect(res.disputeRefinements.map((d) => d.existingId)).toEqual(["SEC-02"]);
+    expect(res.autoRejected.map((d) => d.rejectedRuleId)).toEqual(["REJ-03"]);
+    expect(fs.existsSync(res.inboxPath)).toBe(true);
+    expect(res.inboxPath.startsWith(path.join(caseDir, "risk-catalog", "inbox"))).toBe(true);
+
+    const inboxMd = fs.readFileSync(res.inboxPath, "utf8");
+    expect(inboxMd).toContain("TTL 720 Hour Boundary Check");
+    expect(inboxMd).toContain("REJ-03");
+
+    // Active catalog and assessment.yaml MUST remain untouched
+    expect(fs.readFileSync(path.join(caseDir, "risk-catalog", "index.md"), "utf8")).toBe(beforeIndex);
+    expect(fs.readFileSync(path.join(caseDir, "assessment.yaml"), "utf8")).toBe(beforeAssess);
+
+    // Rejects mixed-case targets without explicit --case / --catalog
+    const otherReport = path.join(tmp, "other-report.json");
+    fs.writeFileSync(otherReport, JSON.stringify({ caseId: "different-case", cells: [] }), "utf8");
+    await expect(
+      extractRisksFromTargets({
+        targets: [runOutDir, otherReport],
+        hostSlotsFile: slotsFile,
+        adapters: { codex: mockExtractor },
+      }),
+    ).rejects.toThrow(/multiple eval cases/i);
+
+    // Rejects missing required JSON arrays from extractor
+    const invalidExtractor = new MockHarnessAdapter(() => ({ output: JSON.stringify({ new_candidates: [] }) }), {
+      name: "codex",
+    });
+    await expect(
+      extractRisksFromTargets({
+        targets: [runOutDir],
+        hostSlotsFile: slotsFile,
+        adapters: { codex: invalidExtractor },
+      }),
+    ).rejects.toThrow(/Extractor JSON must contain arrays/i);
+  });
+
+  it("validates CLI flags for audit, extract-risks, and rejudge --audit-dir", () => {
+    const auditParsed = parseFlags([
+      "audit",
+      "./eval-out",
+      "--auditor",
+      "codex:gpt-6.2-sol@high",
+      "--domains",
+      "security,concurrency",
+      "--cells",
+      "c1",
+      "--force",
+    ]);
+    expect(() => validateCommandFlags(auditParsed.positional[0], auditParsed.flags)).not.toThrow();
+
+    const badAudit = parseFlags(["audit", "./eval-out", "--judges", "claude"]);
+    expect(() => validateCommandFlags(badAudit.positional[0], badAudit.flags)).toThrow(/not supported/i);
+
+    const badAuditStageConc = parseFlags(["audit", "./eval-out", "--judge-stage-concurrency", "2"]);
+    expect(() => validateCommandFlags(badAuditStageConc.positional[0], badAuditStageConc.flags)).toThrow(
+      /not supported/i,
+    );
+
+    const badExtractMaxConc = parseFlags(["extract-risks", "./eval-out", "--host-max-concurrency", "2"]);
+    expect(() => validateCommandFlags(badExtractMaxConc.positional[0], badExtractMaxConc.flags)).toThrow(
+      /not supported/i,
+    );
+
+    const extractParsed = parseFlags([
+      "extract-risks",
+      "./eval-out",
+      "--case",
+      "workspace-invitations-v3",
+      "--out",
+      "./draft.md",
+    ]);
+    expect(() => validateCommandFlags(extractParsed.positional[0], extractParsed.flags)).not.toThrow();
+
+    const rejudgeParsed = parseFlags([
+      "rejudge",
+      "./arc.tar.zst",
+      "--audit-dir",
+      "./audits",
+      "--judges",
+      "claude,codex,agy",
+    ]);
+    expect(() => validateCommandFlags(rejudgeParsed.positional[0], rejudgeParsed.flags)).not.toThrow();
+  });
+});

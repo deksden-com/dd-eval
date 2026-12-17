@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { EffortLevel } from "@deksden-com/dd-harness";
 import { atomicWriteJsonFile } from "./fs-utils.js";
-import type { AssessmentSpec, CellEvalArtifact, StageJudgment } from "./types.js";
+import type { AssessmentSpec, CellEvalArtifact, CellRiskAuditReport, StageJudgment } from "./types.js";
 
 export interface CachedCellJudgment {
   version: 1;
@@ -17,6 +17,7 @@ export interface CachedCellJudgment {
   stagesVisited: string[];
   taskPromptHash: string;
   assessmentHash: string;
+  riskAuditHash?: string | null;
   judgeHarness: string;
   judgeModel: string | null;
   judgeEffort: EffortLevel | null;
@@ -48,6 +49,14 @@ export function computeAssessmentHash(assessment: AssessmentSpec): string {
 
 export function computeTaskPromptHash(taskPrompt: string): string {
   return crypto.createHash("sha256").update(taskPrompt).digest("hex");
+}
+
+export function computeRiskAuditHash(riskAudit?: CellRiskAuditReport): string | null {
+  if (!riskAudit) return null;
+  return crypto
+    .createHash("sha256")
+    .update(JSON.stringify(stableCanonicalize(riskAudit)))
+    .digest("hex");
 }
 
 function buildChecksSignature(artifact: CellEvalArtifact): string[] {
@@ -109,6 +118,7 @@ export function readCachedCellJudgment(params: {
     }
     if (cached.taskPromptHash !== params.taskPromptHash) return null;
     if (cached.assessmentHash !== params.assessmentHash) return null;
+    if ((cached.riskAuditHash ?? null) !== computeRiskAuditHash(params.artifact.riskAudit)) return null;
     if (cached.judgeHarness !== params.judgeHarness) return null;
     if ((cached.judgeModel ?? null) !== (params.judgeModel ?? null)) return null;
     if ((cached.judgeEffort ?? null) !== (params.judgeEffort ?? null)) return null;
@@ -148,6 +158,7 @@ export function writeCachedCellJudgment(params: {
     stagesVisited: [...params.artifact.flowMetrics.stagesVisited],
     taskPromptHash: params.taskPromptHash,
     assessmentHash: params.assessmentHash,
+    riskAuditHash: computeRiskAuditHash(params.artifact.riskAudit),
     judgeHarness: params.judgeHarness,
     judgeModel: params.judgeModel ?? null,
     judgeEffort: params.judgeEffort ?? null,

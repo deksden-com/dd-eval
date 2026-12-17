@@ -72,6 +72,12 @@ export function renderMarkdownReport(report: MatrixEvalReport): string {
       `- **Stages Visited:** ${c.flowMetrics.stagesVisited.join(" -> ") || "(none)"}`,
       `- **Works:** ${c.flowMetrics.totalWorks} | **Repairs:** ${c.flowMetrics.repairRounds} | **HITL:** ${c.flowMetrics.hitlTurns}`,
     );
+    if (c.riskAudit) {
+      const s = c.riskAudit.summary;
+      lines.push(
+        `- **Domain Risk Audit (\`${c.riskAudit.catalogVersion}\`):** triggered=${s.triggered} (critical=${s.criticalTriggered}, material=${s.materialTriggered}, strong=${s.strongTriggered}), mitigated=${s.mitigated}, n/a=${s.notApplicable}, not_evaluated=${s.notEvaluated}`,
+      );
+    }
 
     if (c.checks.length > 0) {
       lines.push("- **Objective Checks:**");
@@ -114,6 +120,16 @@ export function renderMarkdownReport(report: MatrixEvalReport): string {
           const safeId = r.id.replace(/[\r\n`]+/g, " ").trim();
           const safeEv = r.evidence.replace(/[\r\n]+/g, " ").trim();
           lines.push(`- \`${safeId}\` [${r.status.toUpperCase()}]: ${safeEv}`);
+        }
+      }
+
+      if (j.auditDisputes && j.auditDisputes.length > 0) {
+        lines.push("", "**Disputed Domain Audit Findings:**");
+        for (const ad of j.auditDisputes) {
+          const safeId = ad.id.replace(/[\r\n`]+/g, " ").trim();
+          const safeReason = ad.reason.replace(/[\r\n]+/g, " ").trim();
+          const safeEv = ad.evidence.replace(/[\r\n`]+/g, " ").trim();
+          lines.push(`- \`${safeId}\`: ${safeReason} *(evidence: \`${safeEv}\`)*`);
         }
       }
 

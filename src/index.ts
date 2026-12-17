@@ -9,3 +9,6 @@ export * from "./events.js";
 export * from "./file-lock.js";
 export * from "./host-slots.js";
 export * from "./job.js";
+export * from "./risk-catalog.js";
+export * from "./risk-audit.js";
+export * from "./extract-risks.js";

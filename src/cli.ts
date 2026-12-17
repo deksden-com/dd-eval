@@ -40,6 +40,8 @@ import {
   runMatrixEval,
   type SavedEvalState,
 } from "./matrix-runner.js";
+import { extractRisksFromTargets, renderExtractRisksInboxMarkdown } from "./extract-risks.js";
+import { auditEvalTarget, DEFAULT_AUDITOR_SPEC, renderRiskAuditSummaryMarkdown } from "./risk-audit.js";
 import { renderExecutionSummaryMarkdown, renderMarkdownReport } from "./report.js";
 import type { EvalCase, JudgeMode, MatrixEvalReport } from "./types.js";
 
@@ -82,14 +84,23 @@ const VALUE_FLAGS = new Set([
   "benchmarks-file",
   "profiles",
   "targets-dir",
+  "auditor",
+  "audit-dir",
+  "catalog",
+  "case",
+  "domains",
 ]);
 
-const SHARED_HOST_FLAGS = [
+const AUDIT_HOST_FLAGS = [
   "provider-concurrency",
-  "judge-stage-concurrency",
   "host-max-concurrency",
   "host-wait-timeout",
   "no-wait-host",
+];
+
+const SHARED_HOST_FLAGS = [
+  ...AUDIT_HOST_FLAGS,
+  "judge-stage-concurrency",
 ];
 
 const ALLOWED_FLAGS_BY_CMD: Record<string, Set<string>> = {
@@ -142,6 +153,7 @@ const ALLOWED_FLAGS_BY_CMD: Record<string, Set<string>> = {
     "targets-dir",
     "out",
     "assessment",
+    "audit-dir",
     "judge",
     "judges",
     "effort",
@@ -153,6 +165,29 @@ const ALLOWED_FLAGS_BY_CMD: Record<string, Set<string>> = {
     "benchmarks-file",
     "skip-grand-judge",
     "detach",
+    "json",
+  ]),
+  audit: new Set([
+    "auditor",
+    "effort",
+    "out",
+    "catalog",
+    "domains",
+    "cells",
+    "concurrency",
+    ...AUDIT_HOST_FLAGS,
+    "force",
+    "json",
+  ]),
+  "extract-risks": new Set([
+    "case",
+    "catalog",
+    "auditor",
+    "effort",
+    "out",
+    "provider-concurrency",
+    "host-wait-timeout",
+    "no-wait-host",
     "json",
   ]),
   report: new Set([]),
@@ -401,7 +436,9 @@ function usage(): string {
     "  dd-eval resume <evalDir> [--profiles <file>] [--judge <spec> | --judges <spec1,spec2,...> | --no-judge] [--judge-mode <pipelined|after-all|none>] [--effort <low|medium|high|xhigh|max>] [--until <stage>] [--archive-dir <dir>] [--prune-repos] [--benchmarks-file <file>] [--library-dir <dir>] [--concurrency <n>] [--judge-concurrency <n>] [--provider-concurrency <n|p:n,...>] [--judge-stage-concurrency <n>] [--host-max-concurrency <n>] [--host-wait-timeout <ms>] [--no-wait-host] [--force] [--skip-grand-judge] [--detach] [--json]",
     "  dd-eval status <evalDir> [--json]",
     "  dd-eval archive <evalDir> [--out <file.tar.zst>] [--prune-repos] [--json]",
-    "  dd-eval rejudge <target1> [target2 ...] [--targets-dir <dir>] [--cells <id1,id2,...>] [--force] [--out <dir>] [--assessment <file>] [--judge <spec> | --judges <spec1,spec2,...>] [--effort <low|medium|high|xhigh|max>] [--concurrency <n>] [--provider-concurrency <n|p:n,...>] [--judge-stage-concurrency <n>] [--host-max-concurrency <n>] [--host-wait-timeout <ms>] [--no-wait-host] [--update-archive] [--benchmarks-file <file>] [--skip-grand-judge] [--detach] [--json]",
+    "  dd-eval rejudge <target1> [target2 ...] [--targets-dir <dir>] [--audit-dir <dir>] [--cells <id1,id2,...>] [--force] [--out <dir>] [--assessment <file>] [--judge <spec> | --judges <spec1,spec2,...>] [--effort <low|medium|high|xhigh|max>] [--concurrency <n>] [--provider-concurrency <n|p:n,...>] [--judge-stage-concurrency <n>] [--host-max-concurrency <n>] [--host-wait-timeout <ms>] [--no-wait-host] [--update-archive] [--benchmarks-file <file>] [--skip-grand-judge] [--detach] [--json]",
+    "  dd-eval audit <evalDir|archive.tar.zst> [--auditor <harness:model@effort>] [--effort <low|medium|high|xhigh|max>] [--catalog <dir>] [--domains <d1,d2>] [--cells <c1,c2>] [--out <dir>] [--concurrency <n>] [--provider-concurrency <n|p:n,...>] [--host-max-concurrency <n>] [--host-wait-timeout <ms>] [--no-wait-host] [--force] [--json]",
+    "  dd-eval extract-risks <target1> [target2 ...] [--case <caseId>] [--catalog <dir>] [--auditor <harness:model@effort>] [--effort <low|medium|high|xhigh|max>] [--out <file.md>] [--provider-concurrency <n|p:n,...>] [--host-wait-timeout <ms>] [--no-wait-host] [--json]",
     "  dd-eval report <evalDir|archive.tar.zst>",
   ].join("\n");
 }
@@ -936,6 +973,7 @@ async function main(): Promise<void> {
         targets,
         judges,
         assessmentPath: strFlag(flags, "assessment"),
+        auditDir: strFlag(flags, "audit-dir"),
         outDir: strFlag(flags, "out"),
         updateArchive,
         benchmarksFile: strFlag(flags, "benchmarks-file"),
@@ -976,6 +1014,92 @@ async function main(): Promise<void> {
       } else {
         console.log(renderMarkdownReport(only.report!));
       }
+    }
+    return;
+  }
+
+  if (cmd === "audit") {
+    const target = positional[1];
+    if (!target) {
+      throw new Error(
+        "Usage: dd-eval audit <evalDir|archive.tar.zst> [--auditor <spec>] [--effort <low|medium|high|xhigh|max>] [--catalog <dir>] [--domains <d1,d2>] [--cells <c1,c2>] [--out <dir>] [--concurrency <n>] [--force] [--json]",
+      );
+    }
+    const effort = parseEffortFlag(flags);
+    const rawAuditor = strFlag(flags, "auditor");
+    const auditorSpec = rawAuditor
+      ? parseJudgeSpec(rawAuditor, effort)
+      : (() => {
+          const def = parseJudgeSpec(DEFAULT_AUDITOR_SPEC);
+          return { ...def, effort: effort ?? def.effort };
+        })();
+    const parseDomainsFlag = (raw: string | undefined): string[] | undefined => {
+      if (raw === undefined) return undefined;
+      const items = raw.split(",").map((s) => s.trim()).filter(Boolean);
+      if (items.length === 0) throw new Error("Flag --domains requires at least one domain ID");
+      return items;
+    };
+    const domains = parseDomainsFlag(strFlag(flags, "domains"));
+    const cells = parseCellsFlag(strFlag(flags, "cells"));
+    const res = await auditEvalTarget({
+      target,
+      outDir: strFlag(flags, "out"),
+      catalogDir: strFlag(flags, "catalog"),
+      auditorSpec,
+      effort,
+      domains,
+      cells,
+      force: flags.force === true,
+      concurrency: parsePositiveIntFlag(strFlag(flags, "concurrency"), "concurrency"),
+      providerConcurrency: parseProviderConcurrencyFlag(strFlag(flags, "provider-concurrency")),
+      hostMaxConcurrency: parsePositiveIntFlag(strFlag(flags, "host-max-concurrency"), "host-max-concurrency"),
+      hostWaitTimeoutMs: parseNonNegativeIntFlag(strFlag(flags, "host-wait-timeout"), "host-wait-timeout"),
+      noWaitHost: flags["no-wait-host"] === true,
+    });
+    if (asJson) {
+      console.log(JSON.stringify(res.summary, null, 2));
+    } else {
+      console.log(renderRiskAuditSummaryMarkdown(res.summary));
+      console.log(`Saved domain risk audits to ${res.outDir}`);
+      console.log(`Pass into judging: dd-eval rejudge ${target} --audit-dir ${res.outDir} --judges claude,codex,agy`);
+    }
+    if (res.summary.cells.some((c) => c.errorCount > 0)) {
+      process.exitCode = 1;
+    }
+    return;
+  }
+
+  if (cmd === "extract-risks") {
+    const targets = positional.slice(1).filter((s) => s.trim().length > 0);
+    if (targets.length === 0) {
+      throw new Error(
+        "Usage: dd-eval extract-risks <target1> [target2 ...] [--case <caseId>] [--catalog <dir>] [--auditor <spec>] [--effort <low|medium|high|xhigh|max>] [--out <file.md>] [--json]",
+      );
+    }
+    const effort = parseEffortFlag(flags);
+    const rawAuditor = strFlag(flags, "auditor");
+    const auditorSpec = rawAuditor
+      ? parseJudgeSpec(rawAuditor, effort)
+      : (() => {
+          const def = parseJudgeSpec(DEFAULT_AUDITOR_SPEC);
+          return { ...def, effort: effort ?? def.effort };
+        })();
+    const res = await extractRisksFromTargets({
+      targets,
+      caseId: strFlag(flags, "case"),
+      catalogDir: strFlag(flags, "catalog"),
+      auditorSpec,
+      effort,
+      outPath: strFlag(flags, "out"),
+      providerConcurrency: parseProviderConcurrencyFlag(strFlag(flags, "provider-concurrency")),
+      hostWaitTimeoutMs: parseNonNegativeIntFlag(strFlag(flags, "host-wait-timeout"), "host-wait-timeout"),
+      noWaitHost: flags["no-wait-host"] === true,
+    });
+    if (asJson) {
+      console.log(JSON.stringify(res, null, 2));
+    } else {
+      console.log(renderExtractRisksInboxMarkdown(res));
+      console.log(`Wrote staging risk extraction report to ${res.inboxPath}`);
     }
     return;
   }

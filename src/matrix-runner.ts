@@ -33,6 +33,20 @@ import {
   readCachedCellJudgment,
   writeCachedCellJudgment,
 } from "./judgment-cache.js";
+import {
+  AsyncSemaphore,
+  assertJudgePreflightAuth,
+  formatJudgeSlug,
+  normalizeProviderConcurrency,
+  parseJudgeSpec,
+  parseJudgesSpec,
+  relocateCellArtifacts,
+  runWithHostAndProviderGates,
+  selectCellArtifacts,
+  validatePositiveInt,
+  type JudgeTargetSpec,
+} from "./eval-shared.js";
+import { readCellRiskAudit } from "./risk-audit.js";
 import { renderExecutionSummaryMarkdown, renderMarkdownReport } from "./report.js";
 import { extractFlowMetrics, rankCells, summarizeCellScores } from "./scoring.js";
 import type {
@@ -49,16 +63,13 @@ import type {
   StageJudgment,
 } from "./types.js";
 
-export interface JudgeTargetSpec {
-  harness: string;
-  model?: string;
-  effort?: EffortLevel;
-}
+export { formatJudgeSlug, parseJudgeSpec, parseJudgesSpec, type JudgeTargetSpec } from "./eval-shared.js";
 
 export interface BatchRejudgeOptions {
   targets: string[];
   judges: JudgeTargetSpec[];
   assessmentPath?: string;
+  auditDir?: string;
   outDir?: string;
   updateArchive?: boolean;
   benchmarksFile?: string;
@@ -175,6 +186,7 @@ export interface RejudgeOptions {
   evalDir: string;
   outDir?: string;
   assessmentPath?: string;
+  auditDir?: string;
   judgeHarness: string;
   judgeModel?: string;
   effort?: EffortLevel;
@@ -761,123 +773,7 @@ async function judgeStageWithRetry(params: {
   }
 }
 
-const EFFORT_LEVEL_SET = new Set<EffortLevel>(["low", "medium", "high", "xhigh", "max"]);
-
-export function parseJudgeSpec(raw: string, fallbackEffort?: EffortLevel): JudgeTargetSpec {
-  const trimmed = raw.trim();
-  if (!trimmed) {
-    throw new Error("Judge spec cannot be empty");
-  }
-  let base = trimmed;
-  let effort = fallbackEffort;
-  const atIdx = trimmed.lastIndexOf("@");
-  if (atIdx !== -1) {
-    base = trimmed.slice(0, atIdx).trim();
-    const effortRaw = trimmed.slice(atIdx + 1).trim();
-    if (!EFFORT_LEVEL_SET.has(effortRaw as EffortLevel)) {
-      throw new Error(`Invalid judge effort "${effortRaw}" in "${raw}": expected low | medium | high | xhigh | max`);
-    }
-    effort = effortRaw as EffortLevel;
-  }
-  const colonIdx = base.indexOf(":");
-  if (colonIdx === -1) {
-    if (!base) throw new Error(`Invalid judge spec "${raw}": missing harness`);
-    return { harness: base, ...(effort ? { effort } : {}) };
-  }
-  const harness = base.slice(0, colonIdx).trim();
-  const model = base.slice(colonIdx + 1).trim();
-  if (!harness) {
-    throw new Error(`Invalid judge spec "${raw}": missing harness`);
-  }
-  return {
-    harness,
-    ...(model ? { model } : {}),
-    ...(effort ? { effort } : {}),
-  };
-}
-
-export function parseJudgesSpec(raw: string, fallbackEffort?: EffortLevel): JudgeTargetSpec[] {
-  const trimmed = raw.trim();
-  if (!trimmed) {
-    throw new Error("Flag --judges requires at least one judge spec");
-  }
-  const seen = new Set<string>();
-  const specs: JudgeTargetSpec[] = [];
-  for (const part of trimmed.split(",")) {
-    if (!part.trim()) {
-      throw new Error(`Empty judge entry in --judges "${raw}"`);
-    }
-    const spec = parseJudgeSpec(part, fallbackEffort);
-    const key = `${spec.harness}::${spec.model ?? ""}::${spec.effort ?? ""}`;
-    if (seen.has(key)) {
-      throw new Error(`Duplicate judge spec in --judges: "${part.trim()}"`);
-    }
-    seen.add(key);
-    specs.push(spec);
-  }
-  return specs;
-}
-
-export function formatJudgeSlug(spec: JudgeTargetSpec): string {
-  return [spec.harness, spec.model, spec.effort]
-    .filter((v): v is string => Boolean(v && v.trim()))
-    .join("_")
-    .replace(/[^a-zA-Z0-9._-]+/g, "_");
-}
-
-function validatePositiveInt(raw: number, label: string): number {
-  if (!Number.isInteger(raw) || raw < 1) {
-    throw new RangeError(`Invalid ${label} "${raw}": must be a positive integer`);
-  }
-  return raw;
-}
-
-class AsyncSemaphore {
-  private readonly max: number;
-  private active = 0;
-  private readonly queue: Array<() => void> = [];
-
-  constructor(limit: number) {
-    this.max = validatePositiveInt(limit, "semaphore limit");
-  }
-
-  async run<T>(fn: () => Promise<T>): Promise<T> {
-    if (this.active < this.max) {
-      this.active += 1;
-    } else {
-      await new Promise<void>((resolve) => {
-        this.queue.push(resolve);
-      });
-    }
-    try {
-      return await fn();
-    } finally {
-      const next = this.queue.shift();
-      if (next) next();
-      else this.active -= 1;
-    }
-  }
-}
-
-function normalizeProviderConcurrency(
-  raw: number | ProviderConcurrencyConfig | undefined,
-  defaultLimit = 1,
-): ProviderConcurrencyConfig {
-  if (raw === undefined) {
-    return { defaultLimit: validatePositiveInt(defaultLimit, "provider concurrency"), overrides: {} };
-  }
-  if (typeof raw === "number") {
-    return { defaultLimit: validatePositiveInt(raw, "provider concurrency"), overrides: {} };
-  }
-  const cleanOverrides: Record<string, number> = {};
-  for (const [k, v] of Object.entries(raw.overrides ?? {})) {
-    cleanOverrides[k] = validatePositiveInt(v, `provider concurrency override "${k}"`);
-  }
-  return {
-    defaultLimit: validatePositiveInt(raw.defaultLimit, "provider concurrency"),
-    overrides: cleanOverrides,
-  };
-}
+// (shared judge spec parsers & concurrency helpers live in eval-shared.ts)
 
 function buildUnjudgedCellReport(artifact: CellEvalArtifact, expectedCheckCount: number): CellEvalReport {
   const allChecksPassed =
@@ -935,31 +831,7 @@ function emitProgressEvent(
   return full;
 }
 
-async function runWithJudgeGates<T>(params: {
-  harness: string;
-  cellId?: string;
-  label?: string;
-  globalSemaphore?: AsyncSemaphore;
-  providerSemaphore?: AsyncSemaphore;
-  hostSlots?: HostSlotCoordinator;
-  fn: () => Promise<T>;
-}): Promise<T> {
-  // Acquire provider slot & host slot BEFORE globalSemaphore so waiting on one provider never starves another
-  const execHostThenGlobal = async (): Promise<T> => {
-    const execGlobal = async (): Promise<T> => (params.globalSemaphore ? params.globalSemaphore.run(params.fn) : params.fn());
-    if (!params.hostSlots) return execGlobal();
-    const slot = await params.hostSlots.acquireJudgeSlot(params.harness, {
-      cellId: params.cellId,
-      label: params.label,
-    });
-    try {
-      return await execGlobal();
-    } finally {
-      await slot.release();
-    }
-  };
-  return params.providerSemaphore ? params.providerSemaphore.run(execHostThenGlobal) : execHostThenGlobal();
-}
+const runWithJudgeGates = runWithHostAndProviderGates;
 
 async function judgeSingleCell(params: {
   evalDir?: string;
@@ -1221,13 +1093,7 @@ function writeReportFiles(outDir: string, report: MatrixEvalReport): void {
  * Executes a full matrix evaluation (`Model × Harness × Flow`) over dd-flow-cli's Work Pool,
  * runs objective product checks, runs read-only Judge + Grand Judge, and writes report.json + report.md.
  */
-async function assertJudgePreflightAuth(judgeAdapter: HarnessAdapter, judgeHarness: string): Promise<void> {
-  if (!judgeAdapter.preflightAuth) return;
-  const authProbe = await judgeAdapter.preflightAuth();
-  if (!authProbe.ok) {
-    throw new Error(`Judge "${judgeHarness}" preflight failed: ${authProbe.error ?? "not authenticated"}`);
-  }
-}
+// assertJudgePreflightAuth imported from eval-shared.ts
 
 function resolveRunJudgesAndMode(opts: RunMatrixOptions): {
   judgeMode: JudgeMode;
@@ -1950,59 +1816,6 @@ export async function resumeMatrixEval(opts: ResumeMatrixOptions): Promise<{
  * Re-runs ONLY the read-only Judge + Grand Judge against previously saved cell artifacts
  * (zero re-execution of subject flows — handles moved evalDir via relative cell fallback).
  */
-function loadEvalCaseOptionalRepo(caseDir: string): string | undefined {
-  try {
-    return loadEvalCase(caseDir).repo;
-  } catch {
-    return undefined;
-  }
-}
-
-function selectRejudgeArtifacts(
-  relocatedArtifacts: CellEvalArtifact[],
-  saved: SavedEvalState,
-  requestedCells?: string[],
-): { selected: CellEvalArtifact[]; isSubset: boolean } {
-  const expectedCount = saved.expectedCells?.length ?? relocatedArtifacts.length;
-  if (!requestedCells || requestedCells.length === 0) {
-    return {
-      selected: relocatedArtifacts,
-      isSubset: relocatedArtifacts.length < expectedCount,
-    };
-  }
-
-  const completedList = relocatedArtifacts.map((a) => `${a.cell.id} (${a.cell.label})`).join(", ") || "(none)";
-  const expectedIds = new Set((saved.expectedCells ?? []).flatMap((c) => [c.id, c.label]));
-  const chosen: CellEvalArtifact[] = [];
-  const seenIds = new Set<string>();
-
-  for (const rawSel of requestedCells) {
-    const sel = rawSel.trim();
-    if (!sel) continue;
-    const match = relocatedArtifacts.find((a) => a.cell.id === sel || a.cell.label === sel);
-    if (!match) {
-      if (expectedIds.has(sel)) {
-        throw new Error(
-          `Cell "${sel}" is still running / not completed yet in eval-state.json. Completed cells: ${completedList}`,
-        );
-      }
-      throw new Error(`Cell "${sel}" not found in eval-state.json. Completed cells: ${completedList}`);
-    }
-    if (!seenIds.has(match.cell.id)) {
-      seenIds.add(match.cell.id);
-      chosen.push(match);
-    }
-  }
-
-  if (chosen.length === 0) {
-    throw new Error(`No valid cell selectors provided in --cells`);
-  }
-  return {
-    selected: chosen,
-    isSubset: true,
-  };
-}
-
 async function rejudgeEvalDirInternal(
   opts: RejudgeOptions & {
     semaphore?: AsyncSemaphore;
@@ -2038,32 +1851,19 @@ async function rejudgeEvalDirInternal(
   const assessment = loadAssessmentFile(assessmentPath, saved.caseId);
 
   // Prefer paths inside the target evalDir (critical for extracted archives & moved dirs) over stored host paths
-  const relocatedArtifacts = saved.artifacts.map((a) => {
-    const cellRoot = path.join(evalDir, "cells", a.cell.id);
-    const localFlowHome = path.join(cellRoot, "flow-home");
-    const localRepo = path.join(cellRoot, "repo");
-    const localDiffPatch = path.join(cellRoot, "diff.patch");
-    const localResultBundle = path.join(cellRoot, "result.bundle");
-    const repoFallback = a.repoSource ?? (fs.existsSync(saved.caseDir) ? loadEvalCaseOptionalRepo(saved.caseDir) : undefined);
-    return {
-      ...a,
-      runHomeDir: fs.existsSync(localFlowHome) ? localFlowHome : fs.existsSync(a.runHomeDir) ? a.runHomeDir : localFlowHome,
-      repoCheckoutDir: fs.existsSync(localRepo) ? localRepo : fs.existsSync(a.repoCheckoutDir) ? a.repoCheckoutDir : localRepo,
-      repoSource: a.repoSource ?? repoFallback,
-      diffPatchPath: fs.existsSync(localDiffPatch)
-        ? localDiffPatch
-        : a.diffPatchPath && fs.existsSync(a.diffPatchPath)
-          ? a.diffPatchPath
-          : undefined,
-      resultBundlePath: fs.existsSync(localResultBundle)
-        ? localResultBundle
-        : a.resultBundlePath && fs.existsSync(a.resultBundlePath)
-          ? a.resultBundlePath
-          : undefined,
-    };
+  const auditLookupDir = opts.auditDir ? path.resolve(opts.auditDir) : evalDir;
+  if (opts.auditDir && (!fs.existsSync(auditLookupDir) || !fs.statSync(auditLookupDir).isDirectory())) {
+    throw new Error(`Audit directory not found: ${auditLookupDir}`);
+  }
+  const relocatedArtifacts = relocateCellArtifacts(evalDir, saved).map((a) => {
+    const riskAudit = readCellRiskAudit(auditLookupDir, a.cell.id);
+    if (riskAudit && riskAudit.runId === a.runId && (!riskAudit.evalId || riskAudit.evalId === saved.evalId)) {
+      return { ...a, riskAudit };
+    }
+    return a;
   });
 
-  const { selected, isSubset } = selectRejudgeArtifacts(relocatedArtifacts, saved, opts.cells);
+  const { selected, isSubset } = selectCellArtifacts(relocatedArtifacts, saved, opts.cells);
   const ownsHostSlots = !opts.hostSlots;
   const providerCfg = normalizeProviderConcurrency(opts.providerConcurrency, opts.concurrency ?? 1);
   const hostSlots =
@@ -2345,6 +2145,7 @@ export async function rejudgeBatch(opts: BatchRejudgeOptions): Promise<BatchReju
                 evalDir,
                 outDir: itemOutDir,
                 assessmentPath: opts.assessmentPath,
+                auditDir: opts.auditDir,
                 judgeHarness: judge.harness,
                 judgeModel: judge.model,
                 effort: judge.effort,

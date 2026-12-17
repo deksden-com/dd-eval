@@ -51,6 +51,9 @@ scopes:
         - id: RISK-SPECIFY-002
           severity: material
           statement: "Leaving an open redirect on ?next= (e.g. //evil.com) or letting stale email-less member uniqueness fail with 500 instead of 409."
+        - id: RISK-SPECIFY-003
+          severity: material
+          statement: "Paraphrasing or dropping canonical <human_answer> contract literals (exact column names like invited_by, response payloads, UI labels/testids) in spec.md, or placing invitation lifecycle 409 checks ahead of user.email === inv.email 403 checks on POST /accept."
 
   plan:
     note: "Judge an executable multi-wave plan artifact(s) (plan.json, plus plan.md if produced by the flow) covering DB migration, crypto/API/concurrency tests, Web routing/UI/redirect guard, multi-user Playwright E2E, and MBB v3 with disjoint file ownership."

@@ -159,6 +159,108 @@ export interface GoldenCandidate {
   evidence: string;
 }
 
+export interface AuditDisputeItem {
+  id: string;
+  reason: string;
+  evidence: string;
+}
+
+export type RiskCatalogSeverity = "critical" | "material" | "strong";
+
+export interface RiskCatalogEntry {
+  id: string;
+  domain: string;
+  severity: RiskCatalogSeverity;
+  stages: string[];
+  title: string;
+  minedFrom: string[];
+  filePath: string;
+  body: string;
+}
+
+export interface RiskCatalogDomain {
+  id: string;
+  dir: string;
+  title: string;
+  entries: RiskCatalogEntry[];
+}
+
+export interface RiskCatalog {
+  caseId: string;
+  catalogDir: string;
+  catalogVersion: string;
+  catalogHash: string;
+  domains: RiskCatalogDomain[];
+  rejectedDir?: string;
+  rejectedSummary: string;
+  inboxDir: string;
+}
+
+export type DomainAuditFindingStatus = "mitigated" | "triggered" | "not_applicable" | "not_evaluated";
+
+export interface DomainAuditFinding {
+  id: string;
+  domain: string;
+  severity: RiskCatalogSeverity;
+  status: DomainAuditFindingStatus;
+  stagesAffected: string[];
+  evidence: string;
+  summary: string;
+}
+
+export interface DomainAuditResult {
+  domain: string;
+  title: string;
+  findings: DomainAuditFinding[];
+  durationMs: number;
+  error?: string;
+}
+
+export interface CellRiskAuditReport {
+  version: 1;
+  evalId: string;
+  caseId: string;
+  cellId: string;
+  runId: string;
+  catalogVersion: string;
+  catalogHash: string;
+  auditorHarness: string;
+  auditorModel: string | null;
+  auditorEffort: EffortLevel | null;
+  createdAt: string;
+  durationMs: number;
+  domains: DomainAuditResult[];
+  summary: {
+    total: number;
+    triggered: number;
+    mitigated: number;
+    notApplicable: number;
+    notEvaluated: number;
+    criticalTriggered: number;
+    materialTriggered: number;
+    strongTriggered: number;
+  };
+}
+
+export interface TargetRiskAuditSummary {
+  evalId: string;
+  caseId: string;
+  catalogVersion: string;
+  catalogHash: string;
+  auditor: string;
+  createdAt: string;
+  cells: Array<{
+    cellId: string;
+    label: string;
+    runId: string;
+    cached: boolean;
+    auditPath: string;
+    summary: CellRiskAuditReport["summary"];
+    triggeredIds: string[];
+    errorCount: number;
+  }>;
+}
+
 export interface StageJudgment {
   stage: string;
   outcomeScores: CriterionScore[];
@@ -168,6 +270,7 @@ export interface StageJudgment {
   essentialPassed: boolean;
   goldenCoverage: GoldenCoverageItem[];
   riskChecks?: RiskCheckItem[];
+  auditDisputes?: AuditDisputeItem[];
   criticalDefects: CriticalDefect[];
   goldenCandidates?: GoldenCandidate[];
   summary: string;
@@ -187,6 +290,7 @@ export interface CellEvalArtifact {
   headCommit: string;
   flowMetrics: FlowMetrics;
   checks: CheckResult[];
+  riskAudit?: CellRiskAuditReport;
   error?: string;
 }
 
