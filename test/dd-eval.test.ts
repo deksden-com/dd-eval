@@ -545,6 +545,10 @@ scopes:
       required_outcomes:
         - id: G-CODE
           statement: "Creates feature.txt"
+      known_risks:
+        - id: R-CODE
+          severity: material
+          statement: "Avoid leaving feature.txt empty."
 `,
     );
 
@@ -693,6 +697,7 @@ scopes:
           outcome_scores: [{ id: "corr", score: 9.0, evidence: ["feature.txt"], rationale: "ok", attribution: "none" }],
           flow_scores: [{ id: "wave", score: 9.0, evidence: ["ok"], rationale: "ok", attribution: "none" }],
           golden_coverage: [{ id: "G-CODE", status: "met", evidence: "feature.txt" }],
+          risk_checks: [{ id: "R-CODE", status: "mitigated", evidence: "feature.txt:1" }],
           critical_defects: [{ severity: "medium", attribution: "worker", message: "minor test nit" }],
           golden_candidates: [
             { kind: "known_risk", severity: "material", statement: "Preserved across rejudge.", evidence: "feature.txt:1" },
@@ -710,6 +715,9 @@ scopes:
       });
       expect(agyRep.cells[0]!.combinedScore).toBe(report.cells[0]!.combinedScore);
       expect(agyRep.cells[0]!.judgments.code!.criticalDefects[0]?.attribution).toBe("worker");
+      expect(agyRep.cells[0]!.judgments.code!.riskChecks).toEqual([
+        { id: "R-CODE", status: "mitigated", evidence: "feature.txt:1" },
+      ]);
       expect(agyRep.cells[0]!.judgments.code!.goldenCandidates).toEqual([
         { kind: "known_risk", severity: "material", statement: "Preserved across rejudge.", evidence: "feature.txt:1" },
       ]);
@@ -731,9 +739,30 @@ scopes:
               properties?: { kind?: { enum?: string[] }; severity?: { enum?: string[] } };
             };
           };
+          risk_checks?: {
+            items?: {
+              required?: string[];
+              additionalProperties?: boolean;
+              properties?: { status?: { enum?: string[] } };
+            };
+          };
         };
       };
-      expect(schemaObj.required).toEqual(["summary", "outcome_scores", "flow_scores", "golden_coverage", "critical_defects"]);
+      expect(schemaObj.required).toEqual([
+        "summary",
+        "outcome_scores",
+        "flow_scores",
+        "golden_coverage",
+        "risk_checks",
+        "critical_defects",
+      ]);
+      expect(schemaObj.properties?.risk_checks?.items?.required).toEqual(["id", "status", "evidence"]);
+      expect(schemaObj.properties?.risk_checks?.items?.additionalProperties).toBe(false);
+      expect(schemaObj.properties?.risk_checks?.items?.properties?.status?.enum).toEqual([
+        "mitigated",
+        "triggered",
+        "not_applicable",
+      ]);
       expect(
         (schemaObj.properties?.golden_candidates as { maxItems?: number } | undefined)?.maxItems,
       ).toBe(3);
@@ -1342,6 +1371,9 @@ scopes:
 
     const prompt = buildStageJudgePrompt(l4Assessment.scopes.plan!, "## Evidence\nok", "Task");
     expect(prompt).toContain("REVIEW-CYCLE FAIRNESS");
+    expect(prompt).toContain("KNOWN RISKS AUDIT");
+    expect(prompt).toContain('"risk_checks":');
+    expect(prompt).toContain("RISK-PLAN-003");
     expect(prompt).toContain("GOLDEN SET CANDIDATES (OPTIONAL, NON-SCORING)");
     expect(prompt).toContain('"kind": "known_risk" | "accepted_strong_decision" | "accepted_alternative"');
     expect(prompt).toContain('"golden_candidates": []');
@@ -1371,6 +1403,34 @@ scopes:
           status: "met",
           evidence: "plan.json",
         })),
+        risk_checks: [
+          null,
+          {
+            id: "risk-plan-003",
+            status: " TRIGGERED ",
+            evidence: "routes/invitations.ts:45\r\nuses now()\rline3",
+          },
+          {
+            id: "RISK-PLAN-003", // case-insensitive duplicate -> dropped
+            status: "mitigated",
+            evidence: "dup",
+          },
+          {
+            id: "RISK-PLAN-004",
+            status: "not-applicable",
+            evidence: ["plan.json:120", "app.tsx:10"],
+          },
+          {
+            id: "RISK-UNKNOWN", // unknown ID with valid status -> dropped by allowlist
+            status: "mitigated",
+            evidence: "foo.ts:1",
+          },
+          {
+            id: "RISK-PLAN-001",
+            status: "unknown_status", // invalid status -> backfilled as not_evaluated
+            evidence: "foo.ts:2",
+          },
+        ],
         critical_defects: [],
         golden_candidates: [
           {
@@ -1435,6 +1495,28 @@ scopes:
       taskPrompt: "Task prompt",
     });
 
+    expect(judgment.riskChecks).toEqual([
+      {
+        id: "RISK-PLAN-001",
+        status: "not_evaluated",
+        evidence: "Judge omitted this risk from risk_checks",
+      },
+      {
+        id: "RISK-PLAN-002",
+        status: "not_evaluated",
+        evidence: "Judge omitted this risk from risk_checks",
+      },
+      {
+        id: "RISK-PLAN-003",
+        status: "triggered",
+        evidence: "routes/invitations.ts:45 uses now() line3",
+      },
+      {
+        id: "RISK-PLAN-004",
+        status: "not_applicable",
+        evidence: "plan.json:120; app.tsx:10",
+      },
+    ]);
     expect(judgment.goldenCandidates).toEqual([
       {
         kind: "known_risk",
@@ -1507,9 +1589,47 @@ scopes:
       ],
     });
     expect(md).not.toContain("NaNs");
+    expect(md).toContain("**Known Risks Audit:**");
+    expect(md).toContain("- `RISK-PLAN-001` [NOT_EVALUATED]: Judge omitted this risk from risk_checks");
+    expect(md).toContain("- `RISK-PLAN-003` [TRIGGERED]: routes/invitations.ts:45 uses now() line3");
+    expect(md).toContain("- `RISK-PLAN-004` [NOT_APPLICABLE]: plan.json:120; app.tsx:10");
     expect(md).toContain("**Suggested Golden Set Candidates (Advisory — Human Review):**");
     expect(md).toContain("- **[KNOWN_RISK / material]** Forgetting to revoke superseded pending invite atomically before inserting active row. *(evidence: `routes/_invitations.ts:88 line 2`)*");
     expect(md).toContain("- **[ACCEPTED_STRONG_DECISION]** Extracting parseSafeNext as a pure helper tested independently. *(evidence: `LoginPage.tsx:4`)*");
     expect(md).toContain("- **[ACCEPTED_ALTERNATIVE]** Using FOR NO KEY UPDATE on workspaces. *(evidence: `routes/invitations.ts:55`)*");
+
+    // Empty knownRisks ignores fabricated risk_checks and omits Known Risks Audit block
+    const emptyRiskSpec = {
+      ...l4Assessment.scopes.plan!,
+      golden: { ...l4Assessment.scopes.plan!.golden, knownRisks: [] },
+    };
+    const emptyPrompt = buildStageJudgePrompt(emptyRiskSpec, "## Evidence\nok", "Task");
+    expect(emptyPrompt).toContain('`golden.knownRisks` is empty for this stage, so emit `"risk_checks": []`.');
+    const emptyRiskJudgment = await judgeStage({
+      adapter: mockJudge,
+      spec: emptyRiskSpec,
+      artifact: {
+        cell: { id: "c1", label: "c1", harness: "codex", flow: "sdlc-balanced" },
+        caseId: "workspace-invitations-v3",
+        runId: "run_test_gc_empty",
+        runHomeDir: runHome,
+        repoCheckoutDir: tmp,
+        baseCommit: "0000",
+        headCommit: "1111",
+        flowMetrics: {
+          runId: "run_test_gc_empty",
+          runStatus: "completed",
+          stagesVisited: ["specify", "plan"],
+          totalWorks: 4,
+          repairRounds: 0,
+          hitlTurns: 1,
+          durationMs: 100_000,
+          usage: null,
+        },
+        checks: [],
+      },
+      taskPrompt: "Task prompt",
+    });
+    expect(emptyRiskJudgment.riskChecks).toBeUndefined();
   });
 });

@@ -20,6 +20,7 @@ import type {
   DefectAttribution,
   GoldenCandidate,
   GoldenCoverageItem,
+  RiskCheckItem,
   StageAssessmentSpec,
   StageJudgment,
 } from "./types.js";
@@ -381,6 +382,9 @@ export function buildStageJudgePrompt(
     `You are in a disposable read-only git worktree at the candidate's HEAD commit (when code/repo applies). You MAY use read-only inspection tools (\`Read\`, \`Grep\`, \`Glob\`, \`git diff\`, \`git show\`, \`git log\`, \`ls\`, \`cat\`) to inspect source files, migrations, tests, \`diff.patch\`, and \`<runDir>\` artifacts whenever inline previews are incomplete or whenever you need line-by-line proof.`,
     `STRICT SAFETY RULE: NEVER create, modify, edit, or delete any file, never run mutating commands, and never alter git state or external databases. Do NOT penalize valid \`accepted_alternatives\`.`,
     `REVIEW-CYCLE FAIRNESS: Evaluate \`plan\` and \`code\` outcome criteria on the final accepted artifact (\`shared/plan/plan.json\` / \`HEAD\` commit). A normal 1-2 round \`plan-review\` or \`code-review\` cycle that catches and cleanly resolves issues before downstream execution is healthy workflow operation — do NOT retrospectively penalize \`specify\` or \`plan:evidence\` for deep/subtle review findings resolved in that cycle unless a \`required_outcomes\` (\`GOLD-*\`) or \`known_risks\` (\`RISK-*\`) item was genuinely missed; penalize \`plan\`/\`code\` Flow only for actual repair thrash, bypassed reviews, or unaddressed defects escaping to code (and \`specify\` Flow only for HITL or stage-integrity failures).`,
+    spec.golden.knownRisks.length > 0
+      ? `KNOWN RISKS AUDIT: Inspect the stage artifact for this stage (\`spec.md\` + HITL events for \`specify\`, final \`plan.json\`/\`plan.md\` for \`plan\`, \`HEAD\`/diff for \`code\`) against EVERY entry in \`golden.knownRisks\` (\`RISK-*\`) and emit one entry per \`RISK-*\` ID in \`risk_checks\`: {"id": "RISK-...", "status": "mitigated" | "triggered" | "not_applicable", "evidence": "exact artifact/file/line proof"}. Use "mitigated" when the risk applies to the design and is actively prevented/handled; "not_applicable" when the design structurally avoids the risk condition; "triggered" when the risk occurs or remains unmitigated for this stage (every "triggered" risk MUST be reflected in the corresponding outcome score, and in \`critical_defects\` when severity is \`critical\` or \`material\`).`
+      : `KNOWN RISKS AUDIT: \`golden.knownRisks\` is empty for this stage, so emit \`"risk_checks": []\`.`,
     `GOLDEN SET CANDIDATES (OPTIONAL, NON-SCORING): You MAY include 0-3 entries in \`golden_candidates\` (default \`[]\`) ONLY for concrete, verified, production-relevant risks, strong decisions, or valid alternatives observed in the actual repository, plan, or diff that are NOT already covered by this stage's \`golden\` block. Never include speculative ideas, style nits, or dev-only tooling scope creep; cite concrete file/artifact \`evidence\` for every candidate. Each entry MUST be {"kind": "known_risk" | "accepted_strong_decision" | "accepted_alternative", "statement": "...", "evidence": "..."} plus optional "severity": "critical" | "material" (include "severity" ONLY when "kind" is "known_risk"; omit "severity" otherwise — never null). \`golden_candidates\` is strictly advisory for human rubric curation and MUST NEVER lower or raise any numeric score.`,
     `SCORING SCALE (MANDATORY): Every numeric \`score\` in \`outcome_scores\` and \`flow_scores\` MUST be on a \`0.0\` to \`10.0\` scale (0.0 = missing/failed, 6.0 = minimum passing threshold for essential criteria, 8.0-9.0 = strong, 10.0 = flawless). NEVER use \`0.0-1.0\` fractions and NEVER use \`0-100\` percentages.`,
     `When a defect occurs in \`plan\` or \`code\`, distinguish \`attribution\`:`,
@@ -422,6 +426,11 @@ export function buildStageJudgePrompt(
           id: g.id,
           status: "met",
           evidence: "exact artifact/section proving coverage or gap",
+        })),
+        risk_checks: spec.golden.knownRisks.map((r) => ({
+          id: r.id,
+          status: "mitigated",
+          evidence: "exact artifact/file/line proof that risk is mitigated, triggered, or not_applicable",
         })),
         critical_defects: [
           {
@@ -498,6 +507,15 @@ export function buildFailedStageJudgment(spec: StageAssessmentSpec, errorMessage
       status: "missed",
       evidence: `Not evaluated due to judge error: ${errorMessage}`,
     })),
+    ...(spec.golden.knownRisks.length > 0
+      ? {
+          riskChecks: spec.golden.knownRisks.map((r) => ({
+            id: r.id,
+            status: "not_evaluated" as const,
+            evidence: `Not evaluated due to judge error: ${errorMessage}`,
+          })),
+        }
+      : {}),
     criticalDefects: [
       {
         severity: "critical",
@@ -717,6 +735,19 @@ const STAGE_JUDGMENT_JSON_SCHEMA = JSON.stringify({
         additionalProperties: false,
       },
     },
+    risk_checks: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          id: { type: "string" },
+          status: { type: "string", enum: ["mitigated", "triggered", "not_applicable"] },
+          evidence: { type: "string" },
+        },
+        required: ["id", "status", "evidence"],
+        additionalProperties: false,
+      },
+    },
     critical_defects: {
       type: "array",
       items: {
@@ -753,7 +784,7 @@ const STAGE_JUDGMENT_JSON_SCHEMA = JSON.stringify({
       },
     },
   },
-  required: ["summary", "outcome_scores", "flow_scores", "golden_coverage", "critical_defects"],
+  required: ["summary", "outcome_scores", "flow_scores", "golden_coverage", "risk_checks", "critical_defects"],
   additionalProperties: false,
 });
 
@@ -872,12 +903,73 @@ export async function judgeStage(params: {
           })
       : [];
 
+    const collapseWhitespace = (s: string): string => s.replace(/[\r\n]+/g, " ").trim();
+    const coerceEvidence = (val: unknown): string => {
+      if (typeof val === "string") return collapseWhitespace(val);
+      if (Array.isArray(val)) {
+        return collapseWhitespace(val.filter((v): v is string => typeof v === "string").join("; "));
+      }
+      return "";
+    };
+    const VALID_RISK_STATUSES = new Set<Exclude<RiskCheckItem["status"], "not_evaluated">>([
+      "mitigated",
+      "triggered",
+      "not_applicable",
+    ]);
+    const knownRiskMap = new Map(
+      params.spec.golden.knownRisks.map((r) => [r.id.trim().toLowerCase(), r] as const),
+    );
+    const parsedRiskById = new Map<string, RiskCheckItem>();
+    if (knownRiskMap.size > 0 && Array.isArray(parsed.risk_checks)) {
+      for (const raw of parsed.risk_checks as Array<Record<string, unknown>>) {
+        if (!raw || typeof raw !== "object") continue;
+        const cleanId = typeof raw.id === "string" ? raw.id.replace(/[\r\n`]+/g, " ").trim() : "";
+        const riskMeta = knownRiskMap.get(cleanId.toLowerCase());
+        if (!riskMeta || parsedRiskById.has(riskMeta.id)) continue;
+        const normStatus =
+          typeof raw.status === "string" ? raw.status.trim().toLowerCase().replace(/[\s-]+/g, "_") : "";
+        if (!VALID_RISK_STATUSES.has(normStatus as Exclude<RiskCheckItem["status"], "not_evaluated">)) continue;
+        const evidence = coerceEvidence(raw.evidence);
+        if (!evidence) continue;
+        parsedRiskById.set(riskMeta.id, {
+          id: riskMeta.id,
+          status: normStatus as Exclude<RiskCheckItem["status"], "not_evaluated">,
+          evidence,
+        });
+      }
+    }
+    const riskChecks: RiskCheckItem[] =
+      knownRiskMap.size > 0
+        ? params.spec.golden.knownRisks.map(
+            (r) =>
+              parsedRiskById.get(r.id) ?? {
+                id: r.id,
+                status: "not_evaluated",
+                evidence: "Judge omitted this risk from risk_checks",
+              },
+          )
+        : [];
+    if (criticalDefects.length === 0) {
+      for (const rc of riskChecks) {
+        if (rc.status !== "triggered") continue;
+        const meta = knownRiskMap.get(rc.id.toLowerCase());
+        if (meta?.severity === "critical") {
+          criticalDefects.push({
+            severity: "critical",
+            stage: params.spec.stage,
+            attribution: "none",
+            message: `Known risk ${meta.id} triggered: ${meta.statement}`,
+            evidence: rc.evidence,
+          });
+        }
+      }
+    }
+
     const VALID_CANDIDATE_KINDS = new Set<GoldenCandidate["kind"]>([
       "known_risk",
       "accepted_strong_decision",
       "accepted_alternative",
     ]);
-    const collapseWhitespace = (s: string): string => s.replace(/\r?\n+/g, " ").trim();
     const goldenCandidates: GoldenCandidate[] = Array.isArray(parsed.golden_candidates)
       ? (parsed.golden_candidates as Array<Record<string, unknown>>)
           .flatMap((c): GoldenCandidate[] => {
@@ -908,6 +1000,7 @@ export async function judgeStage(params: {
       flowWeighted: flow.weighted,
       essentialPassed: outcome.essentialPassed && flow.essentialPassed,
       goldenCoverage,
+      ...(riskChecks.length > 0 ? { riskChecks } : {}),
       criticalDefects,
       ...(goldenCandidates.length > 0 ? { goldenCandidates } : {}),
       summary: typeof parsed.summary === "string" ? parsed.summary.trim() : "",
@@ -949,6 +1042,7 @@ export async function runGrandJudge(params: {
           flow: j.flowWeighted,
           essential: j.essentialPassed,
           summary: j.summary,
+          ...(j.riskChecks ? { riskChecks: j.riskChecks } : {}),
           criticalDefects: j.criticalDefects,
         },
       ]),

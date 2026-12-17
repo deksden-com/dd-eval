@@ -146,6 +146,12 @@ export interface CriticalDefect {
   evidence?: string;
 }
 
+export interface RiskCheckItem {
+  id: string;
+  status: "mitigated" | "triggered" | "not_applicable" | "not_evaluated";
+  evidence: string;
+}
+
 export interface GoldenCandidate {
   kind: "known_risk" | "accepted_strong_decision" | "accepted_alternative";
   severity?: "critical" | "material";
@@ -161,6 +167,7 @@ export interface StageJudgment {
   flowWeighted: number; // 0..100
   essentialPassed: boolean;
   goldenCoverage: GoldenCoverageItem[];
+  riskChecks?: RiskCheckItem[];
   criticalDefects: CriticalDefect[];
   goldenCandidates?: GoldenCandidate[];
   summary: string;

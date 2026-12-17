@@ -108,6 +108,15 @@ export function renderMarkdownReport(report: MatrixEvalReport): string {
         }
       }
 
+      if (j.riskChecks && j.riskChecks.length > 0) {
+        lines.push("", "**Known Risks Audit:**");
+        for (const r of j.riskChecks) {
+          const safeId = r.id.replace(/[\r\n`]+/g, " ").trim();
+          const safeEv = r.evidence.replace(/[\r\n]+/g, " ").trim();
+          lines.push(`- \`${safeId}\` [${r.status.toUpperCase()}]: ${safeEv}`);
+        }
+      }
+
       if (j.criticalDefects.length > 0) {
         lines.push("", "**Critical / High Defects:**");
         for (const d of j.criticalDefects) {
