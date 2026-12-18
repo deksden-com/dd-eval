@@ -62,6 +62,7 @@ const BOOLEAN_FLAGS = new Set([
   "no-judge",
   "no-wait-host",
   "force",
+  "no-detach",
 ]);
 const VALUE_FLAGS = new Set([
   "matrix",
@@ -125,6 +126,7 @@ const ALLOWED_FLAGS_BY_CMD: Record<string, Set<string>> = {
     ...SHARED_HOST_FLAGS,
     "skip-grand-judge",
     "detach",
+    "no-detach",
     "json",
   ]),
   resume: new Set([
@@ -145,6 +147,7 @@ const ALLOWED_FLAGS_BY_CMD: Record<string, Set<string>> = {
     "force",
     "skip-grand-judge",
     "detach",
+    "no-detach",
     "json",
   ]),
   status: new Set(["json"]),
@@ -165,6 +168,7 @@ const ALLOWED_FLAGS_BY_CMD: Record<string, Set<string>> = {
     "benchmarks-file",
     "skip-grand-judge",
     "detach",
+    "no-detach",
     "json",
   ]),
   audit: new Set([
@@ -177,6 +181,8 @@ const ALLOWED_FLAGS_BY_CMD: Record<string, Set<string>> = {
     "concurrency",
     ...AUDIT_HOST_FLAGS,
     "force",
+    "detach",
+    "no-detach",
     "json",
   ]),
   "extract-risks": new Set([
@@ -432,12 +438,12 @@ function usage(): string {
     "Commands:",
     "  dd-eval list [<casesDir>] [--json]",
     "  dd-eval validate <caseDir> [--json]",
-    "  dd-eval run <caseDir> --matrix <spec> [--profiles <file>] [--judge <spec> | --judges <spec1,spec2,...> | --no-judge] [--judge-mode <pipelined|after-all|none>] [--effort <low|medium|high|xhigh|max>] [--until <stage>] [--out <dir>] [--archive-dir <dir>] [--prune-repos] [--benchmarks-file <file>] [--library-dir <dir>] [--concurrency <n>] [--judge-concurrency <n>] [--provider-concurrency <n|p:n,...>] [--judge-stage-concurrency <n>] [--host-max-concurrency <n>] [--host-wait-timeout <ms>] [--no-wait-host] [--skip-grand-judge] [--detach] [--json]",
-    "  dd-eval resume <evalDir> [--profiles <file>] [--judge <spec> | --judges <spec1,spec2,...> | --no-judge] [--judge-mode <pipelined|after-all|none>] [--effort <low|medium|high|xhigh|max>] [--until <stage>] [--archive-dir <dir>] [--prune-repos] [--benchmarks-file <file>] [--library-dir <dir>] [--concurrency <n>] [--judge-concurrency <n>] [--provider-concurrency <n|p:n,...>] [--judge-stage-concurrency <n>] [--host-max-concurrency <n>] [--host-wait-timeout <ms>] [--no-wait-host] [--force] [--skip-grand-judge] [--detach] [--json]",
+    "  dd-eval run <caseDir> --matrix <spec> [--profiles <file>] [--judge <spec> | --judges <spec1,spec2,...> | --no-judge] [--judge-mode <pipelined|after-all|none>] [--effort <low|medium|high|xhigh|max>] [--until <stage>] [--out <dir>] [--archive-dir <dir>] [--prune-repos] [--benchmarks-file <file>] [--library-dir <dir>] [--concurrency <n>] [--judge-concurrency <n>] [--provider-concurrency <n|p:n,...>] [--judge-stage-concurrency <n>] [--host-max-concurrency <n>] [--host-wait-timeout <ms>] [--no-wait-host] [--skip-grand-judge] [--no-detach | --detach=false] [--json]  (detached by default)",
+    "  dd-eval resume <evalDir> [--profiles <file>] [--judge <spec> | --judges <spec1,spec2,...> | --no-judge] [--judge-mode <pipelined|after-all|none>] [--effort <low|medium|high|xhigh|max>] [--until <stage>] [--archive-dir <dir>] [--prune-repos] [--benchmarks-file <file>] [--library-dir <dir>] [--concurrency <n>] [--judge-concurrency <n>] [--provider-concurrency <n|p:n,...>] [--judge-stage-concurrency <n>] [--host-max-concurrency <n>] [--host-wait-timeout <ms>] [--no-wait-host] [--force] [--skip-grand-judge] [--no-detach | --detach=false] [--json]  (detached by default)",
     "  dd-eval status <evalDir> [--json]",
     "  dd-eval archive <evalDir> [--out <file.tar.zst>] [--prune-repos] [--json]",
-    "  dd-eval rejudge <target1> [target2 ...] [--targets-dir <dir>] [--audit-dir <dir>] [--cells <id1,id2,...>] [--force] [--out <dir>] [--assessment <file>] [--judge <spec> | --judges <spec1,spec2,...>] [--effort <low|medium|high|xhigh|max>] [--concurrency <n>] [--provider-concurrency <n|p:n,...>] [--judge-stage-concurrency <n>] [--host-max-concurrency <n>] [--host-wait-timeout <ms>] [--no-wait-host] [--update-archive] [--benchmarks-file <file>] [--skip-grand-judge] [--detach] [--json]",
-    "  dd-eval audit <evalDir|archive.tar.zst> [--auditor <harness:model@effort>] [--effort <low|medium|high|xhigh|max>] [--catalog <dir>] [--domains <d1,d2>] [--cells <c1,c2>] [--out <dir>] [--concurrency <n>] [--provider-concurrency <n|p:n,...>] [--host-max-concurrency <n>] [--host-wait-timeout <ms>] [--no-wait-host] [--force] [--json]",
+    "  dd-eval rejudge <target1> [target2 ...] [--targets-dir <dir>] [--audit-dir <dir>] [--cells <id1,id2,...>] [--force] [--out <dir>] [--assessment <file>] [--judge <spec> | --judges <spec1,spec2,...>] [--effort <low|medium|high|xhigh|max>] [--concurrency <n>] [--provider-concurrency <n|p:n,...>] [--judge-stage-concurrency <n>] [--host-max-concurrency <n>] [--host-wait-timeout <ms>] [--no-wait-host] [--update-archive] [--benchmarks-file <file>] [--skip-grand-judge] [--no-detach | --detach=false] [--json]  (detached by default)",
+    "  dd-eval audit <evalDir|archive.tar.zst> [--auditor <harness:model@effort>] [--effort <low|medium|high|xhigh|max>] [--catalog <dir>] [--domains <d1,d2>] [--cells <c1,c2>] [--out <dir>] [--concurrency <n>] [--provider-concurrency <n|p:n,...>] [--host-max-concurrency <n>] [--host-wait-timeout <ms>] [--no-wait-host] [--force] [--no-detach | --detach=false] [--json]  (detached by default)",
     "  dd-eval extract-risks <target1> [target2 ...] [--case <caseId>] [--catalog <dir>] [--auditor <harness:model@effort>] [--effort <low|medium|high|xhigh|max>] [--out <file.md>] [--provider-concurrency <n|p:n,...>] [--host-wait-timeout <ms>] [--no-wait-host] [--json]",
     "  dd-eval report <evalDir|archive.tar.zst>",
   ].join("\n");
@@ -447,14 +453,24 @@ function currentCliEntryPath(): string {
   return fileURLToPath(import.meta.url);
 }
 
+export function resolveShouldDetach(flags: Record<string, string | boolean>): boolean {
+  if (flags.detach === true && flags["no-detach"] === true) {
+    throw new Error("Cannot combine --detach with --no-detach");
+  }
+  if (flags["no-detach"] === true || flags.detach === false) {
+    return false;
+  }
+  return true;
+}
+
 async function maybeHandleDetach(
-  command: "run" | "rejudge" | "resume",
+  command: "run" | "rejudge" | "resume" | "audit",
   outDir: string,
   flags: Record<string, string | boolean>,
   argv: string[],
   asJson: boolean,
 ): Promise<boolean> {
-  if (flags.detach !== true || IS_DETACHED_CHILD) {
+  if (IS_DETACHED_CHILD || !resolveShouldDetach(flags)) {
     return false;
   }
   const job = await spawnDetachedEval({
@@ -470,13 +486,14 @@ async function maybeHandleDetach(
     console.log(`  Out: ${job.outDir}`);
     console.log(`  Log: ${job.logPath}`);
     console.log(`  Status: dd-eval status ${job.outDir}`);
+    console.log(`  Tip: pass --no-detach (or --detach=false) to run in foreground`);
   }
   return true;
 }
 
 async function withTrackedJob<T>(
   outDir: string,
-  command: "run" | "rejudge" | "resume",
+  command: "run" | "rejudge" | "resume" | "audit",
   argv: string[],
   fn: () => Promise<T>,
 ): Promise<T> {
@@ -1022,8 +1039,12 @@ async function main(): Promise<void> {
     const target = positional[1];
     if (!target) {
       throw new Error(
-        "Usage: dd-eval audit <evalDir|archive.tar.zst> [--auditor <spec>] [--effort <low|medium|high|xhigh|max>] [--catalog <dir>] [--domains <d1,d2>] [--cells <c1,c2>] [--out <dir>] [--concurrency <n>] [--force] [--json]",
+        "Usage: dd-eval audit <evalDir|archive.tar.zst> [--auditor <spec>] [--effort <low|medium|high|xhigh|max>] [--catalog <dir>] [--domains <d1,d2>] [--cells <c1,c2>] [--out <dir>] [--concurrency <n>] [--force] [--no-detach | --detach=false] [--json]",
       );
+    }
+    const resolvedTarget = path.resolve(target);
+    if (!fs.existsSync(resolvedTarget)) {
+      throw new Error(`Audit target not found: ${resolvedTarget}`);
     }
     const effort = parseEffortFlag(flags);
     const rawAuditor = strFlag(flags, "auditor");
@@ -1041,21 +1062,37 @@ async function main(): Promise<void> {
     };
     const domains = parseDomainsFlag(strFlag(flags, "domains"));
     const cells = parseCellsFlag(strFlag(flags, "cells"));
-    const res = await auditEvalTarget({
-      target,
-      outDir: strFlag(flags, "out"),
-      catalogDir: strFlag(flags, "catalog"),
-      auditorSpec,
-      effort,
-      domains,
-      cells,
-      force: flags.force === true,
-      concurrency: parsePositiveIntFlag(strFlag(flags, "concurrency"), "concurrency"),
-      providerConcurrency: parseProviderConcurrencyFlag(strFlag(flags, "provider-concurrency")),
-      hostMaxConcurrency: parsePositiveIntFlag(strFlag(flags, "host-max-concurrency"), "host-max-concurrency"),
-      hostWaitTimeoutMs: parseNonNegativeIntFlag(strFlag(flags, "host-wait-timeout"), "host-wait-timeout"),
-      noWaitHost: flags["no-wait-host"] === true,
-    });
+    const explicitOut = strFlag(flags, "out");
+    const auditOutDir = explicitOut
+      ? path.resolve(explicitOut)
+      : isEvalArchivePath(resolvedTarget)
+        ? path.join(
+            path.dirname(resolvedTarget),
+            `audit-${path.basename(resolvedTarget).replace(/\.(tar\.zst|tzst|tar\.gz|tgz)$/i, "")}`,
+          )
+        : resolvedTarget;
+
+    if (await maybeHandleDetach("audit", auditOutDir, flags, argv, asJson)) {
+      return;
+    }
+
+    const res = await withTrackedJob(auditOutDir, "audit", argv, async () =>
+      auditEvalTarget({
+        target: resolvedTarget,
+        outDir: auditOutDir,
+        catalogDir: strFlag(flags, "catalog"),
+        auditorSpec,
+        effort,
+        domains,
+        cells,
+        force: flags.force === true,
+        concurrency: parsePositiveIntFlag(strFlag(flags, "concurrency"), "concurrency"),
+        providerConcurrency: parseProviderConcurrencyFlag(strFlag(flags, "provider-concurrency")),
+        hostMaxConcurrency: parsePositiveIntFlag(strFlag(flags, "host-max-concurrency"), "host-max-concurrency"),
+        hostWaitTimeoutMs: parseNonNegativeIntFlag(strFlag(flags, "host-wait-timeout"), "host-wait-timeout"),
+        noWaitHost: flags["no-wait-host"] === true,
+      }),
+    );
     if (asJson) {
       console.log(JSON.stringify(res.summary, null, 2));
     } else {

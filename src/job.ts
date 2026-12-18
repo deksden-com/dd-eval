@@ -37,7 +37,7 @@ export interface EvalJobRecord {
   version: 1;
   pid: number;
   token?: string;
-  command: "run" | "rejudge" | "resume";
+  command: "run" | "rejudge" | "resume" | "audit";
   status: "running" | "completed" | "failed" | "interrupted";
   outDir: string;
   logPath: string;
@@ -188,7 +188,14 @@ export function stripDetachedControlFlags(args: string[]): string[] {
   const out: string[] = [];
   for (let i = 0; i < args.length; i++) {
     const a = args[i]!;
-    if (a === "--detach" || a.startsWith("--detach=") || a === "--json" || a.startsWith("--json=")) {
+    if (
+      a === "--detach" ||
+      a.startsWith("--detach=") ||
+      a === "--no-detach" ||
+      a.startsWith("--no-detach=") ||
+      a === "--json" ||
+      a.startsWith("--json=")
+    ) {
       continue;
     }
     out.push(a);
@@ -208,7 +215,7 @@ export async function spawnDetachedEval(opts: {
   cliEntryPath: string;
   rawArgs: string[];
   outDir: string;
-  command: "run" | "rejudge" | "resume";
+  command: "run" | "rejudge" | "resume" | "audit";
   cwd?: string;
 }): Promise<EvalJobRecord> {
   const resolvedOut = path.resolve(opts.outDir);
@@ -219,7 +226,7 @@ export async function spawnDetachedEval(opts: {
 
     const logPath = path.join(resolvedOut, "eval.log");
     const childArgs = stripDetachedControlFlags(opts.rawArgs);
-    if (opts.command === "run" && !hasOutFlag(childArgs)) {
+    if ((opts.command === "run" || opts.command === "audit") && !hasOutFlag(childArgs)) {
       childArgs.push("--out", resolvedOut);
     }
 

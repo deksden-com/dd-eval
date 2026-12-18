@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { MockHarnessAdapter } from "@deksden-com/dd-harness";
 import { afterEach, describe, expect, it } from "vitest";
 import { loadEvalCase, parseMatrixSpec } from "../src/case-loader.js";
-import { parseFlags, validateCommandFlags } from "../src/cli.js";
+import { parseFlags, resolveShouldDetach, validateCommandFlags } from "../src/cli.js";
 import {
   assertNoActiveJob,
   inspectEvalStatus,
@@ -97,12 +97,25 @@ describe("dd-eval --detach, incremental checkpoints, status, and resume", () => 
     const stFlags = parseFlags(["status", "results/eval-1", "--json"]);
     expect(() => validateCommandFlags("status", stFlags.flags)).not.toThrow();
 
-    expect(stripDetachedControlFlags(["run", "cases/x", "--detach", "--json=true", "--out", "dir"])).toEqual([
+    expect(stripDetachedControlFlags(["run", "cases/x", "--detach", "--no-detach", "--detach=false", "--json=true", "--out", "dir"])).toEqual([
       "run",
       "cases/x",
       "--out",
       "dir",
     ]);
+
+    expect(resolveShouldDetach({})).toBe(true);
+    expect(resolveShouldDetach({ detach: true })).toBe(true);
+    expect(resolveShouldDetach({ "no-detach": true })).toBe(false);
+    expect(resolveShouldDetach({ detach: false })).toBe(false);
+    expect(() => resolveShouldDetach({ detach: true, "no-detach": true })).toThrow(/Cannot combine --detach with --no-detach/);
+
+    for (const cmd of ["run", "resume", "rejudge", "audit"]) {
+      const noDetach = parseFlags([cmd, "target", "--no-detach"]);
+      expect(() => validateCommandFlags(cmd, noDetach.flags)).not.toThrow();
+    }
+    const auditDetach = parseFlags(["audit", "target", "--detach"]);
+    expect(() => validateCommandFlags("audit", auditDetach.flags)).not.toThrow();
   });
 
   it("spawns a detached eval process cleanly, guards active PID lock, and inspects status including dead PID reconciliation", async () => {
