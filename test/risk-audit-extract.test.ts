@@ -3,16 +3,17 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { MockHarnessAdapter } from "@deksden-com/dd-harness";
+import { MockHarnessAdapter, loadHarnessProfiles } from "@deksden-com/dd-harness";
 import { afterEach, describe, expect, it } from "vitest";
-import { archiveEvalDir } from "../src/archive.js";
+import { archiveEvalDir, buildBenchmarkEntries, recordBenchmarkEntries } from "../src/archive.js";
 import { loadAssessmentFile } from "../src/case-loader.js";
 import { parseFlags, validateCommandFlags } from "../src/cli.js";
+import { resolveFlowProvenance } from "../src/eval-shared.js";
 import { extractRisksFromTargets } from "../src/extract-risks.js";
 import { buildStageJudgePrompt, collectStageEvidence, judgeStage } from "../src/judge.js";
 import { computeAssessmentHash, computeTaskPromptHash, readCachedCellJudgment, writeCachedCellJudgment } from "../src/judgment-cache.js";
 import { rejudgeBatch } from "../src/matrix-runner.js";
-import { renderMarkdownReport } from "../src/report.js";
+import { renderExecutionSummaryMarkdown, renderMarkdownReport } from "../src/report.js";
 import { auditCellRisks, auditEvalTarget, readCellRiskAudit } from "../src/risk-audit.js";
 import { loadRiskCatalog, validateRiskCatalog } from "../src/risk-catalog.js";
 import type { CellEvalArtifact, CellRiskAuditReport } from "../src/types.js";
@@ -1084,5 +1085,263 @@ domains:
       "claude,codex,agy",
     ]);
     expect(() => validateCommandFlags(rejudgeParsed.positional[0], rejudgeParsed.flags)).not.toThrow();
+  });
+
+  it("tracks flow provenance, assessmentVersion, judgingScheme upsert separation, and report headers", () => {
+    const libDir = makeTmp("dd-eval-flowlib-");
+    const flowDir = path.join(libDir, "flows", "sample-flow");
+    const sharedLibDir = path.join(libDir, "flows", "_lib");
+    fs.mkdirSync(flowDir, { recursive: true });
+    fs.mkdirSync(sharedLibDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(flowDir, "flow.yaml"),
+      `name: sample-flow\nversion: 1\nflow_version: "2.3"\nentry: s1\nstages: {}\n`,
+      "utf8",
+    );
+    fs.writeFileSync(path.join(flowDir, "helper.test.mjs"), "// ignored\n", "utf8");
+    fs.writeFileSync(path.join(flowDir, ".DS_Store"), "junk", "utf8");
+    fs.writeFileSync(path.join(sharedLibDir, "common.mjs"), "export const v = 1;\n", "utf8");
+    execFileSync("git", ["init", "-b", "main"], { cwd: libDir, stdio: "ignore" });
+    execFileSync("git", ["add", "-A"], { cwd: libDir, stdio: "ignore" });
+    execFileSync("git", ["-c", "user.name=test", "-c", "user.email=test@local", "commit", "-m", "init"], {
+      cwd: libDir,
+      stdio: "ignore",
+    });
+
+    const provClean = resolveFlowProvenance(libDir, "sample-flow");
+    expect(provClean.flowVersion).toBe("2.3");
+    expect(provClean.flowCommit).toMatch(/^[a-f0-9]{7,}$/);
+    expect(provClean.flowCommit).not.toContain("-dirty");
+    expect(provClean.flowHash).toMatch(/^[a-f0-9]{12}$/);
+
+    // Direct flow.yaml file path matches library ref
+    const provDirectFile = resolveFlowProvenance(undefined, path.join(flowDir, "flow.yaml"));
+    expect(provDirectFile.flowHash).toBe(provClean.flowHash);
+
+    // .DS_Store changes must not alter flowHash
+    fs.writeFileSync(path.join(flowDir, ".DS_Store"), "changed-junk", "utf8");
+    expect(resolveFlowProvenance(libDir, "sample-flow").flowHash).toBe(provClean.flowHash);
+
+    // Mutating sibling flows/_lib/ MUST alter flowHash AND mark flowCommit -dirty
+    fs.writeFileSync(path.join(sharedLibDir, "common.mjs"), "export const v = 2;\n", "utf8");
+    const provLibDirty = resolveFlowProvenance(libDir, "sample-flow");
+    expect(provLibDirty.flowHash).not.toBe(provClean.flowHash);
+    expect(provLibDirty.flowCommit).toMatch(/-dirty$/);
+
+    // Non-git directory returns null flowCommit and valid flowHash
+    const nonGitDir = makeTmp("dd-eval-nongit-");
+    const ngFlow = path.join(nonGitDir, "flows", "ng");
+    fs.mkdirSync(ngFlow, { recursive: true });
+    fs.writeFileSync(path.join(ngFlow, "flow.yaml"), `name: ng\nversion: 1\nflow_version: "1.0"\n`, "utf8");
+    const provNg = resolveFlowProvenance(nonGitDir, "ng");
+    expect(provNg.flowCommit).toBeNull();
+    expect(provNg.flowHash).toMatch(/^[a-f0-9]{12}$/);
+
+    const missingProv = resolveFlowProvenance(libDir, "no-such-flow-xyz");
+    expect(missingProv).toEqual({ flowVersion: null, flowCommit: null, flowHash: null });
+
+    // All 3 new Helium/Hydrogen profiles load cleanly via dd-harness
+    const loadedProfiles = loadHarnessProfiles(makeTmp("dd-eval-profhome-"), undefined, [
+      path.join(EVAL_ROOT, "profiles", "hybrid-benchmarks.json"),
+    ]);
+    expect(loadedProfiles["agy-helium-xhigh-only"]?.model).toBe("gemini-helium-xhigh");
+    expect(loadedProfiles["agy-hydrogen-xhigh-only"]?.model).toBe("gemini-4-hydrogen-xhigh");
+    expect(loadedProfiles["agy-neon-helium-xhigh"]?.stages?.code?.model).toBe("gemini-helium-xhigh");
+
+    const l4Assessment = loadAssessmentFile(path.join(L4_CASE_DIR, "assessment.yaml"), "workspace-invitations-v3");
+    expect(l4Assessment.assessmentVersion).toBe("v2");
+
+    const baseCell = {
+      cell: { id: "c1", label: "c1", harness: "agy", model: "gemini-helium-xhigh", flow: "sdlc-balanced" },
+      caseId: "workspace-invitations-v3",
+      runId: "run_1",
+      runHomeDir: "/tmp/h",
+      repoCheckoutDir: "/tmp/r",
+      baseCommit: "aaa",
+      headCommit: "bbb",
+      flowVersion: "2.3",
+      flowCommit: "0d2d4884",
+      flowHash: "1234567890ab",
+      flowMetrics: {
+        runId: "run_1",
+        runStatus: "completed",
+        stagesVisited: ["plan"],
+        totalWorks: 5,
+        repairRounds: 0,
+        hitlTurns: 1,
+        durationMs: 12000,
+        usage: null,
+      },
+      checks: [],
+      judgments: {},
+      overallOutcomeScore: 90,
+      overallFlowScore: 92,
+      combinedScore: 90.8,
+      allChecksPassed: true,
+      allEssentialPassed: true,
+    };
+
+    const directReport = {
+      evalId: "eval_p1",
+      caseId: "workspace-invitations-v3",
+      caseDir: L4_CASE_DIR,
+      createdAt: "2026-12-18T20:00:00.000Z",
+      judgeHarness: "codex",
+      judgeModel: "gpt-6.2-sol",
+      judgeEffort: "xhigh" as const,
+      assessmentVersion: "v2",
+      assessmentHash: "abcdef1234567890",
+      judgingScheme: "direct",
+      cells: [baseCell],
+      ranking: [
+        {
+          rank: 1,
+          cellId: "c1",
+          label: "c1",
+          overallOutcomeScore: 90,
+          overallFlowScore: 92,
+          combinedScore: 90.8,
+          allChecksPassed: true,
+          allEssentialPassed: true,
+        },
+      ],
+      grandJudgeSummary: null,
+    };
+
+    const riskAudit: CellRiskAuditReport = {
+      version: 1,
+      evalId: "eval_p1",
+      caseId: "workspace-invitations-v3",
+      cellId: "c1",
+      runId: "run_1",
+      catalogVersion: "v2",
+      catalogHash: "9988776655443322",
+      auditorHarness: "codex",
+      auditorModel: "gpt-6.2-sol",
+      auditorEffort: "high",
+      createdAt: "2026-12-18T20:05:00.000Z",
+      durationMs: 500,
+      domains: [],
+      summary: {
+        total: 25,
+        triggered: 2,
+        mitigated: 23,
+        notApplicable: 0,
+        notEvaluated: 0,
+        criticalTriggered: 0,
+        materialTriggered: 2,
+        strongTriggered: 0,
+      },
+    };
+
+    const auditReport = {
+      ...directReport,
+      judgingScheme: "risk-audit:v2",
+      cells: [{ ...baseCell, combinedScore: 88.5, riskAudit }],
+    };
+
+    const tmp = makeTmp("dd-eval-prov-");
+    const ledger = path.join(tmp, "benchmarks.jsonl");
+    // Seed a legacy row without judgingScheme -> updated in-place by direct, preserved beside risk-audit:v2
+    fs.writeFileSync(
+      ledger,
+      JSON.stringify({
+        evalId: "eval_p1",
+        createdAt: "2026-12-01T00:00:00.000Z",
+        caseId: "workspace-invitations-v3",
+        tier: "L4",
+        complexity: 4,
+        cellId: "c1",
+        label: "c1",
+        harness: "agy",
+        model: "gemini-helium-xhigh",
+        profileName: null,
+        flow: "sdlc-balanced",
+        judge: "codex:gpt-6.2-sol",
+        combinedScore: 80.0,
+        outcomeScore: 80.0,
+        flowScore: 80.0,
+        allChecksPassed: true,
+        allEssentialPassed: true,
+        totalWorks: 5,
+        repairRounds: 0,
+        hitlTurns: 1,
+        durationSec: 12,
+        tokensTotal: null,
+        tokensInput: null,
+        tokensCached: null,
+        tokensUncached: null,
+        tokensOutput: null,
+        archivePath: null,
+      }) + "\n",
+      "utf8",
+    );
+    recordBenchmarkEntries(ledger, buildBenchmarkEntries(directReport, { flow: "sdlc-balanced", tier: "L4", complexity: 4, assessment: l4Assessment }));
+    recordBenchmarkEntries(ledger, buildBenchmarkEntries(auditReport, { flow: "sdlc-balanced", tier: "L4", complexity: 4, assessment: l4Assessment }));
+    // Explicit report.assessmentVersion: null must NOT inherit evalCase.assessment.assessmentVersion ("v2")
+    const explicitUnversioned = buildBenchmarkEntries(
+      { ...directReport, assessmentVersion: null },
+      { flow: "sdlc-balanced", tier: "L4", complexity: 4, assessment: l4Assessment },
+    );
+    expect(explicitUnversioned[0]?.assessmentVersion).toBeNull();
+    // Upserting same judgingScheme updates in place without duplicating
+    recordBenchmarkEntries(
+      ledger,
+      buildBenchmarkEntries(
+        { ...auditReport, cells: [{ ...baseCell, combinedScore: 89.1, riskAudit }] },
+        { flow: "sdlc-balanced", tier: "L4", complexity: 4, assessment: l4Assessment },
+      ),
+    );
+
+    const rows = fs.readFileSync(ledger, "utf8").trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>);
+    expect(rows).toHaveLength(2);
+    expect(rows.find((r) => r.judgingScheme === "direct")?.combinedScore).toBe(90.8);
+    const auditedRow = rows.find((r) => r.judgingScheme === "risk-audit:v2");
+    expect(auditedRow?.combinedScore).toBe(89.1);
+    expect(auditedRow?.flowVersion).toBe("2.3");
+    expect(auditedRow?.flowCommit).toBe("0d2d4884");
+    expect(auditedRow?.flowHash).toBe("1234567890ab");
+    expect(auditedRow?.assessmentVersion).toBe("v2");
+    expect(auditedRow?.assessmentHash).toBe("abcdef123456");
+    expect(auditedRow?.riskCatalogVersion).toBe("v2");
+    expect(auditedRow?.riskCatalogHash).toBe("998877665544");
+    expect(auditedRow?.auditor).toBe("codex:gpt-6.2-sol@high");
+    expect(auditedRow?.judgeEffort).toBe("xhigh");
+
+    const md = renderMarkdownReport(auditReport);
+    expect(md).toContain("- **Judge:** `codex:gpt-6.2-sol@xhigh`");
+    expect(md).toContain("- **Judging Scheme:** `risk-audit:v2` | assessment=v2 (abcdef123456) | auditor=`codex:gpt-6.2-sol@high`");
+    expect(md).toContain("- **Flow:** `sdlc-balanced@2.3` (commit=0d2d4884, hash=1234567890ab)");
+
+    const execMd = renderExecutionSummaryMarkdown({
+      evalId: "eval_p1",
+      caseId: "workspace-invitations-v3",
+      caseDir: L4_CASE_DIR,
+      createdAt: "2026-12-18T20:00:00.000Z",
+      status: "completed",
+      cells: [
+        {
+          cellId: "c1",
+          label: "c1",
+          harness: "agy",
+          model: "gemini-helium-xhigh",
+          flow: "sdlc-balanced",
+          flowVersion: "2.3",
+          flowCommit: "0d2d4884",
+          flowHash: "1234567890ab",
+          runId: "run_1",
+          runStatus: "completed",
+          checksPassed: 8,
+          checksTotal: 8,
+          allChecksPassed: true,
+          totalWorks: 17,
+          repairRounds: 0,
+          hitlTurns: 1,
+          durationMs: 12000,
+          usage: null,
+        },
+      ],
+    });
+    expect(execMd).toContain("| `c1` | `sdlc-balanced@2.3 (0d2d4884)` |");
   });
 });

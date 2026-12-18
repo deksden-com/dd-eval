@@ -1,9 +1,142 @@
+import { execFileSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { EffortLevel, HarnessAdapter } from "@deksden-com/dd-harness";
+import { parse as parseYaml } from "yaml";
 import { loadEvalCase } from "./case-loader.js";
 import type { HostSlotCoordinator, ProviderConcurrencyConfig } from "./host-slots.js";
 import type { CellEvalArtifact, MatrixCellSpec } from "./types.js";
+
+export interface FlowProvenance {
+  flowVersion: string | null;
+  flowCommit: string | null;
+  flowHash: string | null;
+}
+
+const SKIP_FLOW_HASH_DIRS = new Set([".git", "node_modules"]);
+const SKIP_FLOW_HASH_FILES = new Set([".DS_Store"]);
+
+function isRegularFile(filePath: string): boolean {
+  try {
+    return fs.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function collectFlowFiles(rootDir: string, currentDir: string, prefix: string, out: string[]): void {
+  const entries = fs.readdirSync(currentDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+  for (const ent of entries) {
+    if (ent.name.startsWith("._") || SKIP_FLOW_HASH_FILES.has(ent.name)) continue;
+    const full = path.join(currentDir, ent.name);
+    if (ent.isDirectory()) {
+      if (SKIP_FLOW_HASH_DIRS.has(ent.name)) continue;
+      collectFlowFiles(rootDir, full, prefix, out);
+    } else if (ent.isFile()) {
+      if (/\.test\./i.test(ent.name)) continue;
+      const rel = path.relative(rootDir, full).split(path.sep).join("/");
+      out.push(`${prefix}${rel}`);
+    }
+  }
+}
+
+/**
+ * Resolves flow semantic version (`flow_version`), git short commit (+ `-dirty`),
+ * and a 12-hex SHA-256 hash over the flow directory (and sibling `flows/_lib/` if present).
+ */
+export function resolveFlowProvenance(libraryDir: string | undefined, flowRef: string): FlowProvenance {
+  const empty: FlowProvenance = { flowVersion: null, flowCommit: null, flowHash: null };
+  const ref = flowRef.trim();
+  if (!ref) return empty;
+
+  let flowDir: string | null = null;
+  const directPath = path.resolve(ref);
+  if (isRegularFile(directPath) && path.basename(directPath) === "flow.yaml") {
+    flowDir = path.dirname(directPath);
+  } else if (isRegularFile(path.join(directPath, "flow.yaml"))) {
+    flowDir = directPath;
+  } else if (libraryDir) {
+    const libFlowDir = path.join(path.resolve(libraryDir), "flows", ref);
+    if (isRegularFile(path.join(libFlowDir, "flow.yaml"))) {
+      flowDir = libFlowDir;
+    }
+  }
+  if (!flowDir) return empty;
+
+  const flowsParent = path.dirname(flowDir);
+  const sharedLibDir =
+    path.basename(flowsParent) === "flows" && fs.existsSync(path.join(flowsParent, "_lib"))
+      ? path.join(flowsParent, "_lib")
+      : null;
+
+  let flowVersion: string | null = null;
+  try {
+    const parsed = parseYaml(fs.readFileSync(path.join(flowDir, "flow.yaml"), "utf8")) as Record<string, unknown> | null;
+    const rawVer = parsed && typeof parsed === "object" ? (parsed.flow_version ?? parsed.flowVersion) : undefined;
+    if (typeof rawVer === "string" || (typeof rawVer === "number" && Number.isFinite(rawVer))) {
+      const cleaned = String(rawVer).trim();
+      if (cleaned) flowVersion = cleaned;
+    }
+  } catch {
+    // leave flowVersion null
+  }
+
+  let flowCommit: string | null = null;
+  try {
+    const sha = execFileSync("git", ["-C", flowDir, "rev-parse", "--short", "HEAD"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    if (sha) {
+      let dirty = false;
+      try {
+        const statusArgs = sharedLibDir
+          ? ["-C", flowDir, "status", "--porcelain", "--", ".", "../_lib"]
+          : ["-C", flowDir, "status", "--porcelain", "--", "."];
+        const status = execFileSync("git", statusArgs, {
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "ignore"],
+        }).trim();
+        dirty = status.length > 0;
+      } catch {
+        // leave dirty false
+      }
+      flowCommit = dirty ? `${sha}-dirty` : sha;
+    }
+  } catch {
+    // flowDir may not be inside a git repo
+  }
+
+  let flowHash: string | null = null;
+  try {
+    const relEntries: Array<{ key: string; filePath: string }> = [];
+    const flowRelFiles: string[] = [];
+    collectFlowFiles(flowDir, flowDir, "", flowRelFiles);
+    for (const rel of flowRelFiles) {
+      relEntries.push({ key: rel, filePath: path.join(flowDir, rel) });
+    }
+    if (sharedLibDir && fs.statSync(sharedLibDir).isDirectory()) {
+      const libRelFiles: string[] = [];
+      collectFlowFiles(sharedLibDir, sharedLibDir, "", libRelFiles);
+      for (const rel of libRelFiles) {
+        relEntries.push({ key: `../_lib/${rel}`, filePath: path.join(sharedLibDir, rel) });
+      }
+    }
+    relEntries.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+    const hasher = crypto.createHash("sha256");
+    for (const ent of relEntries) {
+      hasher.update(`${ent.key}\0`);
+      hasher.update(fs.readFileSync(ent.filePath));
+      hasher.update("\0");
+    }
+    flowHash = hasher.digest("hex").slice(0, 12);
+  } catch {
+    // leave flowHash null rather than returning a partial hash
+  }
+
+  return { flowVersion, flowCommit, flowHash };
+}
 
 export interface JudgeTargetSpec {
   harness: string;

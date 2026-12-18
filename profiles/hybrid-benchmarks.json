@@ -263,5 +263,25 @@
         "effort": "xhigh"
       }
     }
+  },
+  "agy-helium-xhigh-only": {
+    "harness": "agy",
+    "model": "gemini-helium-xhigh",
+    "runtimeEnvMode": "inherit"
+  },
+  "agy-hydrogen-xhigh-only": {
+    "harness": "agy",
+    "model": "gemini-4-hydrogen-xhigh",
+    "runtimeEnvMode": "inherit"
+  },
+  "agy-neon-helium-xhigh": {
+    "harness": "agy",
+    "model": "gemini-4-neon-high",
+    "runtimeEnvMode": "inherit",
+    "stages": {
+      "code": {
+        "model": "gemini-helium-xhigh"
+      }
+    }
   }
 }

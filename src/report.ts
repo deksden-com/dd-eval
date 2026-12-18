@@ -1,3 +1,4 @@
+import { deriveReportJudgingScheme, formatAuditorSpec } from "./archive.js";
 import type { ExecutionSummaryReport, MatrixEvalReport } from "./types.js";
 
 function escapeCell(s: string): string {
@@ -21,12 +22,27 @@ function fmtSec(ms: number): string {
  * Renders a crisp, comparable A vs B Markdown report from MatrixEvalReport JSON.
  */
 export function renderMarkdownReport(report: MatrixEvalReport): string {
+  const judgeSpecStr = `${report.judgeHarness}${report.judgeModel ? `:${report.judgeModel}` : ""}${report.judgeEffort ? `@${report.judgeEffort}` : ""}`;
+  const judgingScheme = report.judgeMode === "none" ? "none" : (report.judgingScheme ?? deriveReportJudgingScheme(report.cells));
+  const auditors = Array.from(
+    new Set(report.cells.map((c) => formatAuditorSpec(c.riskAudit)).filter((a): a is string => Boolean(a))),
+  );
+  const schemeParts = [
+    `\`${escapeCell(judgingScheme)}\``,
+    ...(report.judgeMode === "none"
+      ? []
+      : [
+          `assessment=${escapeCell(report.assessmentVersion ?? "unversioned")} (${report.assessmentHash ? report.assessmentHash.slice(0, 12) : "n/a"})`,
+        ]),
+    ...(auditors.length > 0 ? [`auditor=\`${escapeCell(auditors.join(", "))}\``] : []),
+  ];
   const lines: string[] = [
-    `# dd-eval Matrix Report: \`${report.caseId}\``,
+    `# dd-eval Matrix Report: \`${escapeCell(report.caseId)}\``,
     "",
-    `- **Eval ID:** \`${report.evalId}\``,
+    `- **Eval ID:** \`${escapeCell(report.evalId)}\``,
     `- **Created:** ${report.createdAt}`,
-    `- **Judge:** \`${report.judgeHarness}${report.judgeModel ? `:${report.judgeModel}` : ""}\``,
+    `- **Judge:** \`${escapeCell(judgeSpecStr)}\``,
+    `- **Judging Scheme:** ${schemeParts.join(" | ")}`,
     `- **Cells Evaluated:** ${report.cells.length}`,
     "",
     "## Executive Comparison Matrix",
@@ -68,7 +84,12 @@ export function renderMarkdownReport(report: MatrixEvalReport): string {
     if (c.error) {
       lines.push(`- **Execution Error:** ${c.error}`);
     }
+    const flowLabel = `${c.cell.flow ?? report.caseFlow ?? "sdlc-free"}${c.flowVersion ? `@${c.flowVersion}` : ""}`;
+    const flowMeta = [c.flowCommit ? `commit=${c.flowCommit}` : "", c.flowHash ? `hash=${c.flowHash}` : ""]
+      .filter(Boolean)
+      .join(", ");
     lines.push(
+      `- **Flow:** \`${escapeCell(flowLabel)}\`${flowMeta ? ` (${escapeCell(flowMeta)})` : ""}`,
       `- **Stages Visited:** ${c.flowMetrics.stagesVisited.join(" -> ") || "(none)"}`,
       `- **Works:** ${c.flowMetrics.totalWorks} | **Repairs:** ${c.flowMetrics.repairRounds} | **HITL:** ${c.flowMetrics.hitlTurns}`,
     );
@@ -167,16 +188,17 @@ export function renderExecutionSummaryMarkdown(summary: ExecutionSummaryReport):
     `- **Status:** ${summary.status}`,
     `- **Cells Executed:** ${summary.cells.length}`,
     "",
-    "| Cell | Run Status | Checks | Works | Repairs | HITL | Tokens | Time | Error |",
-    "|---|---|---:|---:|---:|---:|---:|---:|---|",
+    "| Cell | Flow | Run Status | Checks | Works | Repairs | HITL | Tokens | Time | Error |",
+    "|---|---|---|---:|---:|---:|---:|---:|---:|---|",
   ];
   let sawPartial = false;
   for (const c of summary.cells) {
     const partial = c.usage?.completeness === "partial";
     if (partial) sawPartial = true;
     const chk = c.checksTotal > 0 ? `${c.checksPassed}/${c.checksTotal}` : "n/a";
+    const flowCell = `${c.flow}${c.flowVersion ? `@${c.flowVersion}` : ""}${c.flowCommit ? ` (${c.flowCommit})` : ""}`;
     lines.push(
-      `| \`${escapeCell(c.label)}\` | ${c.runStatus} | ${chk} | ${c.totalWorks} | ${c.repairRounds} | ${c.hitlTurns} | ${fmtTokens(c.usage?.totalTokens, partial)} | ${fmtSec(c.durationMs)} | ${c.error ? escapeCell(c.error) : "—"} |`,
+      `| \`${escapeCell(c.label)}\` | \`${escapeCell(flowCell)}\` | ${c.runStatus} | ${chk} | ${c.totalWorks} | ${c.repairRounds} | ${c.hitlTurns} | ${fmtTokens(c.usage?.totalTokens, partial)} | ${fmtSec(c.durationMs)} | ${c.error ? escapeCell(c.error) : "—"} |`,
     );
   }
   if (sawPartial) {

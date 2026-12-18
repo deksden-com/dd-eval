@@ -168,7 +168,17 @@ export function loadAssessmentFile(filePath: string, expectedCaseId?: string): A
   if (Object.keys(scopes).length === 0) {
     throw new EvalCaseError(`${filePath}: scopes must define at least one stage`);
   }
-  return { caseId, scopes };
+  const rawAssessmentVersion = doc.assessment_version ?? doc.assessmentVersion;
+  const assessmentVersion =
+    typeof rawAssessmentVersion === "string" ||
+    (typeof rawAssessmentVersion === "number" && Number.isFinite(rawAssessmentVersion))
+      ? String(rawAssessmentVersion).trim()
+      : "";
+  return {
+    caseId,
+    ...(assessmentVersion ? { assessmentVersion } : {}),
+    scopes,
+  };
 }
 
 export function loadHitlFile(filePath: string): HitlSpec {

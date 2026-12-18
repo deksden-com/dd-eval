@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { withFileLock, withFileLockSync } from "./file-lock.js";
-import type { EvalCase, MatrixEvalReport } from "./types.js";
+import type { AssessmentSpec, CellRiskAuditReport, EvalCase, MatrixEvalReport } from "./types.js";
 
 export interface ArchiveResult {
   archivePath: string;
@@ -25,7 +25,17 @@ export interface BenchmarkEntry {
   model: string | null;
   profileName: string | null;
   flow: string;
+  flowVersion?: string | null;
+  flowCommit?: string | null;
+  flowHash?: string | null;
   judge: string;
+  judgeEffort?: string | null;
+  judgingScheme: string;
+  assessmentVersion?: string | null;
+  assessmentHash?: string | null;
+  riskCatalogVersion?: string | null;
+  riskCatalogHash?: string | null;
+  auditor?: string | null;
   combinedScore: number;
   outcomeScore: number;
   flowScore: number;
@@ -272,9 +282,27 @@ export function extractEvalArchive(archivePathInput: string): {
   };
 }
 
+export function formatAuditorSpec(audit?: CellRiskAuditReport): string | null {
+  if (!audit) return null;
+  return `${audit.auditorHarness}${audit.auditorModel ? `:${audit.auditorModel}` : ""}${audit.auditorEffort ? `@${audit.auditorEffort}` : ""}`;
+}
+
+export function deriveCellJudgingScheme(riskAudit?: CellRiskAuditReport): string {
+  if (!riskAudit) return "direct";
+  const ver = typeof riskAudit.catalogVersion === "string" ? riskAudit.catalogVersion.trim() : "";
+  return `risk-audit:${ver || "unknown"}`;
+}
+
+export function deriveReportJudgingScheme(cells: Array<{ riskAudit?: CellRiskAuditReport }>): string {
+  const schemes = Array.from(new Set(cells.map((c) => deriveCellJudgingScheme(c.riskAudit)))).sort();
+  return schemes.length > 0 ? schemes.join(", ") : "direct";
+}
+
 export function buildBenchmarkEntries(
   report: MatrixEvalReport,
-  evalCase: Pick<EvalCase, "flow" | "tier" | "complexity"> | null,
+  evalCase:
+    | (Pick<EvalCase, "flow" | "tier" | "complexity"> & { assessment?: Pick<AssessmentSpec, "assessmentVersion"> })
+    | null,
   archivePath: string | null = null,
 ): BenchmarkEntry[] {
   return report.cells.map((c) => {
@@ -297,7 +325,20 @@ export function buildBenchmarkEntries(
       model: c.cell.model ?? null,
       profileName: c.cell.profileName ?? null,
       flow: c.cell.flow ?? evalCase?.flow ?? report.caseFlow ?? "sdlc-free",
+      flowVersion: c.flowVersion ?? null,
+      flowCommit: c.flowCommit ?? null,
+      flowHash: c.flowHash ?? null,
       judge: `${report.judgeHarness}${report.judgeModel ? `:${report.judgeModel}` : ""}`,
+      judgeEffort: report.judgeEffort ?? null,
+      judgingScheme: deriveCellJudgingScheme(c.riskAudit),
+      assessmentVersion:
+        report.assessmentVersion !== undefined
+          ? report.assessmentVersion
+          : (evalCase?.assessment?.assessmentVersion ?? null),
+      assessmentHash: report.assessmentHash ? report.assessmentHash.slice(0, 12) : null,
+      riskCatalogVersion: c.riskAudit?.catalogVersion ?? null,
+      riskCatalogHash: c.riskAudit?.catalogHash ? c.riskAudit.catalogHash.slice(0, 12) : null,
+      auditor: formatAuditorSpec(c.riskAudit),
       combinedScore: c.combinedScore,
       outcomeScore: c.overallOutcomeScore,
       flowScore: c.overallFlowScore,
@@ -333,7 +374,8 @@ function upsertBenchmarkEntriesUnsafe(abs: string, entries: BenchmarkEntry[]): v
       }
     }
   }
-  const entryKey = (e: BenchmarkEntry): string => `${e.evalId}::${e.cellId}::${e.judge}`;
+  const entryKey = (e: BenchmarkEntry): string =>
+    `${e.evalId}::${e.cellId}::${e.judge}::${e.judgingScheme ?? "direct"}`;
   const incomingKeys = new Set(entries.map(entryKey));
   const merged = [...existing.filter((e) => !incomingKeys.has(entryKey(e))), ...entries];
   const tmpFile = path.join(
@@ -350,7 +392,7 @@ function upsertBenchmarkEntriesUnsafe(abs: string, entries: BenchmarkEntry[]): v
   }
 }
 
-/** Upserts benchmark rows keyed by `(evalId, cellId, judge)` into a JSONL ledger atomically under a lease lock. */
+/** Upserts benchmark rows keyed by `(evalId, cellId, judge, judgingScheme)` into a JSONL ledger atomically under a lease lock. */
 export function recordBenchmarkEntries(benchmarksPath: string, entries: BenchmarkEntry[]): void {
   const abs = path.resolve(benchmarksPath);
   fs.mkdirSync(path.dirname(abs), { recursive: true });

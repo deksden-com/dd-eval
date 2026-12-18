@@ -8,6 +8,7 @@ import { createWorktree, FlowEngine, LocalCoordinator, removeWorktree, type RunR
 import {
   archiveEvalDirAsync,
   buildBenchmarkEntries,
+  deriveReportJudgingScheme,
   extractEvalArchive,
   isEvalArchivePath,
   recordBenchmarkEntriesAsync,
@@ -41,6 +42,7 @@ import {
   parseJudgeSpec,
   parseJudgesSpec,
   relocateCellArtifacts,
+  resolveFlowProvenance,
   runWithHostAndProviderGates,
   selectCellArtifacts,
   validatePositiveInt,
@@ -508,6 +510,7 @@ async function runSubjectCell(
   let baseCommit = "";
   let headCommit = "";
   let runId = "";
+  let flowProv = { flowVersion: null as string | null, flowCommit: null as string | null, flowHash: null as string | null };
 
   try {
     baseCommit = prepareIsolatedCheckout(
@@ -534,6 +537,7 @@ async function runSubjectCell(
 
     const stopAfterStage = opts.stopAfterStage ?? opts.evalCase.stopAfterStage;
     const flowRef = cell.flow ?? opts.evalCase.flow;
+    flowProv = resolveFlowProvenance(opts.libraryDir, flowRef);
 
     const started = await engine.startFlow({
       flowRef,
@@ -578,6 +582,9 @@ async function runSubjectCell(
       resultBundlePath,
       baseCommit,
       headCommit,
+      flowVersion: flowProv.flowVersion,
+      flowCommit: flowProv.flowCommit,
+      flowHash: flowProv.flowHash,
       flowMetrics,
       checks,
       error: hitlError,
@@ -606,6 +613,9 @@ async function runSubjectCell(
       repoSource: opts.evalCase.repo,
       baseCommit,
       headCommit,
+      flowVersion: flowProv.flowVersion,
+      flowCommit: flowProv.flowCommit,
+      flowHash: flowProv.flowHash,
       flowMetrics,
       checks: [],
       error: cellError,
@@ -698,6 +708,13 @@ async function resumeSubjectCell(
         ? runCellObjectiveChecks(repoCheckoutDir, cellRoot, headCommit, opts.evalCase)
         : [];
 
+    const preservedProv = prior
+      ? {
+          flowVersion: prior.flowVersion ?? null,
+          flowCommit: prior.flowCommit ?? null,
+          flowHash: prior.flowHash ?? null,
+        }
+      : resolveFlowProvenance(opts.libraryDir, cell.flow ?? opts.evalCase.flow);
     return {
       cell,
       caseId: opts.evalCase.id,
@@ -709,12 +726,22 @@ async function resumeSubjectCell(
       resultBundlePath,
       baseCommit,
       headCommit,
+      flowVersion: preservedProv.flowVersion,
+      flowCommit: preservedProv.flowCommit,
+      flowHash: preservedProv.flowHash,
       flowMetrics,
       checks,
       error: hitlError,
     };
   } catch (err) {
     const cellError = err instanceof Error ? err.message : String(err);
+    const preservedProv = prior
+      ? {
+          flowVersion: prior.flowVersion ?? null,
+          flowCommit: prior.flowCommit ?? null,
+          flowHash: prior.flowHash ?? null,
+        }
+      : resolveFlowProvenance(opts.libraryDir, cell.flow ?? opts.evalCase.flow);
     const totalMs = (prior?.flowMetrics.durationMs ?? 0) + (Date.now() - t0);
     const flowMetrics =
       coordinator && runId
@@ -738,6 +765,9 @@ async function resumeSubjectCell(
       repoSource: opts.evalCase.repo,
       baseCommit,
       headCommit,
+      flowVersion: preservedProv.flowVersion,
+      flowCommit: preservedProv.flowCommit,
+      flowHash: preservedProv.flowHash,
       flowMetrics,
       checks: [],
       error: cellError,
@@ -1076,7 +1106,9 @@ async function judgeAllCells(params: {
     judgeModel: params.judgeModel ?? null,
     judgeEffort: params.judgeEffort ?? null,
     judgeSlug,
+    assessmentVersion: params.assessment.assessmentVersion ?? null,
     assessmentHash,
+    judgingScheme: deriveReportJudgingScheme(cellReports),
     cells: cellReports,
     ranking,
     grandJudgeSummary,
@@ -1538,6 +1570,9 @@ export async function runMatrixEval(opts: RunMatrixOptions): Promise<MatrixEvalR
           harness: a.cell.harness,
           model: a.cell.model ?? null,
           flow: a.cell.flow ?? opts.evalCase.flow,
+          flowVersion: a.flowVersion ?? null,
+          flowCommit: a.flowCommit ?? null,
+          flowHash: a.flowHash ?? null,
           runId: a.runId,
           runStatus: a.flowMetrics.runStatus,
           checksPassed: a.checks.filter((c) => c.ok).length,
@@ -1564,6 +1599,8 @@ export async function runMatrixEval(opts: RunMatrixOptions): Promise<MatrixEvalR
         createdAt: executionSummary.createdAt,
         judgeHarness: "none",
         judgeModel: null,
+        assessmentVersion: opts.evalCase.assessment.assessmentVersion ?? null,
+        judgingScheme: "none",
         judgeMode: "none",
         executionSummary,
         cells: completedArtifacts.map((a) => buildUnjudgedCellReport(a, opts.evalCase.checks.length)),
@@ -1643,7 +1680,9 @@ export async function runMatrixEval(opts: RunMatrixOptions): Promise<MatrixEvalR
         judgeModel: pipe.spec.model ?? null,
         judgeEffort: pipe.spec.effort ?? null,
         judgeSlug: pipe.slug,
+        assessmentVersion: opts.evalCase.assessment.assessmentVersion ?? null,
         assessmentHash,
+        judgingScheme: deriveReportJudgingScheme(cellReports),
         judgeMode,
         cells: cellReports,
         ranking,

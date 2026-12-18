@@ -64,6 +64,7 @@ export interface StageAssessmentSpec {
 
 export interface AssessmentSpec {
   caseId: string;
+  assessmentVersion?: string;
   scopes: Record<string, StageAssessmentSpec>;
 }
 
@@ -288,6 +289,9 @@ export interface CellEvalArtifact {
   resultBundlePath?: string;
   baseCommit: string;
   headCommit: string;
+  flowVersion?: string | null;
+  flowCommit?: string | null;
+  flowHash?: string | null;
   flowMetrics: FlowMetrics;
   checks: CheckResult[];
   riskAudit?: CellRiskAuditReport;
@@ -322,6 +326,9 @@ export interface ExecutionCellSummary {
   harness: string;
   model: string | null;
   flow: string;
+  flowVersion?: string | null;
+  flowCommit?: string | null;
+  flowHash?: string | null;
   runId: string;
   runStatus: string;
   checksPassed: number;
@@ -359,7 +366,9 @@ export interface MatrixEvalReport {
   judgeModel: string | null;
   judgeEffort?: EffortLevel | null;
   judgeSlug?: string;
+  assessmentVersion?: string | null;
   assessmentHash?: string;
+  judgingScheme?: string;
   judgeMode?: JudgeMode;
   executionSummary?: ExecutionSummaryReport;
   cells: CellEvalReport[];
