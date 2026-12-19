@@ -283,5 +283,15 @@
         "model": "gemini-helium-xhigh"
       }
     }
+  },
+  "agy-neon-xhigh-helium-xhigh": {
+    "harness": "agy",
+    "model": "gemini-4-neon-xhigh",
+    "runtimeEnvMode": "inherit",
+    "stages": {
+      "code": {
+        "model": "gemini-helium-xhigh"
+      }
+    }
   }
 }
