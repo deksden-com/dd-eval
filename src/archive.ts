@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { withFileLock, withFileLockSync } from "./file-lock.js";
+import { resolveCellJudgeFailure } from "./judgment-cache.js";
 import type { AssessmentSpec, CellRiskAuditReport, EvalCase, MatrixEvalReport } from "./types.js";
 
 export interface ArchiveResult {
@@ -41,6 +42,8 @@ export interface BenchmarkEntry {
   flowScore: number;
   allChecksPassed: boolean;
   allEssentialPassed: boolean;
+  judgeFailed?: boolean;
+  failedJudgeStages?: string[];
   totalWorks: number;
   repairRounds: number;
   hitlTurns: number;
@@ -298,14 +301,31 @@ export function deriveReportJudgingScheme(cells: Array<{ riskAudit?: CellRiskAud
   return schemes.length > 0 ? schemes.join(", ") : "direct";
 }
 
+export interface BuildBenchmarkEntriesOptions {
+  includeFailedJudgments?: boolean;
+  onSkippedFailedCells?: (skipped: Array<{ cellId: string; stages: string[] }>) => void;
+}
+
+function isFailedBenchmarkEntry(e: Pick<BenchmarkEntry, "judgeFailed" | "failedJudgeStages">): boolean {
+  return e.judgeFailed === true || (Array.isArray(e.failedJudgeStages) && e.failedJudgeStages.length > 0);
+}
+
 export function buildBenchmarkEntries(
   report: MatrixEvalReport,
   evalCase:
     | (Pick<EvalCase, "flow" | "tier" | "complexity"> & { assessment?: Pick<AssessmentSpec, "assessmentVersion"> })
     | null,
   archivePath: string | null = null,
+  opts?: BuildBenchmarkEntriesOptions,
 ): BenchmarkEntry[] {
-  return report.cells.map((c) => {
+  const skipped: Array<{ cellId: string; stages: string[] }> = [];
+  const entries: BenchmarkEntry[] = [];
+  for (const c of report.cells) {
+    const { judgeFailed: isFailed, failedStages } = resolveCellJudgeFailure(c);
+    if (isFailed && !opts?.includeFailedJudgments) {
+      skipped.push({ cellId: c.cell.id, stages: failedStages });
+      continue;
+    }
     const u = c.flowMetrics.usage;
     const uncached =
       u && typeof u.inputTokens === "number"
@@ -313,7 +333,7 @@ export function buildBenchmarkEntries(
           ? Math.max(0, u.inputTokens - u.cacheReadTokens)
           : u.inputTokens
         : null;
-    return {
+    entries.push({
       evalId: report.evalId,
       createdAt: report.createdAt,
       caseId: report.caseId,
@@ -344,6 +364,7 @@ export function buildBenchmarkEntries(
       flowScore: c.overallFlowScore,
       allChecksPassed: c.allChecksPassed,
       allEssentialPassed: c.allEssentialPassed,
+      ...(isFailed ? { judgeFailed: true, failedJudgeStages: failedStages } : {}),
       totalWorks: c.flowMetrics.totalWorks,
       repairRounds: c.flowMetrics.repairRounds,
       hitlTurns: c.flowMetrics.hitlTurns,
@@ -354,8 +375,12 @@ export function buildBenchmarkEntries(
       tokensUncached: uncached,
       tokensOutput: u?.outputTokens ?? null,
       archivePath,
-    };
-  });
+    });
+  }
+  if (skipped.length > 0) {
+    opts?.onSkippedFailedCells?.(skipped);
+  }
+  return entries;
 }
 
 function upsertBenchmarkEntriesUnsafe(abs: string, entries: BenchmarkEntry[]): void {
@@ -376,8 +401,22 @@ function upsertBenchmarkEntriesUnsafe(abs: string, entries: BenchmarkEntry[]): v
   }
   const entryKey = (e: BenchmarkEntry): string =>
     `${e.evalId}::${e.cellId}::${e.judge}::${e.judgingScheme ?? "direct"}`;
-  const incomingKeys = new Set(entries.map(entryKey));
-  const merged = [...existing.filter((e) => !incomingKeys.has(entryKey(e))), ...entries];
+  const existingCleanKeys = new Set(
+    existing.filter((e) => !isFailedBenchmarkEntry(e)).map(entryKey),
+  );
+  // Deduplicate incoming batch per key, preferring a clean entry over a failed entry
+  const dedupedIncoming = new Map<string, BenchmarkEntry>();
+  for (const e of entries) {
+    const k = entryKey(e);
+    if (isFailedBenchmarkEntry(e) && existingCleanKeys.has(k)) continue;
+    const prev = dedupedIncoming.get(k);
+    if (prev && !isFailedBenchmarkEntry(prev) && isFailedBenchmarkEntry(e)) continue;
+    dedupedIncoming.set(k, e);
+  }
+  const accepted = [...dedupedIncoming.values()];
+  if (accepted.length === 0) return;
+  const incomingKeys = new Set(dedupedIncoming.keys());
+  const merged = [...existing.filter((e) => !incomingKeys.has(entryKey(e))), ...accepted];
   const tmpFile = path.join(
     dir,
     `.${path.basename(abs)}.tmp-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`,
@@ -394,6 +433,7 @@ function upsertBenchmarkEntriesUnsafe(abs: string, entries: BenchmarkEntry[]): v
 
 /** Upserts benchmark rows keyed by `(evalId, cellId, judge, judgingScheme)` into a JSONL ledger atomically under a lease lock. */
 export function recordBenchmarkEntries(benchmarksPath: string, entries: BenchmarkEntry[]): void {
+  if (entries.length === 0) return;
   const abs = path.resolve(benchmarksPath);
   fs.mkdirSync(path.dirname(abs), { recursive: true });
   withFileLockSync(abs, undefined, () => upsertBenchmarkEntriesUnsafe(abs, entries));
@@ -401,6 +441,7 @@ export function recordBenchmarkEntries(benchmarksPath: string, entries: Benchmar
 
 /** Async variant of `recordBenchmarkEntries` that yields to the event loop while waiting on lock contention. */
 export async function recordBenchmarkEntriesAsync(benchmarksPath: string, entries: BenchmarkEntry[]): Promise<void> {
+  if (entries.length === 0) return;
   const abs = path.resolve(benchmarksPath);
   fs.mkdirSync(path.dirname(abs), { recursive: true });
   await withFileLock(abs, undefined, () => upsertBenchmarkEntriesUnsafe(abs, entries));

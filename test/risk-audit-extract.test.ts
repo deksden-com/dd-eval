@@ -5,13 +5,13 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { MockHarnessAdapter, loadHarnessProfiles } from "@deksden-com/dd-harness";
 import { afterEach, describe, expect, it } from "vitest";
-import { archiveEvalDir, buildBenchmarkEntries, recordBenchmarkEntries } from "../src/archive.js";
+import { archiveEvalDir, buildBenchmarkEntries, recordBenchmarkEntries, recordBenchmarkEntriesAsync } from "../src/archive.js";
 import { loadAssessmentFile } from "../src/case-loader.js";
 import { parseFlags, validateCommandFlags } from "../src/cli.js";
 import { resolveFlowProvenance } from "../src/eval-shared.js";
 import { extractRisksFromTargets } from "../src/extract-risks.js";
 import { buildStageJudgePrompt, collectStageEvidence, judgeStage } from "../src/judge.js";
-import { computeAssessmentHash, computeTaskPromptHash, readCachedCellJudgment, writeCachedCellJudgment } from "../src/judgment-cache.js";
+import { getFailedJudgmentStages, isAnyStageJudgmentFailed, computeAssessmentHash, computeTaskPromptHash, readCachedCellJudgment, writeCachedCellJudgment } from "../src/judgment-cache.js";
 import { rejudgeBatch } from "../src/matrix-runner.js";
 import { renderExecutionSummaryMarkdown, renderMarkdownReport } from "../src/report.js";
 import { auditCellRisks, auditEvalTarget, readCellRiskAudit } from "../src/risk-audit.js";
@@ -163,10 +163,10 @@ afterEach(() => {
 });
 
 describe("Memory Bank Risk Catalog, Parallel Domain Audit, Judge Disputes, and Extract-Risks", () => {
-  it("loads and validates the real L4 Memory Bank risk-catalog (v2, 4 domains, 25 entries) and RISK-SPECIFY-003", () => {
+  it("loads and validates the real L4 Memory Bank risk-catalog (v2.1, 4 domains, 26 entries) and RISK-SPECIFY-003", () => {
     const catalog = validateRiskCatalog(L4_CASE_DIR, "workspace-invitations-v3");
     expect(catalog.caseId).toBe("workspace-invitations-v3");
-    expect(catalog.catalogVersion).toBe("v2");
+    expect(catalog.catalogVersion).toBe("v2.1");
     expect(catalog.domains.map((d) => d.id)).toEqual([
       "security",
       "concurrency",
@@ -174,16 +174,28 @@ describe("Memory Bank Risk Catalog, Parallel Domain Audit, Judge Disputes, and E
       "planning-and-verify",
     ]);
     const totalEntries = catalog.domains.reduce((sum, d) => sum + d.entries.length, 0);
-    expect(totalEntries).toBe(25);
-    expect(catalog.domains.find((d) => d.id === "security")?.entries.map((e) => e.id)).toEqual([
+    expect(totalEntries).toBe(26);
+    const securityEntries = catalog.domains.find((d) => d.id === "security")?.entries ?? [];
+    expect(securityEntries.map((e) => e.id)).toEqual([
       "SEC-01",
       "SEC-02",
       "SEC-03",
       "SEC-04",
       "SEC-05",
       "SEC-06",
+      "SEC-07",
     ]);
+    const sec02 = securityEntries.find((e) => e.id === "SEC-02");
+    expect(sec02?.body).toMatch(/Do \*\*NOT\*\* flag `specify` or `plan`/);
+    const sec07 = securityEntries.find((e) => e.id === "SEC-07");
+    expect(sec07?.severity).toBe("material");
+    expect(sec07?.stages).toEqual(["code"]);
+    const plan04 = catalog.domains
+      .find((d) => d.id === "planning-and-verify")
+      ?.entries.find((e) => e.id === "PLAN-04");
+    expect(plan04?.body).toMatch(/Pre-existing baseline documentation inaccuracies/);
     expect(catalog.rejectedSummary).toContain("REJ-03");
+    expect(catalog.rejectedSummary).toContain("a6b543d0");
     expect(catalog.catalogHash).toMatch(/^[a-f0-9]{64}$/);
 
     // Missing catalog returns null in loadRiskCatalog
@@ -468,6 +480,56 @@ domains:
     expect(mergedFull.summary.cells[0]?.cached).toBe(false);
     expect(mergedFull.reports[0]?.domains.map((d) => d.domain)).toEqual(["security", "concurrency"]);
     expect(mergedFull.reports[0]?.summary.total).toBe(3);
+
+    // --force + --domains must refresh ONLY requested domain and preserve compatible prior domains
+    const callsBeforeForceDomain = healthyCalls.length;
+    const forcedSubset = await auditEvalTarget({
+      target: evalDir,
+      outDir: partialOut,
+      domains: ["concurrency"],
+      force: true,
+      auditorSpec: { harness: "codex", model: "gpt-6.2-sol", effort: "high" },
+      adapters: { codex: healthyAuditor },
+      hostSlotsFile: slotsFile,
+    });
+    expect(forcedSubset.summary.cells[0]?.cached).toBe(false);
+    expect(healthyCalls.slice(callsBeforeForceDomain)).toEqual(["concurrency"]);
+    expect(forcedSubset.reports[0]?.domains.map((d) => d.domain)).toEqual(["security", "concurrency"]);
+    expect(forcedSubset.reports[0]?.summary.total).toBe(3);
+
+    // Forced domain failing after retry must preserve prior clean domain instead of wiping it with not_evaluated
+    const failingConcAuditor = new MockHarnessAdapter(({ prompt: p }) => {
+      if (p.includes("domain `concurrency`")) {
+        return { exitCode: 1, error: "transient timeout", output: "" };
+      }
+      return { output: JSON.stringify({ findings: [] }) };
+    }, { name: "codex" });
+    const forcedFailSubset = await auditEvalTarget({
+      target: evalDir,
+      outDir: partialOut,
+      domains: ["concurrency"],
+      force: true,
+      auditorSpec: { harness: "codex", model: "gpt-6.2-sol", effort: "high" },
+      adapters: { codex: failingConcAuditor },
+      hostSlotsFile: slotsFile,
+    });
+    expect(forcedFailSubset.reports[0]?.domains.find((d) => d.domain === "concurrency")?.error).toBeUndefined();
+    expect(forcedFailSubset.reports[0]?.domains.find((d) => d.domain === "concurrency")?.findings[0]?.status).toBe("mitigated");
+    expect(forcedFailSubset.reports[0]?.domains.map((d) => d.domain)).toEqual(["security", "concurrency"]);
+
+    // --force without --domains refreshes all domains
+    const callsBeforeForceAll = healthyCalls.length;
+    const forcedAll = await auditEvalTarget({
+      target: evalDir,
+      outDir: partialOut,
+      force: true,
+      auditorSpec: { harness: "codex", model: "gpt-6.2-sol", effort: "high" },
+      adapters: { codex: healthyAuditor },
+      hostSlotsFile: slotsFile,
+    });
+    expect(forcedAll.summary.cells[0]?.cached).toBe(false);
+    expect(healthyCalls.length - callsBeforeForceAll).toBe(2);
+    expect(forcedAll.reports[0]?.domains.map((d) => d.domain)).toEqual(["security", "concurrency"]);
 
     // Rejects unknown domain and non-positive concurrency
     await expect(
@@ -1343,5 +1405,301 @@ domains:
       ],
     });
     expect(execMd).toContain("| `c1` | `sdlc-balanced@2.3 (0d2d4884)` |");
+  });
+
+  it("filters and guards judgeFailed rows in benchmarks.jsonl, surfaces JUDGE_ERR in report, and upserts rejudge --cells", async () => {
+    const tmp = makeTmp("dd-eval-jfail-upsert-");
+    const caseDir = makeSampleCatalog(tmp);
+    const { dir: repoDir, head } = initTinyRepo({ "plan.json": "{}" });
+    const run1Dir = path.join(tmp, "eval", "cells", "c1", "flow-home", "runs", "r1", "stages", "02-plan");
+    const run2Dir = path.join(tmp, "eval", "cells", "c2", "flow-home", "runs", "r2", "stages", "02-plan");
+    fs.mkdirSync(run1Dir, { recursive: true });
+    fs.mkdirSync(run2Dir, { recursive: true });
+    fs.writeFileSync(path.join(run1Dir, "plan.json"), "{}", "utf8");
+    fs.writeFileSync(path.join(run2Dir, "plan.json"), "{}", "utf8");
+
+    const mkArtifact = (id: string, runId: string): CellEvalArtifact => ({
+      cell: { id, label: `label:${id}`, harness: "agy", model: "gemini-helium-xhigh", flow: "sdlc-balanced" },
+      caseId: "sample-case",
+      runId,
+      runHomeDir: path.join(tmp, "eval", "cells", id, "flow-home"),
+      repoCheckoutDir: repoDir,
+      baseCommit: head,
+      headCommit: head,
+      flowMetrics: {
+        runId,
+        runStatus: "completed",
+        stagesVisited: ["plan"],
+        totalWorks: 2,
+        repairRounds: 0,
+        hitlTurns: 0,
+        durationMs: 5000,
+        usage: null,
+      },
+      checks: [{ name: "format", command: "true", ok: true, exitCode: 0, durationMs: 10, stdout: "", stderr: "" }],
+    });
+
+    const evalDir = path.join(tmp, "eval");
+    fs.writeFileSync(
+      path.join(evalDir, "eval-state.json"),
+      JSON.stringify({
+        version: 1,
+        evalId: "eval_jf_1",
+        caseId: "sample-case",
+        caseDir,
+        taskPrompt: "Task",
+        createdAt: new Date().toISOString(),
+        artifacts: [mkArtifact("c1", "r1"), mkArtifact("c2", "r2")],
+      }),
+      "utf8",
+    );
+
+    // 1. Unit tests for getFailedJudgmentStages / buildBenchmarkEntries / clean-row guard / JUDGE_ERR
+    const cleanJudgment = {
+      stage: "plan",
+      outcomeScores: [],
+      flowScores: [],
+      outcomeWeighted: 90,
+      flowWeighted: 90,
+      essentialPassed: true,
+      goldenCoverage: [],
+      criticalDefects: [],
+      summary: "ok",
+    };
+    const failedJudgment = {
+      ...cleanJudgment,
+      stage: "code",
+      outcomeWeighted: 0,
+      flowWeighted: 0,
+      essentialPassed: false,
+      summary: "Judge evaluation failed: quota exceeded",
+      judgeFailed: true,
+    };
+    expect(getFailedJudgmentStages({ plan: cleanJudgment, code: failedJudgment })).toEqual(["code"]);
+    expect(
+      getFailedJudgmentStages({
+        plan: cleanJudgment,
+        broken: { ...cleanJudgment, summary: undefined as unknown as string },
+      }),
+    ).toEqual([]);
+    expect(isAnyStageJudgmentFailed({ plan: cleanJudgment, code: failedJudgment })).toBe(true);
+    expect(isAnyStageJudgmentFailed({ plan: cleanJudgment })).toBe(false);
+
+    const ledger = path.join(tmp, "benchmarks.jsonl");
+    const baseReport = {
+      evalId: "eval_jf_1",
+      caseId: "sample-case",
+      caseDir,
+      createdAt: "2026-12-19T12:00:00.000Z",
+      judgeHarness: "claude",
+      judgeModel: null,
+      cells: [
+        {
+          ...mkArtifact("c1", "r1"),
+          judgments: { plan: cleanJudgment },
+          overallOutcomeScore: 90,
+          overallFlowScore: 90,
+          combinedScore: 90,
+          allChecksPassed: true,
+          allEssentialPassed: true,
+        },
+        {
+          ...mkArtifact("c2", "r2"),
+          judgments: { plan: cleanJudgment, code: failedJudgment },
+          overallOutcomeScore: 54,
+          overallFlowScore: 54,
+          combinedScore: 54,
+          allChecksPassed: true,
+          allEssentialPassed: false,
+          judgeFailed: true,
+          failedJudgeStages: ["code"],
+        },
+      ],
+      ranking: [
+        { rank: 1, cellId: "c1", label: "label:c1", overallOutcomeScore: 90, overallFlowScore: 90, combinedScore: 90, allChecksPassed: true, allEssentialPassed: true },
+        { rank: 2, cellId: "c2", label: "label:c2", overallOutcomeScore: 54, overallFlowScore: 54, combinedScore: 54, allChecksPassed: true, allEssentialPassed: false },
+      ],
+      grandJudgeSummary: null,
+    };
+
+    const skippedCaptured: Array<{ cellId: string; stages: string[] }> = [];
+    const filtered = buildBenchmarkEntries(baseReport, null, null, {
+      onSkippedFailedCells: (s) => skippedCaptured.push(...s),
+    });
+    expect(filtered.map((e) => e.cellId)).toEqual(["c1"]);
+    expect(skippedCaptured).toEqual([{ cellId: "c2", stages: ["code"] }]);
+    recordBenchmarkEntries(ledger, filtered);
+
+    // Calling recordBenchmarkEntries / Async with [] does not fail or create extra files/rows
+    recordBenchmarkEntries(path.join(tmp, "never-created.jsonl"), []);
+    expect(fs.existsSync(path.join(tmp, "never-created.jsonl"))).toBe(false);
+    await recordBenchmarkEntriesAsync(path.join(tmp, "never-created-async.jsonl"), []);
+    expect(fs.existsSync(path.join(tmp, "never-created-async.jsonl"))).toBe(false);
+
+    // Legacy CellEvalReport without judgeFailed/failedJudgeStages (summary prefix only) is still detected
+    const legacyFailedReport = {
+      ...baseReport,
+      cells: [
+        {
+          ...mkArtifact("c2", "r2"),
+          judgments: { code: { ...failedJudgment, judgeFailed: undefined } },
+          overallOutcomeScore: 0,
+          overallFlowScore: 0,
+          combinedScore: 0,
+          allChecksPassed: true,
+          allEssentialPassed: false,
+        },
+      ],
+      ranking: [
+        { rank: 1, cellId: "c2", label: "label:c2", overallOutcomeScore: 0, overallFlowScore: 0, combinedScore: 0, allChecksPassed: true, allEssentialPassed: false },
+      ],
+    };
+    expect(buildBenchmarkEntries(legacyFailedReport, null, null)).toEqual([]);
+    expect(renderMarkdownReport(legacyFailedReport)).toContain("| JUDGE_ERR |");
+
+    // Opt-in includeFailedJudgments emits judgeFailed + failedJudgeStages,
+    // and upsert must NOT overwrite an existing clean row for c1 with a failed row,
+    // AND intra-batch dedupe prefers clean over failed.
+    const withFailed = buildBenchmarkEntries(baseReport, null, null, { includeFailedJudgments: true });
+    expect(withFailed.find((e) => e.cellId === "c2")?.judgeFailed).toBe(true);
+    expect(withFailed.find((e) => e.cellId === "c2")?.failedJudgeStages).toEqual(["code"]);
+
+    const poisonedC1 = buildBenchmarkEntries(
+      {
+        ...baseReport,
+        cells: [
+          {
+            ...baseReport.cells[0]!,
+            combinedScore: 10,
+            judgeFailed: true,
+            failedJudgeStages: ["plan"],
+          },
+        ],
+      },
+      null,
+      null,
+      { includeFailedJudgments: true },
+    );
+    recordBenchmarkEntries(ledger, poisonedC1);
+    const afterGuardRows = fs.readFileSync(ledger, "utf8").trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>);
+    expect(afterGuardRows).toHaveLength(1);
+    expect(afterGuardRows[0]?.combinedScore).toBe(90);
+    expect(afterGuardRows[0]?.judgeFailed).toBeUndefined();
+
+    // Failed row on new key is written with opt-in, then cleanly overwritten by clean row
+    const failedC2Only = withFailed.filter((e) => e.cellId === "c2");
+    recordBenchmarkEntries(ledger, failedC2Only);
+    expect(
+      fs.readFileSync(ledger, "utf8").trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>)
+        .find((r) => r.cellId === "c2")?.judgeFailed,
+    ).toBe(true);
+    recordBenchmarkEntries(
+      ledger,
+      buildBenchmarkEntries(
+        {
+          ...baseReport,
+          cells: [{ ...baseReport.cells[0]!, cell: mkArtifact("c2", "r2").cell, runId: "r2", combinedScore: 84 }],
+        },
+        null,
+        null,
+      ),
+    );
+    const afterHealRows = fs.readFileSync(ledger, "utf8").trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>);
+    expect(afterHealRows.find((r) => r.cellId === "c2")?.combinedScore).toBe(84);
+    expect(afterHealRows.find((r) => r.cellId === "c2")?.judgeFailed).toBeUndefined();
+
+    const md = renderMarkdownReport(baseReport);
+    expect(md).toContain("| JUDGE_ERR |");
+    expect(md).toContain("- **Judge Error:** failed stages: code");
+
+    // 2. rejudgeBatch with --cells upserts ONLY targeted cell, preserves sibling c1, and skips failed c2
+    const slotsFile = path.join(tmp, "slots-upsert.json");
+    const okJudge = new MockHarnessAdapter(() => ({
+      output: JSON.stringify({
+        summary: "ok",
+        outcome_scores: [{ id: "decision", score: 8.8, evidence: ["plan.json"], rationale: "ok", attribution: "none" }],
+        flow_scores: [{ id: "evidence", score: 8.8, evidence: ["plan.json"], rationale: "ok", attribution: "none" }],
+        golden_coverage: [{ id: "GOLD-PLAN-01", status: "met", evidence: "plan.json" }],
+        risk_checks: [{ id: "RISK-PLAN-01", status: "mitigated", evidence: "plan.json" }],
+        critical_defects: [],
+      }),
+    }), { name: "claude" });
+
+    const subsetOk = await rejudgeBatch({
+      targets: [evalDir],
+      judges: [{ harness: "claude" }],
+      cells: ["c2"],
+      benchmarksFile: ledger,
+      force: true,
+      skipGrandJudge: true,
+      hostSlotsFile: slotsFile,
+      adapters: { claude: okJudge },
+    });
+    expect(subsetOk.succeeded).toBe(1);
+    const afterSubsetOk = fs.readFileSync(ledger, "utf8").trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>);
+    expect(afterSubsetOk).toHaveLength(2);
+    expect(afterSubsetOk.find((r) => r.cellId === "c1")?.combinedScore).toBe(90);
+    expect(afterSubsetOk.find((r) => r.cellId === "c2")?.combinedScore).toBe(88);
+
+    const quotaJudge = new MockHarnessAdapter(() => ({
+      exitCode: 1,
+      error: "5-hour limit reached",
+      output: "",
+    }), { name: "claude" });
+    const subsetFail = await rejudgeBatch({
+      targets: [evalDir],
+      judges: [{ harness: "claude" }],
+      cells: ["c2"],
+      benchmarksFile: ledger,
+      force: true,
+      skipGrandJudge: true,
+      hostSlotsFile: slotsFile,
+      adapters: { claude: quotaJudge },
+    });
+    expect(subsetFail.succeeded).toBe(1);
+    expect(subsetFail.items[0]?.report?.cells[0]?.judgeFailed).toBe(true);
+    expect(subsetFail.items[0]?.report?.cells[0]?.failedJudgeStages).toEqual(["plan"]);
+    // Existing clean c2=88 row in benchmarks.jsonl remains untouched!
+    const afterSubsetFail = fs.readFileSync(ledger, "utf8").trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>);
+    expect(afterSubsetFail).toHaveLength(2);
+    expect(afterSubsetFail.find((r) => r.cellId === "c2")?.combinedScore).toBe(88);
+
+    // Multi-judge concurrent --cells upsert persists both judges cleanly without lost updates
+    const okCodex = new MockHarnessAdapter(() => ({
+      output: JSON.stringify({
+        summary: "ok",
+        outcome_scores: [{ id: "decision", score: 9.1, evidence: ["plan.json"], rationale: "ok", attribution: "none" }],
+        flow_scores: [{ id: "evidence", score: 9.1, evidence: ["plan.json"], rationale: "ok", attribution: "none" }],
+        golden_coverage: [{ id: "GOLD-PLAN-01", status: "met", evidence: "plan.json" }],
+        risk_checks: [{ id: "RISK-PLAN-01", status: "mitigated", evidence: "plan.json" }],
+        critical_defects: [],
+      }),
+    }), { name: "codex" });
+    const multiSubset = await rejudgeBatch({
+      targets: [evalDir],
+      judges: [{ harness: "claude" }, { harness: "codex", model: "gpt-6.2-sol" }],
+      cells: ["c2"],
+      benchmarksFile: ledger,
+      force: true,
+      skipGrandJudge: true,
+      hostSlotsFile: slotsFile,
+      adapters: { claude: okJudge, codex: okCodex },
+    });
+    expect(multiSubset.succeeded).toBe(2);
+    const afterMulti = fs.readFileSync(ledger, "utf8").trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>);
+    expect(afterMulti).toHaveLength(3);
+    expect(afterMulti.find((r) => r.cellId === "c2" && r.judge === "codex:gpt-6.2-sol")?.combinedScore).toBe(91);
+
+    // --cells + --update-archive remains rejected
+    await expect(
+      rejudgeBatch({
+        targets: [evalDir],
+        judges: [{ harness: "claude" }],
+        cells: ["c2"],
+        updateArchive: true,
+        hostSlotsFile: slotsFile,
+        adapters: { claude: okJudge },
+      }),
+    ).rejects.toThrow(/Cannot combine --update-archive with partial --cells/i);
   });
 });

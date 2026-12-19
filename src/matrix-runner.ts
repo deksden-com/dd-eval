@@ -30,8 +30,11 @@ import { buildFailedStageJudgment, judgeStage, runGrandJudge, selectEvaluatedSta
 import {
   computeAssessmentHash,
   computeTaskPromptHash,
+  formatSkippedFailedCellsWarning,
+  getFailedJudgmentStages,
   isAnyStageJudgmentFailed,
   readCachedCellJudgment,
+  resolveCellJudgeFailure,
   writeCachedCellJudgment,
 } from "./judgment-cache.js";
 import {
@@ -837,6 +840,7 @@ function buildCellReportFromJudgments(
     artifact.checks.length >= expectedCheckCount &&
     artifact.checks.every((c) => c.ok);
 
+  const failedJudgeStages = getFailedJudgmentStages(judgments);
   return {
     ...artifact,
     judgments,
@@ -845,6 +849,7 @@ function buildCellReportFromJudgments(
     combinedScore: summary.combinedScore,
     allChecksPassed,
     allEssentialPassed: summary.allEssentialPassed,
+    ...(failedJudgeStages.length > 0 ? { judgeFailed: true, failedJudgeStages } : {}),
   };
 }
 
@@ -1359,7 +1364,7 @@ export async function runMatrixEval(opts: RunMatrixOptions): Promise<MatrixEvalR
           if (prevCell.flowMetrics.totalWorks !== a.flowMetrics.totalWorks) return null;
           if (prevCell.checks.length !== a.checks.length) return null;
           if ((prevCell.error ?? undefined) !== (a.error ?? undefined)) return null;
-          if (isAnyStageJudgmentFailed(prevCell.judgments)) return null;
+          if (resolveCellJudgeFailure(prevCell).judgeFailed) return null;
         }
         return parsed;
       } catch {
@@ -2205,12 +2210,21 @@ export async function rejudgeBatch(opts: BatchRejudgeOptions): Promise<BatchReju
                 writeReportFiles(evalDir, report);
                 await archiveEvalDirAsync(evalDir, { outPath: tState.resolved });
               }
-              if (benchmarksPath && !isSubset) {
+              if (benchmarksPath) {
                 const evalCase = loadEvalCaseOptionalForBenchmarks(report.caseDir);
-                await recordBenchmarkEntriesAsync(
-                  benchmarksPath,
-                  buildBenchmarkEntries(report, evalCase, tState.isArchive ? tState.resolved : null),
+                const entries = buildBenchmarkEntries(
+                  report,
+                  evalCase,
+                  tState.isArchive ? tState.resolved : null,
+                  {
+                    onSkippedFailedCells: (skipped) => {
+                      console.error(
+                        formatSkippedFailedCellsWarning(skipped, { evalId: report.evalId, judgeSlug }),
+                      );
+                    },
+                  },
                 );
+                await recordBenchmarkEntriesAsync(benchmarksPath, entries);
               }
               results[resultIdx] = {
                 target: tState.target,

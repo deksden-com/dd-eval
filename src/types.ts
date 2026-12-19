@@ -305,6 +305,8 @@ export interface CellEvalReport extends CellEvalArtifact {
   combinedScore: number; // 0..100
   allChecksPassed: boolean;
   allEssentialPassed: boolean;
+  judgeFailed?: boolean;
+  failedJudgeStages?: string[];
 }
 
 export interface MatrixRankingEntry {

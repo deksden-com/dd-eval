@@ -19,6 +19,7 @@ import {
 } from "./eval-shared.js";
 import { HostSlotCoordinator, type ProviderConcurrencyConfig } from "./host-slots.js";
 import { extractJsonObject } from "./judge.js";
+import { isStageJudgmentFailed } from "./judgment-cache.js";
 import { DEFAULT_AUDITOR_SPEC } from "./risk-audit.js";
 import { validateRiskCatalog } from "./risk-catalog.js";
 import type {
@@ -335,7 +336,7 @@ function extractSignalsFromCollected(targets: string[]): {
       for (const cell of rep.cells ?? []) {
         const cellId = cell.cell?.id ?? "unknown";
         for (const [scope, j] of Object.entries(cell.judgments ?? {})) {
-          if (!j || j.judgeFailed) continue;
+          if (isStageJudgmentFailed(j) || !j) continue;
           for (const gc of j.goldenCandidates ?? []) {
             const stmt = typeof gc?.statement === "string" ? gc.statement : "";
             if (!stmt.trim()) continue;

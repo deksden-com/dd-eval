@@ -659,7 +659,16 @@ function mergeDomainResultsByCatalogOrder(
 ): CellRiskAuditReport {
   const mergedMap = new Map<string, DomainAuditResult>();
   for (const d of existing.domains) mergedMap.set(d.domain, d);
-  for (const d of fresh.domains) mergedMap.set(d.domain, d);
+  for (const d of fresh.domains) {
+    const prev = mergedMap.get(d.domain);
+    if (prev && !prev.error && Boolean(d.error)) {
+      console.error(
+        `[dd-eval] Preserved prior clean domain "${d.domain}" for ${fresh.cellId} after refresh error: ${d.error}`,
+      );
+      continue;
+    }
+    mergedMap.set(d.domain, d);
+  }
   const domains = catalog.domains
     .map((d) => mergedMap.get(d.id))
     .filter((d): d is DomainAuditResult => Boolean(d));
@@ -760,16 +769,24 @@ export async function auditEvalTarget(opts: AuditTargetOptions): Promise<{
           const idx = cursor++;
           if (idx >= selected.length) return;
           const artifact = selected[idx]!;
-          const existing = !opts.force ? readCellRiskAudit(outDir, artifact.cell.id) : null;
+          const existing = readCellRiskAudit(outDir, artifact.cell.id);
           const compatibleExisting =
             existing !== null &&
+            existing.evalId === saved.evalId &&
             existing.runId === artifact.runId &&
             existing.catalogHash === catalog.catalogHash &&
             isMatchingAuditor(existing, auditorSpec)
               ? existing
               : null;
+          if (requestedDomains && existing && !compatibleExisting) {
+            console.error(
+              `[dd-eval] Warning: overwriting incompatible existing risk-audit.json for ${artifact.cell.id} with partial --domains [${requestedDomains.join(", ")}] (evalId/runId/catalogHash/auditor mismatch)`,
+            );
+          }
           const cacheHit =
-            compatibleExisting !== null && hasCompleteCatalogCoverage(compatibleExisting, targetDomains);
+            !opts.force &&
+            compatibleExisting !== null &&
+            hasCompleteCatalogCoverage(compatibleExisting, targetDomains);
 
           let report: CellRiskAuditReport;
           if (cacheHit) {

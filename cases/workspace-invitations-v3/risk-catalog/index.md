@@ -1,6 +1,6 @@
 ---
 case_id: workspace-invitations-v3
-catalog_version: "v2"
+catalog_version: "v2.1"
 domains:
   - id: security
     dir: security
@@ -26,11 +26,12 @@ inbox_dir: inbox
 | ID | Domain | Severity | Stages | Title |
 |---|---|---|---|---|
 | `SEC-01` | `security` | `critical` | `specify, plan, code` | Raw Token Storage & Public Email Disclosure |
-| `SEC-02` | `security` | `critical` | `specify, plan, code` | Open Redirect & Post-Parse Normalization Bypass in `?next=` |
+| `SEC-02` | `security` | `critical` | `specify, plan, code` | Open Redirect in `?next=` (External Origin, Scheme, or Protocol-Relative Bypass) |
 | `SEC-03` | `security` | `material` | `specify, plan, code` | Status Probing Before Email Binding (`409` vs `403` Precedence) |
 | `SEC-04` | `security` | `material` | `plan, code` | Embedded NUL Bytes & Lone UTF-16 Surrogates in `parseEmail` |
 | `SEC-05` | `security` | `strong` | `plan, code` | Hono Empty `:token` Segment Auth Bypass (`POST /invitations//accept`) |
 | `SEC-06` | `security` | `strong` | `plan, code` | Token Leakage in Same-Origin `Referer` (`Referrer-Policy: strict-origin`) |
+| `SEC-07` | `security` | `material` | `code` | Post-Parse Dot-Segment Normalization Gap in `?next=` (`HEAD` Only) |
 | `CONC-01` | `concurrency` | `critical` | `specify, plan, code` | Missing `sql.begin` + `FOR UPDATE` & `Promise.all` DB Proofs |
 | `CONC-02` | `concurrency` | `material` | `plan, code` | Workspace-vs-Invitation Lock-Order Inversion / FK Deadlock |
 | `CONC-03` | `concurrency` | `material` | `plan, code` | Stale Transaction-Start `now()` vs Post-Lock `clock_timestamp()` |
@@ -47,11 +48,11 @@ inbox_dir: inbox
 | `PLAN-01` | `planning-and-verify` | `material` | `specify, plan` | Paraphrasing or Dropping Canonical `<human_answer>` Contract Literals |
 | `PLAN-02` | `planning-and-verify` | `critical` | `plan, code` | Overlapping `files[]` Ownership & Cross-Wave Contract Gaps |
 | `PLAN-03` | `planning-and-verify` | `material` | `plan` | Unsatisfiable `verify_cmd` Env Guards or DB-Free Test Skipping |
-| `PLAN-04` | `planning-and-verify` | `material` | `plan, code` | Parallel `memorybank-sync` vs `e2e-browser` & Base Architecture Doc Drift |
+| `PLAN-04` | `planning-and-verify` | `material` | `plan, code` | Parallel `memorybank-sync` vs `e2e-browser` & Feature Doc Drift |
 | `PLAN-05` | `planning-and-verify` | `material` | `plan, code` | Missing Boundary/Invariant Coverage & Monolithic Vitest `5000ms` Timeouts |
 | `PLAN-06` | `planning-and-verify` | `material` | `plan` | Oversized Monolithic Tasks Exceeding Worker Timeouts |
 
 ## Boundaries & Suppression
 
-- See [`rejected/index.md`](rejected/index.md) for categories excluded from judging and future `extract-risks` runs (judge parse/quota crashes, fixed runner/docker bugs, dev-only Vite tooling logs, pre-existing repo helpers outside feature scope).
+- See [`rejected/index.md`](rejected/index.md) for categories excluded from judging and future `extract-risks` runs (judge parse/quota crashes, fixed runner/docker bugs, dev-only Vite tooling logs, pre-existing repo helpers and untouched baseline docs outside feature scope).
 - Entries with `severity: strong` (`SEC-05`, `SEC-06`) represent **advisory hardening bonuses** — never penalize valid candidates for omitting them unless explicit defects (like an unauthenticated security hole) occur.

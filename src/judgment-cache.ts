@@ -67,10 +67,51 @@ export function judgmentCachePath(evalDir: string, judgeSlug: string, cellId: st
   return path.join(path.resolve(evalDir), "judgments", judgeSlug, `${cellId}.json`);
 }
 
-export function isAnyStageJudgmentFailed(judgments: Record<string, StageJudgment>): boolean {
-  return Object.values(judgments).some(
-    (j) => j.judgeFailed === true || j.summary.startsWith("Judge evaluation failed:"),
+export function isStageJudgmentFailed(j: StageJudgment | null | undefined): boolean {
+  if (!j) return false;
+  return (
+    j.judgeFailed === true ||
+    (typeof j.summary === "string" && j.summary.startsWith("Judge evaluation failed:"))
   );
+}
+
+export function getFailedJudgmentStages(judgments: Record<string, StageJudgment> | null | undefined): string[] {
+  if (!judgments || typeof judgments !== "object") return [];
+  return Object.entries(judgments)
+    .filter(([, j]) => isStageJudgmentFailed(j))
+    .map(([stage]) => stage)
+    .sort();
+}
+
+export function resolveCellJudgeFailure(cell: {
+  judgeFailed?: boolean;
+  failedJudgeStages?: string[];
+  judgments?: Record<string, StageJudgment>;
+}): { judgeFailed: boolean; failedStages: string[] } {
+  const failedStages =
+    Array.isArray(cell.failedJudgeStages) && cell.failedJudgeStages.length > 0
+      ? [...cell.failedJudgeStages]
+      : getFailedJudgmentStages(cell.judgments);
+  return {
+    judgeFailed: cell.judgeFailed === true || failedStages.length > 0,
+    failedStages,
+  };
+}
+
+export function formatSkippedFailedCellsWarning(
+  skipped: Array<{ cellId: string; stages: string[] }>,
+  ctx?: { evalId?: string; judgeSlug?: string },
+): string {
+  const prefix = [ctx?.evalId, ctx?.judgeSlug].filter(Boolean).join(" / ");
+  const scope = prefix ? ` [${prefix}]` : "";
+  const summary = skipped
+    .map((s) => `${s.cellId} (stages: ${s.stages.join(", ") || "unknown"})`)
+    .join("; ");
+  return `[dd-eval]${scope} Skipped ${skipped.length} cell(s) from benchmarks.jsonl due to judge failure: ${summary}`;
+}
+
+export function isAnyStageJudgmentFailed(judgments: Record<string, StageJudgment>): boolean {
+  return getFailedJudgmentStages(judgments).length > 0;
 }
 
 export function readCachedCellJudgment(params: {

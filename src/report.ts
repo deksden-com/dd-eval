@@ -1,4 +1,5 @@
 import { deriveReportJudgingScheme, formatAuditorSpec } from "./archive.js";
+import { resolveCellJudgeFailure } from "./judgment-cache.js";
 import type { ExecutionSummaryReport, MatrixEvalReport } from "./types.js";
 
 function escapeCell(s: string): string {
@@ -65,8 +66,10 @@ export function renderMarkdownReport(report: MatrixEvalReport): string {
         : `${checksPassed}/${checksTotal}`;
     const isPartial = c.flowMetrics.usage?.completeness === "partial";
     if (isPartial) sawPartialUsage = true;
+    const { judgeFailed: hasJudgeFailure } = resolveCellJudgeFailure(c);
+    const essStr = hasJudgeFailure ? "JUDGE_ERR" : c.allEssentialPassed ? "PASS" : "FAIL";
     lines.push(
-      `| #${r.rank} | \`${escapeCell(c.cell.label)}\` | ${c.error ? "error" : c.flowMetrics.runStatus} | ${c.overallOutcomeScore.toFixed(1)} | ${c.overallFlowScore.toFixed(1)} | **${c.combinedScore.toFixed(1)}** | ${c.allEssentialPassed ? "PASS" : "FAIL"} | ${checksStr} | ${c.flowMetrics.repairRounds} | ${fmtTokens(c.flowMetrics.usage?.totalTokens, isPartial)} | ${fmtCost(c.flowMetrics.usage?.costUsd)} | ${fmtSec(c.flowMetrics.durationMs)} |`,
+      `| #${r.rank} | \`${escapeCell(c.cell.label)}\` | ${c.error ? "error" : c.flowMetrics.runStatus} | ${c.overallOutcomeScore.toFixed(1)} | ${c.overallFlowScore.toFixed(1)} | **${c.combinedScore.toFixed(1)}** | ${essStr} | ${checksStr} | ${c.flowMetrics.repairRounds} | ${fmtTokens(c.flowMetrics.usage?.totalTokens, isPartial)} | ${fmtCost(c.flowMetrics.usage?.costUsd)} | ${fmtSec(c.flowMetrics.durationMs)} |`,
     );
   }
   if (sawPartialUsage) {
@@ -83,6 +86,10 @@ export function renderMarkdownReport(report: MatrixEvalReport): string {
     lines.push("", `### \`${escapeCell(c.cell.label)}\` (run \`${c.runId}\`)`);
     if (c.error) {
       lines.push(`- **Execution Error:** ${c.error}`);
+    }
+    const cellFailure = resolveCellJudgeFailure(c);
+    if (cellFailure.judgeFailed) {
+      lines.push(`- **Judge Error:** failed stages: ${cellFailure.failedStages.join(", ") || "unknown"}`);
     }
     const flowLabel = `${c.cell.flow ?? report.caseFlow ?? "sdlc-free"}${c.flowVersion ? `@${c.flowVersion}` : ""}`;
     const flowMeta = [c.flowCommit ? `commit=${c.flowCommit}` : "", c.flowHash ? `hash=${c.flowHash}` : ""]

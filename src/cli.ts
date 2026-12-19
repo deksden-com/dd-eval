@@ -42,6 +42,7 @@ import {
 } from "./matrix-runner.js";
 import { extractRisksFromTargets, renderExtractRisksInboxMarkdown } from "./extract-risks.js";
 import { auditEvalTarget, DEFAULT_AUDITOR_SPEC, renderRiskAuditSummaryMarkdown } from "./risk-audit.js";
+import { formatSkippedFailedCellsWarning, resolveCellJudgeFailure } from "./judgment-cache.js";
 import { renderExecutionSummaryMarkdown, renderMarkdownReport } from "./report.js";
 import type { EvalCase, JudgeMode, MatrixEvalReport } from "./types.js";
 
@@ -398,7 +399,14 @@ function renderBatchRejudgeMarkdown(batch: BatchRejudgeResult): string {
   for (const item of batch.items) {
     const top = item.report?.ranking[0];
     const topTxt = top ? `${top.label} (${top.combinedScore.toFixed(1)})` : "—";
-    const statusTxt = item.error ? `FAILED: ${item.error.replace(/\|/g, "/")}` : "OK";
+    const failedCells = item.report
+      ? item.report.cells.filter((c) => resolveCellJudgeFailure(c).judgeFailed).length
+      : 0;
+    const statusTxt = item.error
+      ? `FAILED: ${item.error.replace(/\|/g, "/")}`
+      : failedCells > 0
+        ? `OK (JUDGE_ERR: ${failedCells}/${item.report!.cells.length} cells)`
+        : "OK";
     lines.push(
       `| ${path.basename(item.target)} | ${item.judgeSlug} | ${item.evalId ?? "—"} | ${topTxt} | ${statusTxt} | ${item.outDir ?? "(temp/in-memory)"} | ${(item.durationMs / 1000).toFixed(1)}s |`,
     );
@@ -442,7 +450,7 @@ function usage(): string {
     "  dd-eval resume <evalDir> [--profiles <file>] [--judge <spec> | --judges <spec1,spec2,...> | --no-judge] [--judge-mode <pipelined|after-all|none>] [--effort <low|medium|high|xhigh|max>] [--until <stage>] [--archive-dir <dir>] [--prune-repos] [--benchmarks-file <file>] [--library-dir <dir>] [--concurrency <n>] [--judge-concurrency <n>] [--provider-concurrency <n|p:n,...>] [--judge-stage-concurrency <n>] [--host-max-concurrency <n>] [--host-wait-timeout <ms>] [--no-wait-host] [--force] [--skip-grand-judge] [--no-detach | --detach=false] [--json]  (detached by default)",
     "  dd-eval status <evalDir> [--json]",
     "  dd-eval archive <evalDir> [--out <file.tar.zst>] [--prune-repos] [--json]",
-    "  dd-eval rejudge <target1> [target2 ...] [--targets-dir <dir>] [--audit-dir <dir>] [--cells <id1,id2,...>] [--force] [--out <dir>] [--assessment <file>] [--judge <spec> | --judges <spec1,spec2,...>] [--effort <low|medium|high|xhigh|max>] [--concurrency <n>] [--provider-concurrency <n|p:n,...>] [--judge-stage-concurrency <n>] [--host-max-concurrency <n>] [--host-wait-timeout <ms>] [--no-wait-host] [--update-archive] [--benchmarks-file <file>] [--skip-grand-judge] [--no-detach | --detach=false] [--json]  (detached by default)",
+    "  dd-eval rejudge <target1> [target2 ...] [--targets-dir <dir>] [--audit-dir <dir>] [--cells <id1,id2,...>] [--force] [--out <dir>] [--assessment <file>] [--judge <spec> | --judges <spec1,spec2,...>] [--effort <low|medium|high|xhigh|max>] [--concurrency <n>] [--provider-concurrency <n|p:n,...>] [--judge-stage-concurrency <n>] [--host-max-concurrency <n>] [--host-wait-timeout <ms>] [--no-wait-host] [--update-archive] [--benchmarks-file <file>] [--skip-grand-judge] [--no-detach | --detach=false] [--json]  (detached by default; --benchmarks-file upserts per cell including with --cells)",
     "  dd-eval audit <evalDir|archive.tar.zst> [--auditor <harness:model@effort>] [--effort <low|medium|high|xhigh|max>] [--catalog <dir>] [--domains <d1,d2>] [--cells <c1,c2>] [--out <dir>] [--concurrency <n>] [--provider-concurrency <n|p:n,...>] [--host-max-concurrency <n>] [--host-wait-timeout <ms>] [--no-wait-host] [--force] [--no-detach | --detach=false] [--json]  (detached by default)",
     "  dd-eval extract-risks <target1> [target2 ...] [--case <caseId>] [--catalog <dir>] [--auditor <harness:model@effort>] [--effort <low|medium|high|xhigh|max>] [--out <file.md>] [--provider-concurrency <n|p:n,...>] [--host-wait-timeout <ms>] [--no-wait-host] [--json]",
     "  dd-eval report <evalDir|archive.tar.zst>",
@@ -577,10 +585,21 @@ function finalizeRunOutput(opts: {
   }
 
   if (opts.benchmarksFile && opts.report.judgeMode !== "none") {
+    const makeWarnSkipped = (evalId: string, judgeSlug: string) =>
+      (skipped: Array<{ cellId: string; stages: string[] }>): void => {
+        console.error(formatSkippedFailedCellsWarning(skipped, { evalId, judgeSlug }));
+      };
+    const primarySlug = `${opts.report.judgeHarness}${opts.report.judgeModel ? `:${opts.report.judgeModel}` : ""}`;
     const allEntries = [
-      ...buildBenchmarkEntries(opts.report, opts.evalCase, savedArchivePath),
+      ...buildBenchmarkEntries(opts.report, opts.evalCase, savedArchivePath, {
+        onSkippedFailedCells: makeWarnSkipped(opts.report.evalId, primarySlug),
+      }),
       ...opts.additionalResults.flatMap((extra) =>
-        extra.report ? buildBenchmarkEntries(extra.report, opts.evalCase, savedArchivePath) : [],
+        extra.report
+          ? buildBenchmarkEntries(extra.report, opts.evalCase, savedArchivePath, {
+              onSkippedFailedCells: makeWarnSkipped(extra.report.evalId, extra.judgeSlug),
+            })
+          : [],
       ),
     ];
     recordBenchmarkEntries(opts.benchmarksFile, allEntries);
