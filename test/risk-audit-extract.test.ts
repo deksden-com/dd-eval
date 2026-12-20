@@ -15,10 +15,12 @@ import { getFailedJudgmentStages, isAnyStageJudgmentFailed, computeAssessmentHas
 import { rejudgeBatch } from "../src/matrix-runner.js";
 import { renderExecutionSummaryMarkdown, renderMarkdownReport } from "../src/report.js";
 import { auditCellRisks, auditEvalTarget, readCellRiskAudit } from "../src/risk-audit.js";
-import { loadRiskCatalog, validateRiskCatalog } from "../src/risk-catalog.js";
+import { loadRiskCatalog, parseMarkdownFrontmatter, validateRiskCatalog } from "../src/risk-catalog.js";
 import type { CellEvalArtifact, CellRiskAuditReport } from "../src/types.js";
 
 const EVAL_ROOT = fileURLToPath(new URL("..", import.meta.url));
+const L2_CASE_DIR = path.join(EVAL_ROOT, "cases", "task-priority-filter-v3");
+const L3_CASE_DIR = path.join(EVAL_ROOT, "cases", "workspace-roles-and-members-v3");
 const L4_CASE_DIR = path.join(EVAL_ROOT, "cases", "workspace-invitations-v3");
 
 const cleanupDirs: string[] = [];
@@ -205,6 +207,177 @@ describe("Memory Bank Risk Catalog, Parallel Domain Audit, Judge Disputes, and E
     // L4 assessment retains all entries plus RISK-SPECIFY-003
     const l4Assessment = loadAssessmentFile(path.join(L4_CASE_DIR, "assessment.yaml"), "workspace-invitations-v3");
     expect(l4Assessment.scopes.specify?.golden.knownRisks.map((r) => r.id)).toContain("RISK-SPECIFY-003");
+  });
+
+  it("loads and validates the real L2 Memory Bank risk-catalog (v1, 3 domains, 14 entries) and assessment_version", () => {
+    const catalog = validateRiskCatalog(L2_CASE_DIR, "task-priority-filter-v3");
+    expect(catalog.caseId).toBe("task-priority-filter-v3");
+    expect(catalog.catalogVersion).toBe("v1");
+    expect(catalog.domains.map((d) => d.id)).toEqual([
+      "api-sql",
+      "frontend-ux",
+      "planning-and-verify",
+    ]);
+    const totalEntries = catalog.domains.reduce((sum, d) => sum + d.entries.length, 0);
+    expect(totalEntries).toBe(14);
+    expect(catalog.domains.find((d) => d.id === "api-sql")?.entries.map((e) => e.id)).toEqual([
+      "API-01",
+      "API-02",
+      "API-03",
+      "API-04",
+      "API-05",
+    ]);
+    expect(catalog.domains.find((d) => d.id === "frontend-ux")?.entries.map((e) => e.id)).toEqual([
+      "UI-01",
+      "UI-02",
+      "UI-03",
+      "UI-04",
+    ]);
+    expect(catalog.domains.find((d) => d.id === "planning-and-verify")?.entries.map((e) => e.id)).toEqual([
+      "PLAN-01",
+      "PLAN-02",
+      "PLAN-03",
+      "PLAN-04",
+      "PLAN-05",
+    ]);
+    const api05 = catalog.domains.find((d) => d.id === "api-sql")?.entries.find((e) => e.id === "API-05");
+    expect(api05?.severity).toBe("strong");
+    const plan04 = catalog.domains
+      .find((d) => d.id === "planning-and-verify")
+      ?.entries.find((e) => e.id === "PLAN-04");
+    expect(plan04?.body).toContain("GET /workspaces/:workspaceId/members");
+    expect(plan04?.body).toContain("a6b543d0");
+    expect(catalog.domains.find((d) => d.id === "planning-and-verify")?.entries.find((e) => e.id === "PLAN-05")?.severity).toBe("material");
+    expect(catalog.domains.find((d) => d.id === "frontend-ux")?.entries.find((e) => e.id === "UI-03")?.body).toMatch(/in-flight `GET listTasks`/);
+    expect(fs.existsSync(catalog.inboxDir)).toBe(true);
+    expect(catalog.rejectedSummary).toContain("REJ-04");
+    expect(catalog.rejectedSummary).toContain("a6b543d0");
+    expect(catalog.catalogHash).toMatch(/^[a-f0-9]{64}$/);
+
+    // Verify rejected_rules compile cleanly and do not suppress real L2 risk signals
+    const rejPath = path.join(catalog.catalogDir, "rejected", "index.md");
+    const { data: rejData } = parseMarkdownFrontmatter(fs.readFileSync(rejPath, "utf8"), rejPath);
+    const rules = rejData.rejected_rules as Array<{ id: string; pattern: string }>;
+    const compiled = rules.map((r) => ({ id: r.id, re: new RegExp(r.pattern, "i") }));
+    for (const realSignal of [
+      "regression vs a6b543d0 on GET /projects/:projectId/tasks",
+      "400 on invalid JSON body before 404",
+      "broken assertOnlyKeys validation on priority query",
+    ]) {
+      expect(compiled.some((r) => r.re.test(realSignal))).toBe(false);
+    }
+    expect(compiled.find((r) => r.id === "REJ-01")?.re.test("Judge did not return a valid JSON object")).toBe(true);
+
+    // Verify index.md table parity with entry frontmatter
+    const indexLines = fs.readFileSync(path.join(catalog.catalogDir, "index.md"), "utf8").split("\n");
+    const tableRows = indexLines
+      .filter((l) => /^\| `/.test(l))
+      .map((l) => l.split("|").slice(1, -1).map((c) => c.trim().replace(/^`|`$/g, "")));
+    const entries = catalog.domains.flatMap((d) => d.entries);
+    expect(tableRows.length).toBe(entries.length);
+    for (const [id, domain, severity, stagesStr, title] of tableRows) {
+      const entry = entries.find((e) => e.id === id);
+      expect(entry, `missing entry ${id}`).toBeDefined();
+      expect(domain).toBe(entry!.domain);
+      expect(severity).toBe(entry!.severity);
+      expect(stagesStr?.split(",").map((s) => s.trim())).toEqual(entry!.stages);
+      expect(title?.replace(/`/g, "")).toBe(entry!.title);
+    }
+
+    const l2Assessment = loadAssessmentFile(path.join(L2_CASE_DIR, "assessment.yaml"), "task-priority-filter-v3");
+    expect(l2Assessment.assessmentVersion).toBe("v1");
+  });
+
+  it("loads and validates the real L3 Memory Bank risk-catalog (v1, 4 domains, 21 entries) and assessment_version", () => {
+    const catalog = validateRiskCatalog(L3_CASE_DIR, "workspace-roles-and-members-v3");
+    expect(catalog.caseId).toBe("workspace-roles-and-members-v3");
+    expect(catalog.catalogVersion).toBe("v1");
+    expect(catalog.domains.map((d) => d.id)).toEqual([
+      "rbac-migration",
+      "concurrency",
+      "frontend-ux",
+      "planning-and-verify",
+    ]);
+    const totalEntries = catalog.domains.reduce((sum, d) => sum + d.entries.length, 0);
+    expect(totalEntries).toBe(21);
+    expect(catalog.domains.find((d) => d.id === "rbac-migration")?.entries.map((e) => e.id)).toEqual([
+      "RBAC-01",
+      "RBAC-02",
+      "RBAC-03",
+      "RBAC-04",
+      "RBAC-05",
+      "RBAC-06",
+    ]);
+    expect(catalog.domains.find((d) => d.id === "concurrency")?.entries.map((e) => e.id)).toEqual([
+      "CONC-01",
+      "CONC-02",
+      "CONC-03",
+      "CONC-04",
+    ]);
+    expect(catalog.domains.find((d) => d.id === "frontend-ux")?.entries.map((e) => e.id)).toEqual([
+      "UI-01",
+      "UI-02",
+      "UI-03",
+      "UI-04",
+      "UI-05",
+    ]);
+    expect(catalog.domains.find((d) => d.id === "planning-and-verify")?.entries.map((e) => e.id)).toEqual([
+      "PLAN-01",
+      "PLAN-02",
+      "PLAN-03",
+      "PLAN-04",
+      "PLAN-05",
+      "PLAN-06",
+    ]);
+    const rbac06 = catalog.domains.find((d) => d.id === "rbac-migration")?.entries.find((e) => e.id === "RBAC-06");
+    expect(rbac06?.severity).toBe("strong");
+    const conc01 = catalog.domains.find((d) => d.id === "concurrency")?.entries.find((e) => e.id === "CONC-01");
+    expect(conc01?.body).toMatch(/No double-counting with `PLAN-01`/);
+    const plan04 = catalog.domains.find((d) => d.id === "planning-and-verify")?.entries.find((e) => e.id === "PLAN-04");
+    expect(plan04?.body).toMatch(/GET \/members.*readable by/i);
+    expect(plan04?.body).toContain("product/overview.md");
+    expect(catalog.domains.find((d) => d.id === "planning-and-verify")?.entries.find((e) => e.id === "PLAN-06")?.severity).toBe("material");
+    expect(fs.existsSync(catalog.inboxDir)).toBe(true);
+    expect(catalog.rejectedSummary).toContain("REJ-04");
+    expect(catalog.rejectedSummary).toMatch(/rolling.?deploy/i);
+    expect(catalog.catalogHash).toMatch(/^[a-f0-9]{64}$/);
+
+    // Verify rejected_rules compile cleanly and do not suppress real L3 risk signals
+    const rejPath = path.join(catalog.catalogDir, "rejected", "index.md");
+    const { data: rejData } = parseMarkdownFrontmatter(fs.readFileSync(rejPath, "utf8"), rejPath);
+    const rules = rejData.rejected_rules as Array<{ id: string; pattern: string }>;
+    const compiled = rules.map((r) => ({ id: r.id, re: new RegExp(r.pattern, "i") }));
+    for (const realSignal of [
+      "Missing assertOnlyKeys(body, ['role']) on PATCH /members/:userId",
+      "viewer receives 400 on invalid JSON before 403",
+      "owner hits 400 on invalid JSON before 404 for malformed :userId",
+    ]) {
+      expect(compiled.some((r) => r.re.test(realSignal))).toBe(false);
+    }
+    expect(compiled.find((r) => r.id === "REJ-01")?.re.test("Judge did not return a valid JSON object")).toBe(true);
+    expect(compiled.find((r) => r.id === "REJ-04")?.re.test("mixed-version rolling deploy cutover")).toBe(true);
+
+    // Verify index.md table parity with entry frontmatter
+    const indexLines = fs.readFileSync(path.join(catalog.catalogDir, "index.md"), "utf8").split("\n");
+    const tableRows = indexLines
+      .filter((l) => /^\| `/.test(l))
+      .map((l) => l.split("|").slice(1, -1).map((c) => c.trim().replace(/^`|`$/g, "")));
+    const entries = catalog.domains.flatMap((d) => d.entries);
+    expect(tableRows.length).toBe(entries.length);
+    for (const [id, domain, severity, stagesStr, title] of tableRows) {
+      const entry = entries.find((e) => e.id === id);
+      expect(entry, `missing entry ${id}`).toBeDefined();
+      expect(domain).toBe(entry!.domain);
+      expect(severity).toBe(entry!.severity);
+      expect(stagesStr?.split(",").map((s) => s.trim())).toEqual(entry!.stages);
+      expect(title?.replace(/`/g, "")).toBe(entry!.title);
+    }
+
+    const l3Assessment = loadAssessmentFile(
+      path.join(L3_CASE_DIR, "assessment.yaml"),
+      "workspace-roles-and-members-v3",
+    );
+    expect(l3Assessment.assessmentVersion).toBe("v1");
   });
 
   it("rejects duplicate risk IDs, path traversal, and invalid catalog frontmatter", () => {
