@@ -910,7 +910,7 @@ export async function judgeStage(params: {
       effort: params.effort,
       profile: readOnlyProfile,
       ...(codexIsolationEnv ? { env: codexIsolationEnv } : {}),
-      timeoutMs: params.timeoutMs ?? 600_000,
+      timeoutMs: params.timeoutMs ?? 900_000,
       idleTimeoutMs: params.timeoutMs ?? 600_000,
     });
     if (ws.isGitWorktree) {

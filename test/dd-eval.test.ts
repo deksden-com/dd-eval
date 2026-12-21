@@ -1669,4 +1669,70 @@ scopes:
     });
     expect(emptyRiskJudgment.riskChecks).toBeUndefined();
   });
+
+  it("excludes disposable flow-home/*-homes, plugins/cache, worktrees, repo, and .DS_Store from archives while keeping core artifacts", () => {
+    const evalDir = makeTmp("dd-eval-arch-excl-");
+    const cellDir = path.join(evalDir, "cells", "c1");
+    const flowHome = path.join(cellDir, "flow-home");
+    const write = (rel: string, content = "ok\n") => {
+      const full = path.join(evalDir, rel);
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, content);
+    };
+
+    // Preserved artifacts
+    write("eval-state.json", JSON.stringify({ evalId: "eval_excl_test" }));
+    write("cells/c1/diff.patch", "diff --git a/a b/a\n");
+    write("cells/c1/result.bundle", "bundle");
+    write("cells/c1/flow-home/coordinator.sqlite", "sqlite");
+    write("cells/c1/flow-home/coordinator.sqlite-wal", "wal");
+    write("cells/c1/flow-home/coordinator.sqlite-shm", "shm");
+    write("cells/c1/flow-home/runs/run_1/state.json", "{}");
+    write("cells/c1/flow-home/runs/run_1/shared/plan/plan.json", "{}");
+    // Preservation sentinels that must NOT be hit by over-broad slash-crossing excludes
+    write("cells/c1/flow-home/runs/run_1/shared/notes-homes/keep.txt", "keep-homes");
+    write("cells/c1/flow-home/runs/run_1/plugins/cache/keep.txt", "keep-cache");
+    write("cells/c1/flow-home/.DS_Store.bak", "keep-bak");
+
+    // Excluded disposable trees & metadata
+    write("cells/c1/repo/src/index.ts", "checkout");
+    write("cells/c1/flow-home/worktrees/w1/file.ts", "worktree");
+    write("cells/c1/flow-home/codex-homes/run_1/state_5.sqlite", "codex-db");
+    write("cells/c1/flow-home/codex-homes/run_1/plugins/cache/openai/asset.pptx", "big-bin");
+    fs.symlinkSync("/nonexistent/auth.json", path.join(flowHome, "codex-homes", "run_1", "auth.json"));
+    write("cells/c1/flow-home/claude-homes/run_1/cache.json", "claude-cache");
+    write("cells/c1/flow-home/other/plugins/cache/item.bin", "nested-plugin-cache");
+    write("cells/c1/flow-home/plugins/cache/direct.bin", "direct-plugin-cache");
+    write(".DS_Store", "ds");
+    write("cells/c1/flow-home/.DS_Store", "ds");
+
+    const archPath = path.join(makeTmp("dd-eval-arch-out-"), "eval_excl_test.tar.zst");
+    archiveEvalDir(evalDir, { outPath: archPath });
+    const unpacked = extractEvalArchive(archPath);
+    try {
+      const exists = (rel: string) => fs.existsSync(path.join(unpacked.evalDir, rel));
+      expect(exists("eval-state.json")).toBe(true);
+      expect(exists("cells/c1/diff.patch")).toBe(true);
+      expect(exists("cells/c1/result.bundle")).toBe(true);
+      expect(exists("cells/c1/flow-home/coordinator.sqlite")).toBe(true);
+      expect(exists("cells/c1/flow-home/coordinator.sqlite-wal")).toBe(true);
+      expect(exists("cells/c1/flow-home/coordinator.sqlite-shm")).toBe(true);
+      expect(exists("cells/c1/flow-home/runs/run_1/state.json")).toBe(true);
+      expect(exists("cells/c1/flow-home/runs/run_1/shared/plan/plan.json")).toBe(true);
+      expect(exists("cells/c1/flow-home/runs/run_1/shared/notes-homes/keep.txt")).toBe(true);
+      expect(exists("cells/c1/flow-home/runs/run_1/plugins/cache/keep.txt")).toBe(true);
+      expect(exists("cells/c1/flow-home/.DS_Store.bak")).toBe(true);
+
+      expect(exists("cells/c1/repo")).toBe(false);
+      expect(exists("cells/c1/flow-home/worktrees")).toBe(false);
+      expect(exists("cells/c1/flow-home/codex-homes")).toBe(false);
+      expect(exists("cells/c1/flow-home/claude-homes")).toBe(false);
+      expect(exists("cells/c1/flow-home/other/plugins/cache")).toBe(false);
+      expect(exists("cells/c1/flow-home/plugins/cache")).toBe(false);
+      expect(exists(".DS_Store")).toBe(false);
+      expect(exists("cells/c1/flow-home/.DS_Store")).toBe(false);
+    } finally {
+      unpacked.cleanup();
+    }
+  });
 });

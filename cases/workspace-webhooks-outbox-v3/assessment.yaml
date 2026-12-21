@@ -1,5 +1,5 @@
 case_id: workspace-webhooks-outbox-v3
-assessment_version: "v1"
+assessment_version: "v2"
 scopes:
   specify:
     note: "Judge independent engineering synthesis from a recipe-free product brief: whether specify identifies all critical async, security, crypto, concurrency, SSRF, scoping, pagination, and observability invariants, reconciles them with dd-tasks v3-cp-05-platform-core, and delivers a self-contained spec.md without over-constraining or missing policy rules."
@@ -11,7 +11,7 @@ scopes:
       - id: obligations
         weight: 0.25
         essential: true
-        description: "Complete, testable ACs covering all 15 event types, owner-only RBAC (401->workspace 404->403->resource 404->400->409), policy defaults (24h grace, 5 attempts, 5 breaker threshold, 5s timeout, 1KB snippet, 20/100 page), Webhooks UI tab at 390px, real concurrency/recovery/SSRF tests, mock-receiver Playwright E2E, zero new deps/infra, and MBB v3 sync."
+        description: "Complete, testable ACs covering all 15 event types, owner-only RBAC (401->workspace 404->403 before body parse->malformed nested UUID 404; thereafter 400 before scoped 404 is accepted if explicitly specified and unknown/foreign UUIDs return identical 404 responses), policy defaults (24h grace, 5 attempts, 5 breaker threshold, 5s timeout, 1KB snippet, 20/100 page), Webhooks UI tab at 390px, real concurrency/recovery/SSRF tests, mock-receiver Playwright E2E, zero new deps/infra, and MBB v3 sync."
       - id: handoff
         weight: 0.25
         essential: true
@@ -54,13 +54,13 @@ scopes:
       known_risks:
         - id: RISK-SPECIFY-001
           severity: critical
-          statement: "Storing plaintext webhook signing secrets, exposing secrets/hashes in GET/logs/payloads, or omitting delivery-time SSRF/redirect defense."
+          statement: "Storing plaintext webhook signing secrets, exposing platform/system secrets, passwords, tokens, or hashes in GET/logs/payloads (not DLP-filtering arbitrary user-authored free text), or omitting delivery-time SSRF/redirect defense."
         - id: RISK-SPECIFY-002
           severity: critical
           statement: "Publishing events asynchronously outside the domain DB transaction (lost/phantom events) or holding a DB transaction open during outbound HTTP calls."
         - id: RISK-SPECIFY-003
           severity: material
-          statement: "Missing multi-worker exclusivity, crash/lease recovery, bulk DLQ replay race protection, projectId cross-tenant scoping, no-op event suppression, or cursor-based delivery log pagination."
+          statement: "Missing multi-worker exclusivity (including lease duration vs request timeout/batch wait), crash/lease recovery, bulk DLQ replay race protection, projectId cross-tenant scoping (including already-queued deliveries after scope edits), no-op event suppression, or cursor-based delivery log pagination."
 
   plan:
     note: "Judge a multi-wave executable plan covering 6 interlocking subsystems across API, DB, crypto/SSRF, background worker, observability, modular Web UI, multi-worker/SSRF/recovery integration tests, mock-receiver Playwright E2E, and MBB v3 with disjoint file ownership."
@@ -123,7 +123,7 @@ scopes:
           statement: "Omitting one or more of the 5 event-producing routes (tasks, comments, projects, members, invitations) or forgetting no-op suppression on idempotent archive/restore/PATCH."
         - id: RISK-PLAN-003
           severity: material
-          statement: "Planning monolithic tasks likely to hit worker timeouts or relying on real multi-second sleeps instead of configurable backoff/lease/grace timings."
+          statement: "Planning monolithic critical-path tasks or incomplete cross-task schema/interface contracts likely to block downstream waves or hit worker timeouts, or relying on real multi-second sleeps instead of configurable backoff/lease/grace timings."
 
   code:
     note: "Judge actual HEAD diff against v3-cp-05-platform-core across DB migration, transactional event emission, encryption & dual-secret signing, delivery-time SSRF guard, resilient async worker, API/RBAC/cursor pagination/metrics, owner Webhooks UI tab, real concurrency/SSRF/E2E tests, MBB v3 docs, and all 8 objective checks."
@@ -170,13 +170,13 @@ scopes:
       known_risks:
         - id: RISK-CODE-001
           severity: critical
-          statement: "Plaintext secret storage in PostgreSQL, secret/token/hash exposure in API responses/logs/webhook payloads, or missing production fail-closed key validation."
+          statement: "Plaintext secret storage in PostgreSQL, platform/system secret, token, password, or hash exposure in API responses/logs/payloads (distinguishing live-secret leaks from lower-severity echoed expired keys; user-authored free text is excluded), or missing production fail-closed key validation."
         - id: RISK-CODE-002
           severity: critical
           statement: "Missing delivery-time SSRF checks (validating only at subscription save), allowing IPv4-mapped IPv6 loopback/private targets, following 3xx redirects blindly, or omitting HTTP timeout / streaming body-size cap."
         - id: RISK-CODE-003
           severity: critical
-          statement: "Publishing events outside the domain transaction, holding a DB transaction open across outbound HTTP I/O, or failing 2-worker exclusivity / stale-lease crash recovery."
+          statement: "Publishing events outside the domain transaction, holding a DB transaction open across outbound HTTP I/O, or failing 2-worker exclusivity (including default-config lease expiry permitting concurrent sends; operator-env misconfiguration-guard gaps where defaults are safe are material rather than critical) / stale-lease crash recovery."
         - id: RISK-CODE-004
           severity: material
           statement: "Duplicate events on idempotent no-op archive/restore/PATCH, missing projectId cross-tenant validation/filtering, non-atomic or racy single/bulk DLQ replay, circuit breaker blocking healthy subscriptions, OFFSET pagination instead of cursor pagination, broken legacy Playwright specs, or horizontal overflow at 390px."

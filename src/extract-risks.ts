@@ -590,7 +590,7 @@ function prepareExtractRisksPrompt(params: {
     .map((dom) => {
       const rows = dom.entries.map(
         (e) =>
-          `- \`${e.id}\` [${e.severity} | ${e.stages.join(",")}] **${e.title}** (${e.filePath}): ${collapseWhitespace(e.body).slice(0, 1200)}`,
+          `- \`${e.id}\` [${e.severity} | ${e.stages.join(",")}] **${e.title}** (${e.filePath}): ${collapseWhitespace(e.body).slice(0, 4000)}`,
       );
       return `### Domain \`${dom.id}\` (${dom.title})\n${rows.join("\n")}`;
     })

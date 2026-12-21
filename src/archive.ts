@@ -93,6 +93,45 @@ function resolveEvalId(evalDir: string): string {
   return path.basename(evalDir);
 }
 
+function collectArchiveExcludes(evalDir: string): string[] {
+  const excludes = [
+    "--exclude=cells/*/repo",
+    "--exclude=./cells/*/repo",
+    "--exclude=cells/*/flow-home/worktrees",
+    "--exclude=./cells/*/flow-home/worktrees",
+    "--exclude=.DS_Store",
+    "--exclude=*/.DS_Store",
+    "--exclude=*.tar.zst",
+    "--exclude=*.tzst",
+    "--exclude=*.tar.gz",
+    "--exclude=*.tgz",
+  ];
+  const cellsDir = path.join(evalDir, "cells");
+  if (!fs.existsSync(cellsDir)) return excludes;
+  for (const cell of fs.readdirSync(cellsDir, { withFileTypes: true })) {
+    if (!cell.isDirectory()) continue;
+    const flowHome = path.join(cellsDir, cell.name, "flow-home");
+    if (!fs.existsSync(flowHome) || !fs.statSync(flowHome).isDirectory()) continue;
+    for (const entry of fs.readdirSync(flowHome, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      if (entry.name.endsWith("-homes")) {
+        const rel = `cells/${cell.name}/flow-home/${entry.name}`;
+        excludes.push(`--exclude=${rel}`, `--exclude=./${rel}`);
+      } else if (entry.name !== "runs" && entry.name !== "worktrees") {
+        const cacheDir =
+          entry.name === "plugins"
+            ? path.join(flowHome, "plugins", "cache")
+            : path.join(flowHome, entry.name, "plugins", "cache");
+        if (fs.existsSync(cacheDir)) {
+          const rel = path.relative(evalDir, cacheDir).split(path.sep).join("/");
+          excludes.push(`--exclude=${rel}`, `--exclude=./${rel}`);
+        }
+      }
+    }
+  }
+  return excludes;
+}
+
 function prepareArchiveStage(
   evalDirInput: string,
   opts?: { outPath?: string; outDir?: string },
@@ -126,21 +165,7 @@ function prepareArchiveStage(
   try {
     execFileSync(
       "tar",
-      [
-        "-cf",
-        tmpTar,
-        "-C",
-        evalDir,
-        "--exclude=cells/*/repo",
-        "--exclude=./cells/*/repo",
-        "--exclude=cells/*/flow-home/worktrees",
-        "--exclude=./cells/*/flow-home/worktrees",
-        "--exclude=*.tar.zst",
-        "--exclude=*.tzst",
-        "--exclude=*.tar.gz",
-        "--exclude=*.tgz",
-        ".",
-      ],
+      ["-cf", tmpTar, "-C", evalDir, ...collectArchiveExcludes(evalDir), "."],
       { stdio: ["ignore", "pipe", "pipe"] },
     );
 
@@ -213,7 +238,8 @@ function finalizeArchivePrune(
 
 /**
  * Compresses an eval run directory (report.*, eval-state.json, coordinator.sqlite, runs/**, diff.patch, result.bundle)
- * while excluding disposable `cells/<id>/repo` checkouts (~99% of size). Defaults to `zstd -19` (`.tar.zst`).
+ * while excluding disposable `cells/<id>/repo` checkouts, `flow-home/worktrees`, `flow-home/*-homes` (e.g. `codex-homes`),
+ * `plugins/cache`, and `.DS_Store`. Defaults to `zstd -19` (`.tar.zst`).
  */
 export function archiveEvalDir(
   evalDirInput: string,
@@ -251,7 +277,7 @@ export function extractEvalArchive(archivePathInput: string): {
   cleanup: () => void;
 } {
   const archivePath = path.resolve(archivePathInput);
-  if (!fs.existsSync(archivePath)) {
+  if (!fs.existsSync(archivePath) || !fs.statSync(archivePath).isFile()) {
     throw new Error(`Archive not found: ${archivePath}`);
   }
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dd-eval-unpack-"));

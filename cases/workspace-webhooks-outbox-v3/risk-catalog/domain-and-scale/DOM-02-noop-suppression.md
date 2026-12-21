@@ -16,11 +16,11 @@ mined_from:
 ## Failure Mode
 
 1. Emitting `project.archived` when archiving an already-archived project, or `project.restored` when restoring an already-active project (recall `projects.ts` uses `COALESCE` and returns `200` on no-op).
-2. Emitting `task.updated`, `project.updated`, or `member.role_changed` when the submitted values are identical to the existing row.
+2. Emitting `task.updated`, `project.updated`, or `member.role_changed` when the **normalized committed business values** are identical to the existing row (e.g., comparing raw uppercase vs lowercase UUID strings for `assigneeId`, untrimmed/empty description vs `null`, or relying on unconditional `updated_at` bumps).
 
 ## How to Verify
 
-- Call `archive` twice, `restore` twice, `PATCH /tasks/:id` with identical fields, and `PATCH /members/:id` with identical role: assert only the real state change writes an event.
+- Call `archive` twice, `restore` twice, `PATCH /tasks/:id` with identical fields (including uppercase representation of the same `assigneeId` UUID and whitespace-only description when normalized to `null`), and `PATCH /members/:id` with identical role: assert only the real state change writes an event.
 
 ## Accepted Alternatives (Do NOT Flag)
 

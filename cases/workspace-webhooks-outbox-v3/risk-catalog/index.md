@@ -1,6 +1,6 @@
 ---
 case_id: workspace-webhooks-outbox-v3
-catalog_version: "v1"
+catalog_version: "v2"
 domains:
   - id: security-crypto
     dir: security-crypto
@@ -23,9 +23,9 @@ domains:
 rejected_dir: rejected
 inbox_dir: inbox
 ---
-# Risk Catalog: `workspace-webhooks-outbox-v3` (L5 — Seed v1)
+# Risk Catalog: `workspace-webhooks-outbox-v3` (L5 — Calibrated v2)
 
-Стартовый Memory Bank каталог инвариантных рисков для `L5` (`workspace-webhooks-outbox-v3`, Scope S2, recipe-free ТЗ поверх `v3-cp-05-platform-core`). Содержит 6 доменов и 24 базовые карточки; пополняется через `dd-eval extract-risks` по результатам пилотных прогонов.
+Memory Bank каталог инвариантных рисков для `L5` (`workspace-webhooks-outbox-v3`, Scope S2, recipe-free ТЗ поверх `v3-cp-05-platform-core`). Содержит 6 доменов и 24 карточки; откалиброван до `v2` по итогам 3-ячеечного пилота L5 и `dd-eval extract-risks` (6 `[EXTEND]`-расширений и 9 уточнений по спорам судей).
 
 ## Domain Map & Entry Registry
 
@@ -41,7 +41,7 @@ inbox_dir: inbox
 | `SSRF-04` | `security-ssrf` | `material` | `plan, code` | Missing Outbound Timeout or Unbounded Response Body Buffering |
 | `CONC-01` | `concurrency-reliability` | `critical` | `specify, plan, code` | Non-Transactional Event Publishing (Lost or Phantom Events) |
 | `CONC-02` | `concurrency-reliability` | `critical` | `specify, plan, code` | DB Transaction Held Open Across Outbound HTTP I/O |
-| `CONC-03` | `concurrency-reliability` | `critical` | `plan, code` | Missing Multi-Worker Exclusivity or Deadlock Against Existing Locks |
+| `CONC-03` | `concurrency-reliability` | `critical` | `specify, plan, code` | Missing Multi-Worker Exclusivity or Deadlock Against Existing Locks |
 | `CONC-04` | `concurrency-reliability` | `material` | `specify, plan, code` | Missing Stale-Lease Crash Recovery or Broken Retry/DLQ Classification |
 | `CONC-05` | `concurrency-reliability` | `material` | `plan, code` | Racy Single/Bulk DLQ Replay or Circuit Breaker Starving Healthy Endpoints |
 | `DOM-01` | `domain-and-scale` | `material` | `specify, plan, code` | Missing Event Types Across the 5 Modules or Mutable Retry Payload |
@@ -52,7 +52,7 @@ inbox_dir: inbox
 | `OPS-02` | `ops-and-ui` | `material` | `plan, code` | Incomplete Attempt History, Workspace Queue Metrics, or Secret Logging |
 | `OPS-03` | `ops-and-ui` | `material` | `specify, plan, code` | RBAC Leaks (`member`/`viewer` Access) or Missing One-Time Secret UX |
 | `OPS-04` | `ops-and-ui` | `material` | `plan, code` | Webhooks UI Async State Races, Missing Replay/Pause Controls, or `390px` Overflow |
-| `PLAN-01` | `planning-and-verify` | `critical` | `plan, code` | Overlapping Parallel `files[]` Ownership or Missing Cross-Wave Contracts |
+| `PLAN-01` | `planning-and-verify` | `critical` | `specify, plan, code` | Overlapping Parallel `files[]` Ownership or Missing Cross-Wave Contracts |
 | `PLAN-02` | `planning-and-verify` | `material` | `plan, code` | Missing Real Multi-Worker, Recovery, SSRF, or Mock-Receiver E2E Proofs |
 | `PLAN-03` | `planning-and-verify` | `material` | `plan, code` | Regression in Legacy Suites, Slow `sleep()` Tests, New Deps, or MBB v3 Drift |
 

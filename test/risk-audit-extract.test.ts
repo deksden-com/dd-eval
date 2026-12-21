@@ -209,11 +209,11 @@ describe("Memory Bank Risk Catalog, Parallel Domain Audit, Judge Disputes, and E
     expect(l4Assessment.scopes.specify?.golden.knownRisks.map((r) => r.id)).toContain("RISK-SPECIFY-003");
   });
 
-  it("loads and validates the real L5 Memory Bank risk-catalog (v1, 6 domains, 24 entries)", () => {
+  it("loads and validates the real L5 Memory Bank risk-catalog (v2, 6 domains, 24 entries)", () => {
     const l5CaseDir = path.join(EVAL_ROOT, "cases", "workspace-webhooks-outbox-v3");
     const catalog = validateRiskCatalog(l5CaseDir, "workspace-webhooks-outbox-v3");
     expect(catalog.caseId).toBe("workspace-webhooks-outbox-v3");
-    expect(catalog.catalogVersion).toBe("v1");
+    expect(catalog.catalogVersion).toBe("v2");
     expect(catalog.domains.map((d) => d.id)).toEqual([
       "security-crypto",
       "security-ssrf",
@@ -225,9 +225,10 @@ describe("Memory Bank Risk Catalog, Parallel Domain Audit, Judge Disputes, and E
     const totalEntries = catalog.domains.reduce((sum, d) => sum + d.entries.length, 0);
     expect(totalEntries).toBe(24);
     expect(catalog.rejectedSummary).toContain("REJ-03");
+    expect(catalog.rejectedSummary).toContain("REJ-05");
     expect(catalog.catalogHash).toMatch(/^[a-f0-9]{64}$/);
     const l5Assessment = loadAssessmentFile(path.join(l5CaseDir, "assessment.yaml"), "workspace-webhooks-outbox-v3");
-    expect(l5Assessment.assessmentVersion).toBe("v1");
+    expect(l5Assessment.assessmentVersion).toBe("v2");
     expect(l5Assessment.scopes.specify?.golden.acceptedAlternatives.length).toBeGreaterThanOrEqual(2);
     expect(l5Assessment.scopes.code?.golden.knownRisks.map((r) => r.id)).toContain("RISK-CODE-002");
   });

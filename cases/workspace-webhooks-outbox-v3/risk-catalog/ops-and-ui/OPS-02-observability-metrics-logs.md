@@ -16,12 +16,17 @@ mined_from:
 1. Overwriting previous attempt info on retry instead of storing full attempt history (attempt number, timestamp, HTTP status or error class, truncated response snippet <= 1024 bytes, latency ms, correlation/delivery ID).
 2. Missing workspace webhook summary/metrics (status counts, queue lag, subscription health/auto-paused count).
 3. Logging raw webhook secrets, signatures, or full unbounded response bodies in worker logs.
+4. Retaining NUL (`\u0000`) bytes in `response_snippet` destined for a PostgreSQL `TEXT` column, causing attempt `INSERT` failure (SQLSTATE `22021`) that rolls back delivery finalization, loses attempt history, and causes repeated re-delivery even after `HTTP 200 OK`.
+5. Losing started attempt rows on non-exhausted lease reclaim (creating attempt-number gaps when fencing discards the stale completion), or failing to treat `1024` bytes as the upper bound for persisted response snippets (allowing env overrides `> 1024` without clamping/rejecting; overrides `< 1024` for tests are valid).
 
 ## How to Verify
 
 - Trigger a transient `500` then `200` retry: assert attempt history retains BOTH attempt 1 (`500`, snippet, latency) and attempt 2 (`200`, latency).
+- Return `HTTP 200` from a local receiver with `\u0000` in the body: assert attempt finalization commits cleanly with a bounded PG-compatible snippet and no reclaim loop.
+- Trigger non-exhausted stale-lease reclaim after an attempt starts and verify attempt history remains gap-free (and verify env overrides `> 1024` bytes for response snippet cap are clamped or rejected).
 - Inspect workspace metrics response and confirm worker logs emit structured redacted JSON via `lib/logger.ts`.
 
 ## Accepted Alternatives (Do NOT Flag)
 
 - Any clear field naming in attempt history and metrics responses is acceptable as long as all required operational signals are accurately computed and tenant-isolated.
+- Stripping/replacing unsupported NUL/control bytes before persistence OR persisting only allowlisted safe diagnostic values are both valid.

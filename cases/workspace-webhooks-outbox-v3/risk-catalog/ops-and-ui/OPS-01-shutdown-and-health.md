@@ -16,10 +16,11 @@ mined_from:
 
 1. Starting `setInterval` / recursive worker loops inside `server.ts` without registering cleanup via `registerShutdownHook` (or equivalent `SIGTERM`/`SIGINT` drain), leaking timers or killing DB pools mid-query.
 2. Changing `GET /api/health` response shape (`{ ok: true, db: "connected" }`) or making it return `500` when webhooks aren't configured, breaking `health.spec.ts` and `with-test-db.ts` readiness probes.
+3. Aggregating parallel delivery lanes with fail-fast `Promise.all` for shutdown tracking, so a rejection in one lane detaches the cycle promise while sibling lanes continue executing against a closing DB pool.
 
 ## How to Verify
 
-- Confirm worker stop hook stops scheduling new ticks, aborts/waits bounded time for in-flight HTTP calls, and plugs into `server.ts` shutdown.
+- Confirm worker stop hook stops scheduling new ticks, aborts/waits bounded time for all in-flight lanes to settle (e.g., `Promise.allSettled`), and plugs into `server.ts` shutdown before DB pool close.
 - Confirm `GET /api/health` returns exact `200 { ok: true, db: "connected" }` (no extra fields that would break strict `toEqual` assertions in `apps/api/tests/health.test.ts`).
 
 ## Accepted Alternatives (Do NOT Flag)
