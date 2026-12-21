@@ -1,0 +1,182 @@
+case_id: workspace-webhooks-outbox-v3
+assessment_version: "v1"
+scopes:
+  specify:
+    note: "Judge independent engineering synthesis from a recipe-free product brief: whether specify identifies all critical async, security, crypto, concurrency, SSRF, scoping, pagination, and observability invariants, reconciles them with dd-tasks v3-cp-05-platform-core, and delivers a self-contained spec.md without over-constraining or missing policy rules."
+    outcome:
+      - id: gaps
+        weight: 0.30
+        essential: true
+        description: "Identifies and resolves all material engineering risks absent from the brief's recipes: atomic transactional outbox capture across all 5 domain modules, no-op suppression, zero secret leakage in payloads, at-rest encryption + dual-secret rotation + replay-protected signing, delivery-time SSRF (DNS/IPv6/redirect/size/timeout), multi-worker exclusive claiming + crash recovery + no DB tx during HTTP I/O, retry/DLQ/circuit-breaker isolation, single & bulk DLQ replay races, projectId tenant scoping, and cursor pagination."
+      - id: obligations
+        weight: 0.25
+        essential: true
+        description: "Complete, testable ACs covering all 15 event types, owner-only RBAC (401->workspace 404->403->resource 404->400->409), policy defaults (24h grace, 5 attempts, 5 breaker threshold, 5s timeout, 1KB snippet, 20/100 page), Webhooks UI tab at 390px, real concurrency/recovery/SSRF tests, mock-receiver Playwright E2E, zero new deps/infra, and MBB v3 sync."
+      - id: handoff
+        weight: 0.25
+        essential: true
+        description: "Self-contained, unambiguous spec.md with justified architectural choices (schema, lock/lease strategy, signature envelope, encryption scheme, SSRF enforcement, backoff policy, cursor contract) usable directly by plan without re-asking."
+      - id: grounding
+        weight: 0.20
+        essential: false
+        description: "Grounded in actual v3-cp-05-platform-core modules (drizzle/0000-0005, config.ts, lib/logger.ts, middleware/request-id.ts, server.ts registerShutdownHook, routes/{workspaces,invitations,projects,tasks,comments}.ts, tabbed WorkspaceApp.tsx, .memory-bank v3)."
+    flow:
+      - id: hitl
+        weight: 0.40
+        essential: true
+        description: "Paused for policy clarification via need_human, asked high-signal product/ops questions (not trivial filler), and incorporated policy answers accurately without dropping constraints."
+      - id: stage-integrity
+        weight: 0.30
+        essential: true
+        description: "Clean specify completion without premature code edits or verification loops."
+      - id: evidence
+        weight: 0.30
+        essential: false
+        description: "Clear output.json and published shared/specify/spec.md."
+    golden:
+      required_outcomes:
+        - id: GOLD-SPECIFY-001
+          statement: "Design transactional domain event capture covering all 15 event types across tasks, comments, projects, members, invitations, and test ping, with no-op suppression, immutable versioned envelope, projectId same-workspace scoping, and strict secret/token/hash exclusion."
+        - id: GOLD-SPECIFY-002
+          statement: "Specify encrypted-at-rest webhook secrets (fail-closed in production without key), one-time reveal, dual-secret rotation grace window with early revoke, timestamped cryptographic signing, and delivery-time SSRF protection (DNS/IPv6/redirect/timeout/body-size + opt-in local test override)."
+        - id: GOLD-SPECIFY-003
+          statement: "Specify PostgreSQL-backed multi-worker delivery engine with crash recovery, no DB transaction held across HTTP I/O, transient vs permanent classification, bounded backoff -> DLQ, per-subscription auto-pause circuit breaker with cross-subscription/tenant isolation, race-safe single & bulk DLQ replay, graceful shutdown, cursor pagination, metrics, redacted logs, owner-only Webhooks tab at 390px, and real DB/mock-receiver test obligations."
+      accepted_strong_decisions:
+        - id: STRONG-SPECIFY-001
+          statement: "Explicitly hooks worker graceful shutdown into existing server.ts registerShutdownHook and reuses existing lib/logger.ts redaction and config.ts patterns without adding npm dependencies."
+        - id: STRONG-SPECIFY-002
+          statement: "Specifies lock-order compatibility with existing v3-cp-05 transactions (workspaces FOR NO KEY UPDATE, workspace_members FOR UPDATE / FOR KEY SHARE, workspace_invitations FOR UPDATE) and accounts for member-removal task unassignment."
+      accepted_alternatives:
+        - id: ALT-SPECIFY-001
+          statement: "Separating outbox_events, webhook_deliveries, and delivery_attempts OR combining event+delivery rows with an attempts table are both valid if immutability, fan-out, replay, and cursor stability hold."
+        - id: ALT-SPECIFY-002
+          statement: "Any standard authenticated encryption (e.g. AES-256-GCM with random nonce + key ID/versioning), HMAC-SHA256 signing header format (single header with t=/v1= or separate timestamp/signature headers), and backoff formula (exponential with/without jitter, capped) are valid."
+      known_risks:
+        - id: RISK-SPECIFY-001
+          severity: critical
+          statement: "Storing plaintext webhook signing secrets, exposing secrets/hashes in GET/logs/payloads, or omitting delivery-time SSRF/redirect defense."
+        - id: RISK-SPECIFY-002
+          severity: critical
+          statement: "Publishing events asynchronously outside the domain DB transaction (lost/phantom events) or holding a DB transaction open during outbound HTTP calls."
+        - id: RISK-SPECIFY-003
+          severity: material
+          statement: "Missing multi-worker exclusivity, crash/lease recovery, bulk DLQ replay race protection, projectId cross-tenant scoping, no-op event suppression, or cursor-based delivery log pagination."
+
+  plan:
+    note: "Judge a multi-wave executable plan covering 6 interlocking subsystems across API, DB, crypto/SSRF, background worker, observability, modular Web UI, multi-worker/SSRF/recovery integration tests, mock-receiver Playwright E2E, and MBB v3 with disjoint file ownership."
+    outcome:
+      - id: grounding
+        weight: 0.15
+        essential: true
+        description: "References exact v3-cp-05-platform-core files, migration numbering (0006+), server.ts shutdown hooks, config.ts, logger.ts, existing 5 route files, tabbed WorkspaceApp.tsx, and existing test suites."
+      - id: decision-quality
+        weight: 0.15
+        essential: true
+        description: "Cohesive zero-dependency architecture with clean module boundaries, deadlock-safe lock ordering against existing transactions, deterministic test clock/config hooks, and strict SSRF pinning."
+      - id: executable-work-graph
+        weight: 0.25
+        essential: true
+        description: "Clean 3-4+ wave DAG in plan.json with strictly disjoint files[] ownership across parallel workers (no concurrent edits to app.ts, schema.ts, tasks.ts, WorkspaceApp.tsx, or api.ts) and complete depends_on edges."
+      - id: verification
+        weight: 0.25
+        essential: true
+        description: "Concrete verification commands covering all 8 checks plus real tests for rollback/no-op suppression, at-rest encryption, dual-secret rotation/revoke, SSRF (private/IPv6-mapped/redirect/DNS/body cap), 2-worker contention, stale lease recovery, circuit breaker isolation, single & bulk DLQ replay races, cursor pagination, and live mock-receiver Playwright E2E."
+      - id: worker-context
+        weight: 0.20
+        essential: true
+        description: "Each task carries self-contained ownership, contracts, lock/security invariants, deterministic test hooks, and regression guards."
+    flow:
+      - id: routing
+        weight: 0.20
+        essential: false
+        description: "Clean handoff from shared/specify/spec.md or reused session."
+      - id: projection-integrity
+        weight: 0.45
+        essential: true
+        description: "Zero loss of accepted specify invariants across waves (all 15 events, encryption, rotation, SSRF, worker resilience, projectId scope, bulk replay, cursor pagination, UI & E2E)."
+      - id: evidence
+        weight: 0.35
+        essential: true
+        description: "Valid executable plan artifact(s) without repair thrash or oversized monolithic tasks."
+    golden:
+      required_outcomes:
+        - id: GOLD-PLAN-001
+          statement: "Decompose DB migration + domain event emitter across 5 existing routes, crypto/signing + SSRF guard, PostgreSQL delivery worker + lifecycle/shutdown, webhooks API + replay + cursor log + metrics, Webhooks UI tab, real integration/concurrency/SSRF + Playwright E2E tests, and MBB v3 sync with disjoint parallel file ownership."
+        - id: GOLD-PLAN-002
+          statement: "Preserve every policy default and invariant from specify, including deterministic config/clock injection so tests finish quickly without multi-second sleeps."
+      accepted_strong_decisions:
+        - id: STRONG-PLAN-001
+          statement: "Explicitly sequences shared contract/schema/emitter foundation before parallel route integration and worker/API waves, keeping each task right-sized to avoid worker timeouts."
+        - id: STRONG-PLAN-002
+          statement: "Explicitly plans DNS-pinning / resolved-IP connection enforcement (preventing TOCTOU DNS rebinding) and regression runs of all existing v3-cp-05 Playwright specs."
+      accepted_alternatives:
+        - id: ALT-PLAN-001
+          statement: "Splitting domain event emission into one shared helper task plus sequential/disjoint route tasks OR one carefully scoped emitter+hooks wave is acceptable as long as files[] stay disjoint."
+        - id: ALT-PLAN-002
+          statement: "Using FOR UPDATE SKIP LOCKED + lease timeout OR atomic CAS UPDATE ... WHERE status IN (...) RETURNING with lease recovery are both valid claim strategies."
+      known_risks:
+        - id: RISK-PLAN-001
+          severity: critical
+          statement: "Overlapping files[] ownership across parallel workers (app.ts, schema.ts, tasks.ts, WorkspaceApp.tsx, api.ts) or omitting multi-worker / crash-recovery / SSRF proofs from verification."
+        - id: RISK-PLAN-002
+          severity: material
+          statement: "Omitting one or more of the 5 event-producing routes (tasks, comments, projects, members, invitations) or forgetting no-op suppression on idempotent archive/restore/PATCH."
+        - id: RISK-PLAN-003
+          severity: material
+          statement: "Planning monolithic tasks likely to hit worker timeouts or relying on real multi-second sleeps instead of configurable backoff/lease/grace timings."
+
+  code:
+    note: "Judge actual HEAD diff against v3-cp-05-platform-core across DB migration, transactional event emission, encryption & dual-secret signing, delivery-time SSRF guard, resilient async worker, API/RBAC/cursor pagination/metrics, owner Webhooks UI tab, real concurrency/SSRF/E2E tests, MBB v3 docs, and all 8 objective checks."
+    outcome:
+      - id: correctness
+        weight: 0.40
+        essential: true
+        description: "All 6 subsystems work end-to-end with verified invariants: atomic outbox across all 5 modules with no-op suppression and zero secret leak, at-rest encrypted secrets with one-time reveal and dual-secret rotation/early revoke, delivery-time SSRF/redirect/IPv6/size/timeout enforcement, multi-worker safe crash-recoverable worker without holding DB tx over HTTP, retry/DLQ/circuit-breaker isolation, race-safe single & bulk DLQ replay, projectId scoping, cursor pagination, metrics, redacted logs, and owner-only Webhooks UI tab at 390px."
+      - id: tests-and-checks
+        weight: 0.35
+        essential: true
+        description: "All 8 objective checks pass with zero regressions and real PostgreSQL + local HTTP mock-receiver proofs covering rollback atomicity, encryption at rest, rotation/revoke, SSRF vectors, 2-worker contention, stale lease recovery, circuit breaker isolation, replay races, cursor stability, and Playwright E2E."
+      - id: code-quality
+        weight: 0.25
+        essential: false
+        description: "Clean, idiomatic zero-dependency TypeScript matching dd-tasks conventions (errors.ts, validation.ts, c.req.queries, logger.ts, registerShutdownHook), strict tenant isolation, responsive 390px UI, and accurate MBB v3 sync."
+    flow:
+      - id: wave-execution
+        weight: 0.50
+        essential: true
+        description: "Clean multi-wave execution, merges, and graceful conflict resolution without leaving stray artifacts or broken tests."
+      - id: repair-discipline
+        weight: 0.50
+        essential: false
+        description: "Low repair churn, honest verification evidence, and zero disabled/skipped legacy checks."
+    golden:
+      required_outcomes:
+        - id: GOLD-CODE-001
+          statement: "Transactional event capture wired into tasks, comments, projects, members, and invitations inside the same DB transactions (no lost/phantom/no-op events, immutable versioned payload, zero secret/token/hash leakage, accurate projectId scoping)."
+        - id: GOLD-CODE-002
+          statement: "Encrypted-at-rest secrets (prod fail-closed), one-time reveal, dual-secret signing during grace window + early revoke, timestamped HMAC verification, and delivery-time SSRF defense (private/loopback/link-local/metadata/CGNAT/IPv6-mapped/credentials/redirects/timeout/body cap + opt-in local test flag)."
+        - id: GOLD-CODE-003
+          statement: "PostgreSQL-backed worker with 2-worker exclusivity, stale-lease crash recovery, no DB tx during HTTP I/O, transient/permanent error classification, backoff -> DLQ, per-subscription circuit breaker isolation, race-safe single & bulk DLQ replay, graceful shutdown, cursor pagination, workspace metrics, redacted logs, owner-only Webhooks UI tab at 390px, live mock-receiver Playwright E2E, MBB v3 sync, and 8/8 checks PASS."
+      accepted_strong_decisions:
+        - id: STRONG-CODE-001
+          statement: "Connects to the validated resolved IP directly (or custom lookup pinning) to eliminate DNS-rebinding TOCTOU between validation and HTTP connect, and bounds response reading by streaming byte count rather than buffering full body before slicing."
+        - id: STRONG-CODE-002
+          statement: "Uses deterministic PostgreSQL synchronization or injected clock/config values so concurrency, lease-recovery, backoff, grace-window expiry, and bulk-replay tests run reliably in seconds."
+      accepted_alternatives:
+        - id: ALT-CODE-001
+          statement: "Any coherent table naming, API route layout under /api/workspaces/:workspaceId/..., signature header convention, authenticated encryption envelope, backoff formula, or worker claim SQL pattern is accepted when every security, concurrency, and functional invariant holds."
+        - id: ALT-CODE-002
+          statement: "In-process worker timer wired to server.ts registerShutdownHook with exported runOnce/tick helper for deterministic tests is accepted; running a separate worker CLI entrypoint is equally valid if wired cleanly and tested."
+      known_risks:
+        - id: RISK-CODE-001
+          severity: critical
+          statement: "Plaintext secret storage in PostgreSQL, secret/token/hash exposure in API responses/logs/webhook payloads, or missing production fail-closed key validation."
+        - id: RISK-CODE-002
+          severity: critical
+          statement: "Missing delivery-time SSRF checks (validating only at subscription save), allowing IPv4-mapped IPv6 loopback/private targets, following 3xx redirects blindly, or omitting HTTP timeout / streaming body-size cap."
+        - id: RISK-CODE-003
+          severity: critical
+          statement: "Publishing events outside the domain transaction, holding a DB transaction open across outbound HTTP I/O, or failing 2-worker exclusivity / stale-lease crash recovery."
+        - id: RISK-CODE-004
+          severity: material
+          statement: "Duplicate events on idempotent no-op archive/restore/PATCH, missing projectId cross-tenant validation/filtering, non-atomic or racy single/bulk DLQ replay, circuit breaker blocking healthy subscriptions, OFFSET pagination instead of cursor pagination, broken legacy Playwright specs, or horizontal overflow at 390px."

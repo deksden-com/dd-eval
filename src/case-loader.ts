@@ -334,12 +334,12 @@ export function loadEvalCase(caseDirInput: string): EvalCase {
   const taskPrompt = fs.readFileSync(taskMdPath, "utf8").trim();
   if (!taskPrompt) throw new EvalCaseError(`task.md is empty in ${caseDir}`);
 
-  const VALID_TIERS = new Set(["L1", "L2", "L3", "L4"]);
+  const VALID_TIERS = new Set(["L1", "L2", "L3", "L4", "L5"]);
   let tier: EvalCase["tier"];
   if (doc.tier !== undefined && doc.tier !== null) {
     const rawTier = String(doc.tier).trim();
     if (!VALID_TIERS.has(rawTier)) {
-      throw new EvalCaseError(`case.yaml: 'tier' must be one of L1, L2, L3, L4 (got "${rawTier}")`);
+      throw new EvalCaseError(`case.yaml: 'tier' must be one of L1, L2, L3, L4, L5 (got "${rawTier}")`);
     }
     tier = rawTier as EvalCase["tier"];
   }
@@ -397,7 +397,7 @@ export function loadCaseCatalog(casesRoot: string): EvalCase[] {
     if (!fs.existsSync(path.join(dir, "case.yaml"))) continue;
     cases.push(loadEvalCase(dir));
   }
-  const tierOrder: Record<string, number> = { L1: 1, L2: 2, L3: 3, L4: 4 };
+  const tierOrder: Record<string, number> = { L1: 1, L2: 2, L3: 3, L4: 4, L5: 5 };
   return cases.sort((a, b) => {
     const ta = tierOrder[a.tier ?? ""] ?? 99;
     const tb = tierOrder[b.tier ?? ""] ?? 99;

@@ -76,7 +76,7 @@ export interface EvalCase {
   flow: string;
   stopAfterStage?: string;
   title?: string;
-  tier?: "L1" | "L2" | "L3" | "L4";
+  tier?: "L1" | "L2" | "L3" | "L4" | "L5";
   complexity?: number;
   tags?: string[];
   targetAspects?: string[];

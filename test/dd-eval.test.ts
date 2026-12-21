@@ -480,16 +480,17 @@ scopes:
     expect(fs.readFileSync(path.join(outDir, "report.json"), "utf8")).toBe(existingReport);
   }, 40_000);
 
-  it("supports L1-L4 catalog, profile:<name>@<flow> routing, investigative judge worktree isolation, and .tar.zst archive + rejudge", async () => {
-    // 1. Catalog loads all existing cases with tier ordering L1 -> L2 -> L3 -> L4
+  it("supports L1-L5 catalog, profile:<name>@<flow> routing, investigative judge worktree isolation, and .tar.zst archive + rejudge", async () => {
+    // 1. Catalog loads all existing cases with tier ordering L1 -> L2 -> L3 -> L4 -> L5
     const catalog = loadCaseCatalog(path.join(EVAL_ROOT, "cases"));
     expect(catalog.map((c) => c.id)).toEqual([
       "task-priority",
       "task-priority-filter-v3",
       "workspace-roles-and-members-v3",
       "workspace-invitations-v3",
+      "workspace-webhooks-outbox-v3",
     ]);
-    expect(catalog.map((c) => c.tier)).toEqual(["L1", "L2", "L3", "L4"]);
+    expect(catalog.map((c) => c.tier)).toEqual(["L1", "L2", "L3", "L4", "L5"]);
 
     // 2. Profile matrix parsing (`profile:<name>@<flow>`)
     const pCells = parseMatrixSpec("profile:codex-sol-luna@sdlc-deep,profile:agy-neon-hydrogen");
@@ -857,6 +858,26 @@ scopes:
     expect(l4Case.assessment.scopes.specify).toBeDefined();
     expect(l4Case.assessment.scopes.plan).toBeDefined();
     expect(l4Case.assessment.scopes.code).toBeDefined();
+
+    // Validates L5 case workspace-webhooks-outbox-v3 fields & assessment scopes
+    const l5Dir = path.resolve(EVAL_ROOT, "cases", "workspace-webhooks-outbox-v3");
+    const l5Case = loadEvalCase(l5Dir);
+    expect(l5Case.id).toBe("workspace-webhooks-outbox-v3");
+    expect(l5Case.tier).toBe("L5");
+    expect(l5Case.complexity).toBe(5);
+    expect(l5Case.baseRef).toBe("f62919ed576048bad44a4b62482695dca69f5c02");
+    expect(l5Case.checks.length).toBe(8);
+    expect(l5Case.targetAspects).toContain("ops-observability");
+    for (const scopeName of ["specify", "plan", "code"] as const) {
+      const scope = l5Case.assessment.scopes[scopeName];
+      expect(scope).toBeDefined();
+      const outcomeSum = scope.outcome.reduce((s, c) => s + c.weight, 0);
+      const flowSum = scope.flow.reduce((s, c) => s + c.weight, 0);
+      expect(outcomeSum).toBeCloseTo(1.0, 6);
+      expect(flowSum).toBeCloseTo(1.0, 6);
+    }
+    expect(l5Case.hitl.rules.some((r) => r.stage === "specify")).toBe(true);
+    expect(l5Case.hitl.rules.some((r) => r.stage === "merge" && r.approve)).toBe(true);
   }, 60_000);
 
   it("supports multi-judge parallel rejudge, bounded batch concurrency, immutable archives, and flag validation", async () => {

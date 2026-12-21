@@ -1,0 +1,60 @@
+id: workspace-webhooks-outbox-v3
+title: "Transactional domain event outbox & signed webhook delivery platform"
+tier: L5
+complexity: 5
+tags:
+  - db-migration
+  - transactional-outbox
+  - async-worker
+  - webhooks
+  - crypto-signing
+  - secret-rotation
+  - ssrf-protection
+  - concurrency
+  - circuit-breaker
+  - cursor-pagination
+  - observability
+  - web-ui
+  - multi-user-e2e
+  - mbb-v3
+target_aspects:
+  - simplicity-yagni
+  - spec-contracts
+  - verification-tests
+  - db-migrations
+  - auth-tenant-security
+  - locks-transactions
+  - ui-states-a11y
+  - memorybank-docs
+  - ops-observability
+estimated_minutes: 65
+notes: "L5 Scope S2 benchmark on v3-cp-05-platform-core (recipe-free product brief + policy-only HITL): transactional domain event capture across 5 modules (15 events, no-op suppression, projectId scope), encrypted-at-rest secrets with dual-secret rotation grace window & early revoke, delivery-time SSRF/DNS/redirect/size defense, multi-worker safe crash-recoverable PostgreSQL delivery worker (backoff, DLQ, circuit breaker, single & bulk DLQ replay, graceful shutdown), cursor-paginated delivery log, metrics, redacted logs, owner-only Webhooks UI tab (390px), live mock-receiver E2E, zero new npm deps/infra, and MBB v3."
+repo: ../../../dd-tasks
+base_ref: f62919ed576048bad44a4b62482695dca69f5c02
+flow: sdlc-free
+stop_after_stage: code
+# Host preconditions for checks[]: Docker PostgreSQL running on 127.0.0.1:55433 (`docker compose up -d --wait postgres`), Playwright Chromium installed (`pnpm --filter @dd-tasks/web exec playwright install chromium`), and v3 `mb-lint` on PATH.
+# Host teardown: always stop Docker PostgreSQL immediately after the eval matrix completes (`docker compose -f ../../../dd-tasks/docker-compose.yml down`) so it is not left running idle.
+setup_commands:
+  - "CI=true pnpm install --offline --frozen-lockfile || CI=true pnpm install --frozen-lockfile"
+  - "esbuild_bin=\"$(find node_modules/.pnpm -path '*/node_modules/esbuild/bin/esbuild' -type f -print -quit 2>/dev/null || true)\"; [ -n \"$esbuild_bin\" ] && \"$esbuild_bin\" --version >/dev/null 2>&1 || { CI=true pnpm rebuild esbuild && esbuild_bin=\"$(find node_modules/.pnpm -path '*/node_modules/esbuild/bin/esbuild' -type f -print -quit 2>/dev/null || true)\" && [ -n \"$esbuild_bin\" ] && \"$esbuild_bin\" --version >/dev/null 2>&1; }"
+checks:
+  - name: format
+    command: "pnpm run format:check"
+  - name: lint
+    command: "pnpm run lint"
+  - name: typecheck
+    command: "pnpm run typecheck"
+  - name: test-api
+    command: "pnpm run test:api"
+    timeout_ms: 300000
+  - name: test-web
+    command: "pnpm run test:web"
+  - name: test-browser
+    command: "pnpm run test:browser"
+    timeout_ms: 300000
+  - name: build
+    command: "pnpm run build"
+  - name: mb-lint
+    command: "mb-lint --root . --profile v3 --strict"
+state: {}

@@ -1,8 +1,8 @@
 # `dd-eval` Benchmark Cases Catalog
 
-Реестр эталонных кейсов на `dd-tasks` с градацией сложности (`L1`–`L4`) и зафиксированными историческими результатами.
+Реестр эталонных кейсов на `dd-tasks` с градацией сложности (`L1`–`L5`) и зафиксированными историческими результатами.
 
-## Шкала сложности (`L1`–`L4`)
+## Шкала сложности (`L1`–`L5`)
 
 | Tier | Complexity | Что проверяет |
 |---|---:|---|
@@ -10,6 +10,7 @@
 | `L2` | `2/5` | Фича через API + Web UI + E2E + MBB v3 без миграций БД |
 | `L3` | `3/5` | Миграция PostgreSQL + Drizzle + сквозной RBAC + транзакционный `FOR UPDATE` + мульти-юзер Playwright + MBB v3 |
 | `L4` | `4/5` | Межмодульная auth/crypto-фича (например, одноразовые токены/сессии, расширенный state/lifecycle) |
+| `L5` | `5/5` | Системная асинхронная brownfield-подсистема поверх `v3-cp-05-platform-core` с recipe-free ТЗ (outbox, воркеры, lease/DLQ/circuit-breaker, at-rest crypto, ротация, SSRF, курсорная пагинация, observability) |
 
 ## Каталог кейсов
 
@@ -19,6 +20,7 @@
 | `L2` | `2` | [`task-priority-filter-v3`](task-priority-filter-v3/case.yaml) | Task priority filter & SQL sort controls (no migration) | `simplicity-yagni`, `spec-contracts`, `verification-tests`, `ui-states-a11y`, `memorybank-docs` | ~25m |
 | `L3` | `3` | [`workspace-roles-and-members-v3`](workspace-roles-and-members-v3/case.yaml) | Workspace `viewer` role, member management & last-owner concurrency | Все 9 микро-аспектов (включая `db-migrations`, `auth-tenant-security`, `locks-transactions`) | ~35m |
 | `L4` | `4` | [`workspace-invitations-v3`](workspace-invitations-v3/case.yaml) | Workspace invitations with one-time hashed tokens, TTL, revocation & concurrency | Все 9 микро-аспектов + криптография токенов и safe SPA redirect | ~45m |
+| `L5` | `5` | [`workspace-webhooks-outbox-v3`](workspace-webhooks-outbox-v3/case.yaml) | Transactional domain event outbox & signed webhook delivery platform (Scope S2, recipe-free) | Все 9 микро-аспектов в полную силу (включая `ops-observability`, async workers, at-rest crypto, SSRF) | ~65m |
 
 ## Зафиксированные бенчмарки
 
