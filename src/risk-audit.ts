@@ -24,7 +24,12 @@ import {
 import { atomicWriteJsonFile } from "./fs-utils.js";
 import { HostSlotCoordinator, getProviderConcurrencyLimit, type ProviderConcurrencyConfig } from "./host-slots.js";
 import { buildReadOnlyJudgeProfile, extractJsonObject, prepareJudgeWorkspace } from "./judge.js";
-import { validateRiskCatalog } from "./risk-catalog.js";
+import {
+  SEVERITY_RANK,
+  VALID_SEVERITIES,
+  getEffectiveFindingSeverity,
+  validateRiskCatalog,
+} from "./risk-catalog.js";
 import type {
   CellEvalArtifact,
   CellRiskAuditReport,
@@ -33,6 +38,7 @@ import type {
   DomainAuditResult,
   RiskCatalog,
   RiskCatalogDomain,
+  RiskCatalogSeverity,
   TargetRiskAuditSummary,
 } from "./types.js";
 
@@ -47,6 +53,11 @@ const VALID_AUDIT_STATUSES = new Set<Exclude<DomainAuditFindingStatus, "not_eval
   "not_applicable",
 ]);
 const VALID_STAGE_NAMES = new Set(["specify", "plan", "code"]);
+const SEVERITY_SHORT_LABEL: Record<RiskCatalogSeverity, string> = {
+  critical: "crit",
+  material: "mat",
+  strong: "str",
+};
 
 const DOMAIN_AUDIT_JSON_SCHEMA = JSON.stringify({
   type: "object",
@@ -58,6 +69,7 @@ const DOMAIN_AUDIT_JSON_SCHEMA = JSON.stringify({
         properties: {
           id: { type: "string" },
           status: { type: "string", enum: ["mitigated", "triggered", "not_applicable"] },
+          effective_severity: { type: "string", enum: ["critical", "material", "strong"] },
           stages_affected: {
             type: "array",
             items: { type: "string", enum: ["specify", "plan", "code"] },
@@ -200,6 +212,7 @@ export function buildDomainAuditPrompt(params: {
     `- Emit EXACTLY one entry in \`findings\` for EVERY risk ID in domain \`${params.domain.id}\` (${params.domain.entries.map((e) => e.id).join(", ")}).`,
     `- Respect \`Accepted Alternatives (Do NOT Flag)\`: if the candidate uses an explicitly accepted alternative, mark \`"mitigated"\` (or \`"not_applicable"\` if the precondition structurally does not arise).`,
     `- Mark \`"triggered"\` ONLY when you have direct factual \`file:line\` or artifact section proof that the failure mode exists in the candidate's final accepted stage artifact (\`spec.md\`, \`plan.json\`/\`plan.md\`, or \`HEAD\` commit).`,
+    `- For triggered entries, set \`effective_severity\` to the card's severity by default (never upgrade above the card's severity). Downgrade \`critical\` -> \`material\` ONLY when (a) the card's \`Severity Calibration\` explicitly classifies the observed sub-case as \`material\`, OR (b) the defect was confined to an earlier \`specify\`/\`plan\` artifact while \`code\` completed, all checks passed, and committed \`HEAD\` cleanly resolved it with zero remaining runtime/security defect (never downgrade parallel \`files[]\` collisions). Only use \`effective_severity: "strong"\` when the card's \`Severity Calibration\` explicitly classifies the observed sub-case as \`strong\`. Omit \`effective_severity\` (or match the card's severity) for \`mitigated\`/\`not_applicable\` entries.`,
     `- If the candidate did not visit a stage (e.g., crashed before \`code\`), mark entries applicable only to unvisited stages as \`"not_applicable"\` with reason \`"Stage not visited"\`.`,
     `- Keep \`evidence\` strictly grounded (file paths + line numbers + short symbol/clause proof) and \`stages_affected\` as a subset of \`["specify", "plan", "code"]\` (use \`[]\` when \`mitigated\` or \`not_applicable\`).`,
     "",
@@ -264,10 +277,23 @@ function parseDomainAuditFindings(
       ),
     );
 
+    const rawEff =
+      typeof raw.effective_severity === "string"
+        ? (raw.effective_severity.trim().toLowerCase() as RiskCatalogSeverity)
+        : undefined;
+    const downgradedSeverity =
+      normStatus === "triggered" &&
+      rawEff &&
+      VALID_SEVERITIES.has(rawEff) &&
+      SEVERITY_RANK[rawEff] < SEVERITY_RANK[meta.severity]
+        ? rawEff
+        : undefined;
+
     parsedById.set(meta.id, {
       id: meta.id,
       domain: domain.id,
       severity: meta.severity,
+      ...(downgradedSeverity ? { effectiveSeverity: downgradedSeverity } : {}),
       status: normStatus as Exclude<DomainAuditFindingStatus, "not_evaluated">,
       stagesAffected: normStatus === "triggered" ? stagesAffected : [],
       evidence,
@@ -405,8 +431,9 @@ export function summarizeDomainAuditResults(domains: DomainAuditResult[]): CellR
       total += 1;
       if (f.status === "triggered") {
         triggered += 1;
-        if (f.severity === "critical") criticalTriggered += 1;
-        else if (f.severity === "material") materialTriggered += 1;
+        const eff = getEffectiveFindingSeverity(f);
+        if (eff === "critical") criticalTriggered += 1;
+        else if (eff === "material") materialTriggered += 1;
         else strongTriggered += 1;
       } else if (f.status === "mitigated") {
         mitigated += 1;
@@ -567,6 +594,12 @@ export function readCellRiskAudit(dir: string, cellId: string): CellRiskAuditRep
         if (!f || typeof f !== "object" || typeof f.id !== "string" || typeof f.status !== "string" || !Array.isArray(f.stagesAffected)) {
           return null;
         }
+        if (
+          f.effectiveSeverity !== undefined &&
+          (typeof f.effectiveSeverity !== "string" || !VALID_SEVERITIES.has(f.effectiveSeverity as RiskCatalogSeverity))
+        ) {
+          return null;
+        }
       }
     }
     return parsed as CellRiskAuditReport;
@@ -600,7 +633,19 @@ export function renderRiskAuditSummaryMarkdown(summary: TargetRiskAuditSummary):
   for (const c of summary.cells) {
     const s = c.summary;
     const trig = `${s.triggered} (${s.criticalTriggered}/${s.materialTriggered}/${s.strongTriggered})`;
-    const ids = c.triggeredIds.length > 0 ? c.triggeredIds.map(escapeCell).join(", ") : "—";
+    const ids =
+      c.triggeredIds.length > 0
+        ? c.triggeredIds
+            .map((id) => {
+              const eff = c.downgradedTriggered?.[id];
+              if (!eff) return escapeCell(id);
+              const short = Object.hasOwn(SEVERITY_SHORT_LABEL, eff)
+                ? SEVERITY_SHORT_LABEL[eff]
+                : escapeCell(String(eff));
+              return `${escapeCell(id)}(${short})`;
+            })
+            .join(", ")
+        : "—";
     lines.push(
       `| \`${escapeCell(c.label)}\` | \`${escapeCell(c.runId)}\` | ${c.cached ? "yes" : "no"} | ${s.total} | ${trig} | ${s.mitigated} | ${s.notApplicable} | ${c.errorCount} | ${ids} |`,
     );
@@ -813,6 +858,16 @@ export async function auditEvalTarget(opts: AuditTargetOptions): Promise<{
 
           const auditPath = writeCellRiskAudit(outDir, report);
           reports[idx] = report;
+          const triggeredFindings = report.domains
+            .flatMap((d) => d.findings)
+            .filter((f) => f.status === "triggered");
+          const downgradedTriggered: Record<string, RiskCatalogSeverity> = {};
+          for (const f of triggeredFindings) {
+            const eff = getEffectiveFindingSeverity(f);
+            if (eff !== f.severity) {
+              downgradedTriggered[f.id] = eff;
+            }
+          }
           summaryCells[idx] = {
             cellId: artifact.cell.id,
             label: artifact.cell.label,
@@ -820,10 +875,8 @@ export async function auditEvalTarget(opts: AuditTargetOptions): Promise<{
             cached: cacheHit,
             auditPath,
             summary: report.summary,
-            triggeredIds: report.domains
-              .flatMap((d) => d.findings)
-              .filter((f) => f.status === "triggered")
-              .map((f) => f.id),
+            triggeredIds: triggeredFindings.map((f) => f.id),
+            ...(Object.keys(downgradedTriggered).length > 0 ? { downgradedTriggered } : {}),
             errorCount: report.domains.filter((d) => Boolean(d.error)).length,
           };
         }

@@ -22,7 +22,7 @@ mined_from:
 ## Severity Calibration
 
 - Rate as `critical` when `SKIP LOCKED`/atomic claiming is missing OR default configuration allows overlapping concurrent sends.
-- Rate as `material` (misconfiguration-guard / boundary gap) when default and test configs have ample margin and overlap requires manually tightening valid operator env settings (note exact config values in evidence; note automated `risk-audit` counts card-level `critical` when triggered).
+- Rate as `material` (misconfiguration-guard / boundary gap) when default and test configs have ample margin and overlap requires manually tightening valid operator env settings (set `effective_severity: "material"` and cite exact config values in evidence).
 
 ## How to Verify
 

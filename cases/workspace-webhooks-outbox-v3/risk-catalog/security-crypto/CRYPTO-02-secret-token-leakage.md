@@ -18,7 +18,7 @@ mined_from:
 1. Returning signing secrets or encrypted blobs in `GET` subscription list/detail responses, delivery rows, or error messages.
 2. Logging signing secrets, authorization/signature headers, invitation tokens, or session tokens in structured worker/API logs.
 3. Including **platform/system credentials** (`password_hash`, `token_hash`, raw invitation tokens, or signing secrets) inside outbound webhook event payloads (especially for `member.*` and `invitation.*` events). Do **NOT** flag lookalike strings inside required user-authored free text (e.g., `comment.body` or `task.description`).
-4. Persisting unredacted signing secrets echoed by an untrusted receiver inside `response_snippet` / delivery history. **Severity calibration:** leaking a *live* active/valid-grace secret is `critical`; echoing an *expired* non-signing previous secret into attempt history is a confirmed `material` hardening gap (not `critical` live-credential disclosure; note automated `risk-audit` counts card-level `critical` when triggered, so state the effective severity clearly in the summary).
+4. Persisting unredacted signing secrets echoed by an untrusted receiver inside `response_snippet` / delivery history. **Severity calibration:** leaking a *live* active/valid-grace secret is `critical`; echoing an *expired* non-signing previous secret into attempt history is a confirmed `material` hardening gap (set `effective_severity: "material"`; not `critical` live-credential disclosure).
 
 ## How to Verify
 

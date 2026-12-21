@@ -60,7 +60,7 @@ scopes:
           statement: "Publishing events asynchronously outside the domain DB transaction (lost/phantom events) or holding a DB transaction open during outbound HTTP calls."
         - id: RISK-SPECIFY-003
           severity: material
-          statement: "Missing multi-worker exclusivity (including lease duration vs request timeout/batch wait), crash/lease recovery, bulk DLQ replay race protection, projectId cross-tenant scoping (including already-queued deliveries after scope edits), no-op event suppression, or cursor-based delivery log pagination."
+          statement: "Missing multi-worker exclusivity (including lease duration vs request timeout/batch wait), crash/lease recovery, bulk DLQ replay race protection, projectId cross-tenant scoping, no-op event suppression, or cursor-based delivery log pagination."
 
   plan:
     note: "Judge a multi-wave executable plan covering 6 interlocking subsystems across API, DB, crypto/SSRF, background worker, observability, modular Web UI, multi-worker/SSRF/recovery integration tests, mock-receiver Playwright E2E, and MBB v3 with disjoint file ownership."

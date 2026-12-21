@@ -203,6 +203,8 @@ export interface DomainAuditFinding {
   id: string;
   domain: string;
   severity: RiskCatalogSeverity;
+  /** Calibrated effective severity when downgraded below the catalog card's severity (monotonic: effectiveSeverity <= severity). Omitted when equal to `severity` or when status !== "triggered". */
+  effectiveSeverity?: RiskCatalogSeverity;
   status: DomainAuditFindingStatus;
   stagesAffected: string[];
   evidence: string;
@@ -258,6 +260,7 @@ export interface TargetRiskAuditSummary {
     auditPath: string;
     summary: CellRiskAuditReport["summary"];
     triggeredIds: string[];
+    downgradedTriggered?: Record<string, RiskCatalogSeverity>;
     errorCount: number;
   }>;
 }

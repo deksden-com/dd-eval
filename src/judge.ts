@@ -11,6 +11,7 @@ import {
 } from "@deksden-com/dd-harness";
 import { createWorktree, removeWorktree } from "@deksden-com/dd-flow-cli";
 import { withFileLock } from "./file-lock.js";
+import { getEffectiveFindingSeverity } from "./risk-catalog.js";
 import { scoreAxis } from "./scoring.js";
 import type {
   AssessmentSpec,
@@ -392,8 +393,10 @@ function formatRiskAuditForJudgeEvidence(ra: CellRiskAuditReport): string {
     lines.push("- **Flagged / Attention Findings:**");
     for (const f of flagged) {
       const stagesStr = f.stagesAffected.length > 0 ? f.stagesAffected.join(",") : "unspecified";
+      const eff = getEffectiveFindingSeverity(f);
+      const sevLabel = eff !== f.severity ? `${eff} (card:${f.severity})` : f.severity;
       lines.push(
-        `  - \`${clean(f.id)}\` [${f.domain}/${f.severity}/${f.status.toUpperCase()} | stages: ${stagesStr}]: ${clean(f.summary)} *(evidence: \`${clean(f.evidence)}\`)*`,
+        `  - \`${clean(f.id)}\` [${f.domain}/${sevLabel}/${f.status.toUpperCase()} | stages: ${stagesStr}]: ${clean(f.summary)} *(evidence: \`${clean(f.evidence)}\`)*`,
       );
     }
   }
@@ -426,7 +429,7 @@ export function buildStageJudgePrompt(
     `REVIEW-CYCLE FAIRNESS: Evaluate \`plan\` and \`code\` outcome criteria on the final accepted artifact (\`shared/plan/plan.json\` / \`HEAD\` commit). A normal 1-2 round \`plan-review\` or \`code-review\` cycle that catches and cleanly resolves issues before downstream execution is healthy workflow operation — do NOT retrospectively penalize \`specify\` or \`plan:evidence\` for deep/subtle review findings resolved in that cycle unless a \`required_outcomes\` (\`GOLD-*\`) or \`known_risks\` (\`RISK-*\`) item was genuinely missed; penalize \`plan\`/\`code\` Flow only for actual repair thrash, bypassed reviews, or unaddressed defects escaping to code (and \`specify\` Flow only for HITL or stage-integrity failures).`,
     ...(hasRiskAudit
       ? [
-          `DOMAIN RISK AUDIT VERIFICATION: The Candidate Evidence includes a \`Domain Risk Audit Report\` pre-checked across the case risk catalog. Do NOT redundantly re-audit items already marked \`mitigated\` or \`not_applicable\` unless contradictory evidence appears in your inspection. For EVERY item marked \`triggered\` relevant to stage \`${spec.stage}\` (note: \`severity: strong\` entries are advisory hardening bonuses, NOT penalties), verify its cited \`evidence\` directly with read-only tools: if confirmed for \`critical\`/\`material\`, reflect it in \`outcome_scores\` and \`critical_defects\`; if the auditor was wrong or missed a valid mitigation/alternative, do NOT penalize and instead report the false positive in \`audit_disputes\` (\`{"id": "...", "reason": "...", "evidence": "exact file/line disproof"}\`).`,
+          `DOMAIN RISK AUDIT VERIFICATION: The Candidate Evidence includes a \`Domain Risk Audit Report\` pre-checked across the case risk catalog. Do NOT redundantly re-audit items already marked \`mitigated\` or \`not_applicable\` unless contradictory evidence appears in your inspection. For EVERY item marked \`triggered\` relevant to stage \`${spec.stage}\` (note: \`severity: strong\` entries are advisory hardening bonuses, NOT penalties; when a triggered entry reports a calibrated effective severity such as \`material (card:critical)\`, evaluate it at that calibrated effective severity unless direct file inspection proves the card-level \`critical\` failure actually persists in \`HEAD\`), verify its cited \`evidence\` directly with read-only tools: if confirmed for \`critical\`/\`material\`, reflect it in \`outcome_scores\` and \`critical_defects\`; if the auditor was wrong or missed a valid mitigation/alternative, do NOT penalize and instead report the false positive in \`audit_disputes\` (\`{"id": "...", "reason": "...", "evidence": "exact file/line disproof"}\`).`,
         ]
       : []),
     spec.golden.knownRisks.length > 0

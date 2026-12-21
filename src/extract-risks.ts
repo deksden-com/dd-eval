@@ -21,7 +21,7 @@ import { HostSlotCoordinator, type ProviderConcurrencyConfig } from "./host-slot
 import { extractJsonObject } from "./judge.js";
 import { isStageJudgmentFailed } from "./judgment-cache.js";
 import { DEFAULT_AUDITOR_SPEC } from "./risk-audit.js";
-import { validateRiskCatalog } from "./risk-catalog.js";
+import { VALID_SEVERITIES, getEffectiveFindingSeverity, validateRiskCatalog } from "./risk-catalog.js";
 import type {
   CellRiskAuditReport,
   MatrixEvalReport,
@@ -126,7 +126,6 @@ interface IndexedSignalItem extends RawSignalItem {
 }
 
 const SKIP_SCAN_DIRS = new Set([".git", "repo", "node_modules", "_attempts", "dist", ".vite"]);
-const VALID_SEVERITIES = new Set<RiskCatalogSeverity>(["critical", "material", "strong"]);
 const VALID_STAGES = new Set(["specify", "plan", "code"]);
 const BLOCKING_REVIEW_SEVS = new Set(["P0", "P1", "CRITICAL", "HIGH", "BLOCKER", "BLOCKING"]);
 
@@ -392,12 +391,26 @@ function extractSignalsFromCollected(targets: string[]): {
           for (const f of dom.findings ?? []) {
             if (f.status === "triggered" && typeof f.id === "string" && typeof f.summary === "string") {
               const stagesArr = Array.isArray(f.stagesAffected) ? f.stagesAffected.map(String) : [];
+              const normBase =
+                typeof f.severity === "string"
+                  ? (f.severity.trim().toLowerCase() as RiskCatalogSeverity)
+                  : undefined;
+              const baseSev: RiskCatalogSeverity =
+                normBase && VALID_SEVERITIES.has(normBase) ? normBase : "material";
+              const rawEff =
+                typeof f.effectiveSeverity === "string"
+                  ? (f.effectiveSeverity.trim().toLowerCase() as RiskCatalogSeverity)
+                  : undefined;
+              const effSev = getEffectiveFindingSeverity({
+                severity: baseSev,
+                ...(rawEff && VALID_SEVERITIES.has(rawEff) ? { effectiveSeverity: rawEff } : {}),
+              });
               signals.push({
                 source: `risk-audit(${ra.catalogVersion ?? "?"})`,
                 kind: "risk_audit_triggered",
                 cellId: typeof ra.cellId === "string" && ra.cellId ? ra.cellId : "unknown",
                 stage: stagesArr.join(",") || String(dom.domain ?? "unknown"),
-                severity: typeof f.severity === "string" ? f.severity : "material",
+                severity: effSev,
                 text: `${f.id}: ${f.summary}`,
                 evidence: typeof f.evidence === "string" ? f.evidence : "",
               });

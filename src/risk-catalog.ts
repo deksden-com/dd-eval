@@ -10,7 +10,28 @@ import type {
   RiskCatalogSeverity,
 } from "./types.js";
 
-const VALID_SEVERITIES = new Set<RiskCatalogSeverity>(["critical", "material", "strong"]);
+export const VALID_SEVERITIES = new Set<RiskCatalogSeverity>(["critical", "material", "strong"]);
+export const SEVERITY_RANK: Record<RiskCatalogSeverity, number> = {
+  strong: 1,
+  material: 2,
+  critical: 3,
+};
+
+/**
+ * Returns the calibrated effective severity clamped monotonically downward (`<= severity`),
+ * failing closed to the card's `severity` when missing, malformed, or inflated upward.
+ */
+export function getEffectiveFindingSeverity(finding: {
+  severity: RiskCatalogSeverity;
+  effectiveSeverity?: RiskCatalogSeverity;
+}): RiskCatalogSeverity {
+  const eff = finding.effectiveSeverity;
+  if (eff && VALID_SEVERITIES.has(eff) && SEVERITY_RANK[eff] <= SEVERITY_RANK[finding.severity]) {
+    return eff;
+  }
+  return finding.severity;
+}
+
 const VALID_STAGES = new Set(["specify", "plan", "code"]);
 
 function asRecord(val: unknown, label: string): Record<string, unknown> {

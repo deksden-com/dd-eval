@@ -11,11 +11,30 @@ import { parseFlags, validateCommandFlags } from "../src/cli.js";
 import { resolveFlowProvenance } from "../src/eval-shared.js";
 import { extractRisksFromTargets } from "../src/extract-risks.js";
 import { buildStageJudgePrompt, collectStageEvidence, judgeStage } from "../src/judge.js";
-import { getFailedJudgmentStages, isAnyStageJudgmentFailed, computeAssessmentHash, computeTaskPromptHash, readCachedCellJudgment, writeCachedCellJudgment } from "../src/judgment-cache.js";
+import {
+  getFailedJudgmentStages,
+  isAnyStageJudgmentFailed,
+  computeAssessmentHash,
+  computeRiskAuditHash,
+  computeTaskPromptHash,
+  readCachedCellJudgment,
+  writeCachedCellJudgment,
+} from "../src/judgment-cache.js";
 import { rejudgeBatch } from "../src/matrix-runner.js";
 import { renderExecutionSummaryMarkdown, renderMarkdownReport } from "../src/report.js";
-import { auditCellRisks, auditEvalTarget, readCellRiskAudit } from "../src/risk-audit.js";
-import { loadRiskCatalog, parseMarkdownFrontmatter, validateRiskCatalog } from "../src/risk-catalog.js";
+import {
+  auditCellRisks,
+  auditEvalTarget,
+  readCellRiskAudit,
+  renderRiskAuditSummaryMarkdown,
+  summarizeDomainAuditResults,
+} from "../src/risk-audit.js";
+import {
+  getEffectiveFindingSeverity,
+  loadRiskCatalog,
+  parseMarkdownFrontmatter,
+  validateRiskCatalog,
+} from "../src/risk-catalog.js";
 import type { CellEvalArtifact, CellRiskAuditReport } from "../src/types.js";
 
 const EVAL_ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -1898,5 +1917,229 @@ domains:
         adapters: { claude: okJudge },
       }),
     ).rejects.toThrow(/Cannot combine --update-archive with partial --cells/i);
+  });
+
+  it("supports monotonic downward effectiveSeverity across audit, summary, reader, and judge prompts", async () => {
+    const tmp = makeTmp("dd-eval-effsev-");
+    const caseDir = makeSampleCatalog(tmp);
+    const assessment = loadAssessmentFile(path.join(caseDir, "assessment.yaml"), "sample-case");
+    const { dir: repoDir, head } = initTinyRepo({ "src/index.ts": "export const ok = true;\n" });
+    const evalDir = path.join(tmp, "eval-eff");
+    const runHome = path.join(evalDir, "cells", "c1", "flow-home");
+    const runId = "run_eff_1";
+    fs.mkdirSync(path.join(runHome, "runs", runId, "shared", "plan"), { recursive: true });
+    fs.writeFileSync(path.join(runHome, "runs", runId, "shared", "plan", "plan.json"), '{"tasks":[]}\n', "utf8");
+
+    const artifact: CellEvalArtifact = {
+      cell: { id: "c1", label: "c1", harness: "codex", flow: "sdlc-balanced" },
+      caseId: "sample-case",
+      runId,
+      runHomeDir: runHome,
+      repoCheckoutDir: repoDir,
+      baseCommit: head,
+      headCommit: head,
+      flowMetrics: {
+        runId,
+        runStatus: "completed",
+        stagesVisited: ["plan", "code"],
+        totalWorks: 1,
+        repairRounds: 0,
+        hitlTurns: 0,
+        durationMs: 500,
+        usage: null,
+      },
+      checks: [],
+    };
+    fs.writeFileSync(
+      path.join(evalDir, "eval-state.json"),
+      JSON.stringify({
+        version: 1,
+        evalId: "eval_eff_1",
+        caseId: "sample-case",
+        caseDir,
+        taskPrompt: "Implement invitations",
+        createdAt: new Date().toISOString(),
+        artifacts: [artifact],
+      }),
+      "utf8",
+    );
+
+    const auditor = new MockHarnessAdapter(({ prompt }) => {
+      if (prompt.includes("domain `security`")) {
+        return {
+          output: JSON.stringify({
+            findings: [
+              {
+                id: "SEC-01", // critical card downgraded to material with whitespace/uppercase
+                status: "triggered",
+                effective_severity: " Material ",
+                stages_affected: ["plan"],
+                evidence: "plan.json:1 resolved in HEAD",
+                summary: "Plan gap fixed in HEAD",
+              },
+              {
+                id: "SEC-02", // material card attempting upward inflation -> clamped to material (omitted)
+                status: "triggered",
+                effective_severity: "critical",
+                stages_affected: ["code"],
+                evidence: "src/index.ts:1",
+                summary: "Material defect",
+              },
+            ],
+          }),
+        };
+      }
+      return {
+        output: JSON.stringify({
+          findings: [
+            {
+              id: "CONC-01", // non-triggered with effective_severity -> ignored (omitted)
+              status: "mitigated",
+              effective_severity: "strong",
+              stages_affected: [],
+              evidence: "src/index.ts:1",
+              summary: "Safe",
+            },
+          ],
+        }),
+      };
+    }, { name: "codex" });
+
+    const outDir = path.join(tmp, "audit-eff-out");
+    const { summary, reports } = await auditEvalTarget({
+      target: evalDir,
+      outDir,
+      auditorSpec: { harness: "codex", model: "gpt-6.2-sol", effort: "high" },
+      hostSlotsFile: path.join(tmp, "slots-eff.json"),
+      adapters: { codex: auditor },
+    });
+
+    const report = reports[0]!;
+    const secDom = report.domains.find((d) => d.domain === "security")!;
+    const sec01 = secDom.findings.find((f) => f.id === "SEC-01")!;
+    const sec02 = secDom.findings.find((f) => f.id === "SEC-02")!;
+    const conc01 = report.domains.find((d) => d.domain === "concurrency")!.findings[0]!;
+
+    expect(sec01.severity).toBe("critical");
+    expect(sec01.effectiveSeverity).toBe("material");
+    expect(getEffectiveFindingSeverity(sec01)).toBe("material");
+    expect(sec02.severity).toBe("material");
+    expect(sec02.effectiveSeverity).toBeUndefined();
+    expect(getEffectiveFindingSeverity(sec02)).toBe("material");
+    expect(conc01.effectiveSeverity).toBeUndefined();
+
+    expect(report.summary).toEqual({
+      total: 3,
+      triggered: 2,
+      mitigated: 1,
+      notApplicable: 0,
+      notEvaluated: 0,
+      criticalTriggered: 0,
+      materialTriggered: 2,
+      strongTriggered: 0,
+    });
+    expect(summary.cells[0]?.triggeredIds).toEqual(["SEC-01", "SEC-02"]);
+    expect(summary.cells[0]?.downgradedTriggered).toEqual({ "SEC-01": "material" });
+
+    const md = renderRiskAuditSummaryMarkdown(summary);
+    expect(md).toContain("SEC-01(mat), SEC-02");
+
+    // Judge evidence and prompt expose calibrated effective severity clearly
+    const evidence = collectStageEvidence({ ...artifact, riskAudit: report }, "plan");
+    expect(evidence).toContain("[security/material (card:critical)/TRIGGERED | stages: plan]");
+    expect(evidence).toContain("[security/material/TRIGGERED | stages: code]");
+    const judgePrompt = buildStageJudgePrompt(assessment.scopes.plan!, evidence, "Task", { hasRiskAudit: true });
+    expect(judgePrompt).toContain("material (card:critical)");
+
+    // Backward compatibility: legacy report without effectiveSeverity reads cleanly & summarizes properly
+    const legacyAuditPath = path.join(outDir, "cells", "c1", "risk-audit.json");
+    const legacyObj = JSON.parse(fs.readFileSync(legacyAuditPath, "utf8")) as CellRiskAuditReport;
+    const hashWithEff = computeRiskAuditHash(legacyObj);
+    const secEntry = legacyObj.domains.find((d) => d.domain === "security")!.findings.find((f) => f.id === "SEC-01")!;
+    delete secEntry.effectiveSeverity;
+    expect(computeRiskAuditHash(legacyObj)).not.toBe(hashWithEff);
+    expect(summarizeDomainAuditResults(legacyObj.domains).criticalTriggered).toBe(1);
+    fs.writeFileSync(legacyAuditPath, JSON.stringify(legacyObj), "utf8");
+    expect(readCellRiskAudit(outDir, "c1")?.domains.find((d) => d.domain === "security")?.findings.find((f) => f.id === "SEC-01")?.effectiveSeverity).toBeUndefined();
+
+    // Corrupted effectiveSeverity values (bogus, non-canonical case/whitespace, null) are rejected by reader
+    for (const badVal of ["bogus", "MATERIAL", " material ", null]) {
+      const badObj = JSON.parse(fs.readFileSync(legacyAuditPath, "utf8")) as Record<string, unknown>;
+      const badSec = (badObj.domains as Array<{ domain: string; findings: Array<Record<string, unknown>> }>)
+        .find((d) => d.domain === "security")!
+        .findings.find((f) => f.id === "SEC-01")!;
+      badSec.effectiveSeverity = badVal;
+      fs.writeFileSync(legacyAuditPath, JSON.stringify(badObj), "utf8");
+      expect(readCellRiskAudit(outDir, "c1"), `expected reject for ${JSON.stringify(badVal)}`).toBeNull();
+    }
+
+    // parseDomainAuditFindings edge cases: non-string, bogus, equal-to-card severity -> omitted
+    const edgeAuditor = new MockHarnessAdapter(({ prompt }) => {
+      if (prompt.includes("domain `security`")) {
+        return {
+          output: JSON.stringify({
+            findings: [
+              { id: "SEC-01", status: "triggered", effective_severity: null, stages_affected: ["code"], evidence: "a:1", summary: "null eff" },
+              { id: "SEC-02", status: "triggered", effective_severity: "bogus", stages_affected: ["code"], evidence: "a:2", summary: "bogus eff" },
+            ],
+          }),
+        };
+      }
+      return {
+        output: JSON.stringify({
+          findings: [
+            { id: "CONC-01", status: "triggered", effective_severity: "critical", stages_affected: ["code"], evidence: "a:3", summary: "equal eff" },
+          ],
+        }),
+      };
+    }, { name: "codex" });
+    const edgeReport = await auditCellRisks({
+      evalId: "eval_edge_1",
+      catalog: validateRiskCatalog(caseDir),
+      artifact,
+      taskPrompt: "Implement invitations",
+      adapter: edgeAuditor,
+      auditorSpec: { harness: "codex", model: "gpt-6.2-sol", effort: "high" },
+    });
+    for (const f of edgeReport.domains.flatMap((d) => d.findings)) {
+      expect(f.effectiveSeverity).toBeUndefined();
+    }
+
+    // extract-risks clamps upward inflation & normalizes casing/whitespace from raw risk-audit.json
+    const extractDir = path.join(tmp, "extract-eff");
+    fs.mkdirSync(path.join(extractDir, "cells", "c1"), { recursive: true });
+    const inflatedAudit = JSON.parse(JSON.stringify(report)) as CellRiskAuditReport;
+    const inflatedSec01 = inflatedAudit.domains.find((d) => d.domain === "security")!.findings.find((f) => f.id === "SEC-01")!;
+    const inflatedSec02 = inflatedAudit.domains.find((d) => d.domain === "security")!.findings.find((f) => f.id === "SEC-02")!;
+    (inflatedSec01 as unknown as Record<string, unknown>).effectiveSeverity = " MATERIAL ";
+    inflatedSec02.effectiveSeverity = "critical"; // upward inflation -> clamped back to material
+    fs.writeFileSync(path.join(extractDir, "cells", "c1", "risk-audit.json"), JSON.stringify(inflatedAudit), "utf8");
+    let capturedExtractPrompt = "";
+    const mockExtractor = new MockHarnessAdapter(({ prompt }) => {
+      capturedExtractPrompt = prompt;
+      return {
+        output: JSON.stringify({
+          new_candidates: [],
+          duplicate_updates: [],
+          dispute_refinements: [],
+          auto_rejected: [],
+        }),
+      };
+    }, { name: "codex" });
+    await extractRisksFromTargets({
+      targets: [extractDir],
+      catalogDir: caseDir,
+      auditorSpec: { harness: "codex", model: "gpt-6.2-sol", effort: "high" },
+      outPath: path.join(tmp, "extract-eff-out.md"),
+      hostSlotsFile: path.join(tmp, "slots-extract-eff.json"),
+      adapters: { codex: mockExtractor },
+    });
+    expect(capturedExtractPrompt).toContain("| material] SEC-01:");
+    expect(capturedExtractPrompt).toContain("| material] SEC-02:");
+    expect(capturedExtractPrompt).not.toContain("| critical] SEC-02:");
+
+    // Direct upward-inflation guard on getEffectiveFindingSeverity helper too
+    expect(getEffectiveFindingSeverity({ severity: "material", effectiveSeverity: "critical" })).toBe("material");
+    expect(getEffectiveFindingSeverity({ severity: "critical", effectiveSeverity: undefined })).toBe("critical");
   });
 });
