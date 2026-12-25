@@ -319,5 +319,12 @@
     "modelRevision": "1214",
     "effort": "high",
     "runtimeEnvMode": "inherit"
+  },
+  "opencode-go-deepseek-v41-flash-max": {
+    "harness": "opencode",
+    "model": "opencode-go/deepseek-v4.1-flash",
+    "modelRevision": "1214",
+    "effort": "max",
+    "runtimeEnvMode": "inherit"
   }
 }
