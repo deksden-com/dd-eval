@@ -12,3 +12,6 @@ export * from "./job.js";
 export * from "./risk-catalog.js";
 export * from "./risk-audit.js";
 export * from "./extract-risks.js";
+export * from "./explorer/index.js";
+export * from "./mcp/server.js";
+export * from "./setup.js";

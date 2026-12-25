@@ -287,8 +287,16 @@ function readLiveSqliteStatus(flowHome: string): {
   let db: DatabaseSync | null = null;
   try {
     db = new DatabaseSync(dbPath, { readOnly: true });
+    const cols = db.prepare("PRAGMA table_info(runs)").all() as Array<{ name?: string }>;
+    const colNames = new Set(cols.map((c) => c.name));
+    const stageCol = colNames.has("current_stage_id")
+      ? "current_stage_id"
+      : colNames.has("current_stage")
+        ? "current_stage"
+        : null;
+    const selectStage = stageCol ? `${stageCol} AS current_stage` : "NULL AS current_stage";
     const run = db
-      .prepare("SELECT run_id, status, current_stage FROM runs ORDER BY created_at DESC LIMIT 1")
+      .prepare(`SELECT run_id, status, ${selectStage} FROM runs ORDER BY created_at DESC LIMIT 1`)
       .get() as { run_id?: string; status?: string; current_stage?: string | null } | undefined;
     if (!run?.run_id) return null;
     const counts = db

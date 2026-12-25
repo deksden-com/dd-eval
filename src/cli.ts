@@ -43,6 +43,10 @@ import {
 import { extractRisksFromTargets, renderExtractRisksInboxMarkdown } from "./extract-risks.js";
 import { auditEvalTarget, DEFAULT_AUDITOR_SPEC, renderRiskAuditSummaryMarkdown } from "./risk-audit.js";
 import { formatSkippedFailedCellsWarning, resolveCellJudgeFailure } from "./judgment-cache.js";
+import { maybeRefreshExistingProjection, syncAnalyticsProjection } from "./explorer/analytics-db.js";
+import { startEvalUiServer } from "./explorer/http-server.js";
+import { runDdEvalMcpServer } from "./mcp/server.js";
+import { runDdEvalSetup } from "./setup.js";
 import { renderExecutionSummaryMarkdown, renderMarkdownReport } from "./report.js";
 import type { EvalCase, JudgeMode, MatrixEvalReport } from "./types.js";
 
@@ -64,6 +68,9 @@ const BOOLEAN_FLAGS = new Set([
   "no-wait-host",
   "force",
   "no-detach",
+  "no-open",
+  "dry-run",
+  "rebuild",
 ]);
 const VALUE_FLAGS = new Set([
   "matrix",
@@ -91,6 +98,11 @@ const VALUE_FLAGS = new Set([
   "catalog",
   "case",
   "domains",
+  "port",
+  "results-dir",
+  "cases-dir",
+  "cache-dir",
+  "db",
 ]);
 
 const AUDIT_HOST_FLAGS = [
@@ -198,6 +210,10 @@ const ALLOWED_FLAGS_BY_CMD: Record<string, Set<string>> = {
     "json",
   ]),
   report: new Set([]),
+  ui: new Set(["port", "results-dir", "cases-dir", "cache-dir", "db", "no-open", "json"]),
+  "mcp-server": new Set(["results-dir", "cases-dir", "cache-dir", "db"]),
+  index: new Set(["results-dir", "cache-dir", "db", "rebuild", "json"]),
+  setup: new Set(["results-dir", "cases-dir", "dry-run", "force", "json"]),
 };
 
 export function validateCommandFlags(cmd: string | undefined, flags: Record<string, string | boolean>): void {
@@ -454,6 +470,10 @@ function usage(): string {
     "  dd-eval audit <evalDir|archive.tar.zst> [--auditor <harness:model@effort>] [--effort <low|medium|high|xhigh|max>] [--catalog <dir>] [--domains <d1,d2>] [--cells <c1,c2>] [--out <dir>] [--concurrency <n>] [--provider-concurrency <n|p:n,...>] [--host-max-concurrency <n>] [--host-wait-timeout <ms>] [--no-wait-host] [--force] [--no-detach | --detach=false] [--json]  (detached by default)",
     "  dd-eval extract-risks <target1> [target2 ...] [--case <caseId>] [--catalog <dir>] [--auditor <harness:model@effort>] [--effort <low|medium|high|xhigh|max>] [--out <file.md>] [--provider-concurrency <n|p:n,...>] [--host-wait-timeout <ms>] [--no-wait-host] [--json]",
     "  dd-eval report <evalDir|archive.tar.zst>",
+    "  dd-eval ui [--port <n>] [--results-dir <dir>] [--cases-dir <dir>] [--cache-dir <dir>] [--db <file>] [--no-open] [--json]",
+    "  dd-eval mcp-server [--results-dir <dir>] [--cases-dir <dir>] [--cache-dir <dir>] [--db <file>]",
+    "  dd-eval index [--results-dir <dir>] [--cache-dir <dir>] [--db <file>] [--rebuild] [--json]",
+    "  dd-eval setup [--results-dir <dir>] [--cases-dir <dir>] [--dry-run] [--force] [--json]",
   ].join("\n");
 }
 
@@ -603,6 +623,7 @@ function finalizeRunOutput(opts: {
       ),
     ];
     recordBenchmarkEntries(opts.benchmarksFile, allEntries);
+    maybeRefreshExistingProjection(path.dirname(path.resolve(opts.benchmarksFile)));
   }
 
   if (opts.asJson) {
@@ -1051,6 +1072,10 @@ async function main(): Promise<void> {
         console.log(renderMarkdownReport(only.report!));
       }
     }
+    const benchFile = strFlag(flags, "benchmarks-file");
+    if (benchFile) {
+      maybeRefreshExistingProjection(path.dirname(path.resolve(benchFile)));
+    }
     return;
   }
 
@@ -1122,6 +1147,10 @@ async function main(): Promise<void> {
     if (res.summary.cells.some((c) => c.errorCount > 0)) {
       process.exitCode = 1;
     }
+    const auditParent = path.dirname(auditOutDir);
+    maybeRefreshExistingProjection(
+      path.basename(auditParent) === "archives" ? path.dirname(auditParent) : auditParent,
+    );
     return;
   }
 
@@ -1172,6 +1201,93 @@ async function main(): Promise<void> {
       console.log(renderMarkdownReport(report));
     } finally {
       extracted?.cleanup();
+    }
+    return;
+  }
+
+  if (cmd === "ui") {
+    const rawPort = strFlag(flags, "port");
+    let port: number | undefined;
+    if (rawPort !== undefined) {
+      if (!/^(0|[1-9]\d*)$/.test(rawPort.trim()) || Number(rawPort.trim()) > 65535) {
+        throw new Error(`Invalid --port "${rawPort}": expected integer 0..65535`);
+      }
+      port = Number(rawPort.trim());
+    }
+    const handle = await startEvalUiServer({
+      port,
+      resultsDir: strFlag(flags, "results-dir"),
+      casesDir: strFlag(flags, "cases-dir"),
+      cacheDir: strFlag(flags, "cache-dir"),
+      dbPath: strFlag(flags, "db"),
+      open: flags["no-open"] !== true,
+    });
+    if (asJson) {
+      console.log(JSON.stringify({ url: handle.url, host: handle.host, port: handle.port, resultsDir: handle.explorer.resultsDir }, null, 2));
+    } else {
+      console.log(`dd-eval Explorer listening at ${handle.url}`);
+      console.log(`Results dir: ${handle.explorer.resultsDir}`);
+      console.log("Press Ctrl+C to stop.");
+    }
+    await new Promise<void>((resolve) => {
+      const stop = (): void => {
+        void handle.close().finally(() => resolve());
+      };
+      process.once("SIGINT", stop);
+      process.once("SIGTERM", stop);
+    });
+    return;
+  }
+
+  if (cmd === "mcp-server") {
+    await runDdEvalMcpServer({
+      resultsDir: strFlag(flags, "results-dir"),
+      casesDir: strFlag(flags, "cases-dir"),
+      cacheDir: strFlag(flags, "cache-dir"),
+      dbPath: strFlag(flags, "db"),
+    });
+    return;
+  }
+
+  if (cmd === "index") {
+    const res = syncAnalyticsProjection({
+      resultsDir: strFlag(flags, "results-dir"),
+      cacheDir: strFlag(flags, "cache-dir"),
+      dbPath: strFlag(flags, "db"),
+      rebuild: flags.rebuild === true,
+    });
+    if (asJson) {
+      console.log(JSON.stringify(res, null, 2));
+    } else {
+      console.log(
+        `SQLite projection ${res.rebuilt ? "rebuilt" : "synced"}: ${res.dbPath} (v${res.schemaVersion}, ${res.durationMs}ms)`,
+      );
+      console.log(
+        `Files: ${res.updatedFiles} updated, ${res.reusedFiles} reused, ${res.removedFiles} removed | archives unpacked: ${res.unpackedArchives}`,
+      );
+      console.log(
+        `Rows: ${res.stats.totalCells} cells, ${res.stats.totalStages} stages, ${res.stats.totalRisks} risks, ${res.stats.totalCriteria} criteria (${(res.stats.sizeBytes / 1024).toFixed(1)} KiB)`,
+      );
+      for (const w of res.warnings.slice(0, 10)) {
+        console.error(`Warning: ${w}`);
+      }
+    }
+    return;
+  }
+
+  if (cmd === "setup") {
+    const res = runDdEvalSetup({
+      resultsDir: strFlag(flags, "results-dir"),
+      casesDir: strFlag(flags, "cases-dir"),
+      dryRun: flags["dry-run"] === true,
+      force: flags.force === true,
+    });
+    if (asJson) {
+      console.log(JSON.stringify(res, null, 2));
+    } else {
+      console.log(`${res.dryRun ? "[dry-run] " : ""}dd-eval Antigravity plugin configured at ${res.pluginDir}`);
+      console.log(`MCP config: ${res.mcpConfigPath}`);
+      console.log(`Plugin link: ${res.antigravityPluginLink}`);
     }
     return;
   }

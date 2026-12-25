@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>dd-eval Explorer</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg-primary: var(--color-background-primary, #f6f8fb);
+    --bg-secondary: var(--color-background-secondary, #ffffff);
+    --bg-tertiary: var(--color-background-tertiary, #eef2f7);
+    --bg-info: var(--color-background-info, #e8f1ff);
+    --bg-success: var(--color-background-success, #e7f6ec);
+    --bg-warning: var(--color-background-warning, #fff5e0);
+    --bg-danger: var(--color-background-danger, #fdecec);
+    --text-primary: var(--color-text-primary, #171c23);
+    --text-secondary: var(--color-text-secondary, #4f5b6a);
+    --text-tertiary: var(--color-text-tertiary, #6d7a8a);
+    --text-info: var(--color-text-info, #175cd3);
+    --text-success: var(--color-text-success, #067647);
+    --text-warning: var(--color-text-warning, #b54708);
+    --text-danger: var(--color-text-danger, #b42318);
+    --border-primary: var(--color-border-primary, #d5dbe3);
+    --border-secondary: var(--color-border-secondary, #e5e9ef);
+    --border-info: var(--color-border-info, #84adff);
+    --border-success: var(--color-border-success, #75e0a7);
+    --border-warning: var(--color-border-warning, #fec84b);
+    --border-danger: var(--color-border-danger, #fda29b);
+    --font-ui: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
+    --font-code: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0;
+    background: var(--bg-primary); color: var(--text-primary);
+    font-family: var(--font-ui); font-size: 12.5px; line-height: 1.4;
+  }
+  .num { font-variant-numeric: tabular-nums; }
+  .mono { font-family: var(--font-code); }
+  .shell { display: flex; flex-direction: column; min-height: 100vh; }
+  .topbar {
+    position: sticky; top: 0; z-index: 10;
+    display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap;
+    padding: 8px 10px;
+    background: var(--bg-secondary); border-bottom: 1px solid var(--border-primary);
+  }
+  .brand { display: flex; align-items: center; gap: 6px; font-weight: 700; font-size: 13px; }
+  .badge-mark {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 20px; height: 20px; border-radius: 5px;
+    background: var(--bg-info); border: 1px solid var(--border-info); color: var(--text-info);
+    font-family: var(--font-code); font-size: 10px; font-weight: 700;
+  }
+  .tabs {
+    display: flex; gap: 4px; padding: 6px 10px; flex-wrap: wrap;
+    background: var(--bg-secondary); border-bottom: 1px solid var(--border-secondary);
+  }
+  .tab {
+    border: 1px solid var(--border-primary); background: var(--bg-tertiary); color: var(--text-secondary);
+    padding: 3px 9px; border-radius: 6px; font: inherit; font-size: 11.5px; font-weight: 600; cursor: pointer;
+  }
+  .tab.active { background: var(--bg-info); border-color: var(--border-info); color: var(--text-info); }
+  .btn {
+    border: 1px solid var(--border-primary); background: var(--bg-secondary); color: var(--text-primary);
+    padding: 3px 8px; border-radius: 6px; font: inherit; font-size: 11.5px; font-weight: 500; cursor: pointer;
+  }
+  .btn:hover:not(:disabled) { background: var(--bg-tertiary); }
+  .btn.primary { background: var(--bg-info); border-color: var(--border-info); color: var(--text-info); font-weight: 600; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 4px;
+    padding: 1px 6px; border-radius: 999px; font-size: 10.5px; font-family: var(--font-code);
+    background: var(--bg-tertiary); border: 1px solid var(--border-primary); color: var(--text-secondary);
+    white-space: nowrap;
+  }
+  .pill.ok { background: var(--bg-success); border-color: var(--border-success); color: var(--text-success); }
+  .pill.warn { background: var(--bg-warning); border-color: var(--border-warning); color: var(--text-warning); }
+  .pill.bad { background: var(--bg-danger); border-color: var(--border-danger); color: var(--text-danger); }
+  .pill.info { background: var(--bg-info); border-color: var(--border-info); color: var(--text-info); }
+  .body { padding: 10px; display: flex; flex-direction: column; gap: 10px; }
+  .card {
+    background: var(--bg-secondary); border: 1px solid var(--border-primary); border-radius: 8px;
+    padding: 8px 10px; display: flex; flex-direction: column; gap: 6px;
+  }
+  .card-head { display: flex; justify-content: space-between; align-items: center; gap: 6px; flex-wrap: wrap; font-weight: 600; }
+  .row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  select, input[type="text"] {
+    padding: 3px 6px; border-radius: 5px; font: inherit; font-size: 11.5px;
+    border: 1px solid var(--border-primary); background: var(--bg-secondary); color: var(--text-primary);
+  }
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 11.5px; }
+  th, td {
+    padding: 5px 6px; border-bottom: 1px solid var(--border-secondary);
+    text-align: left; vertical-align: top;
+  }
+  th { color: var(--text-secondary); font-weight: 600; background: var(--bg-tertiary); }
+  pre.log {
+    margin: 0; padding: 6px 8px; border-radius: 6px;
+    background: var(--bg-tertiary); border: 1px solid var(--border-secondary);
+    font-family: var(--font-code); font-size: 10.5px; max-height: 120px; overflow: auto;
+    white-space: pre-wrap; word-break: break-word;
+  }
+  .muted { color: var(--text-tertiary); font-size: 11px; }
+  .banner {
+    padding: 6px 8px; border-radius: 6px; font-size: 11.5px;
+    background: var(--bg-warning); border: 1px solid var(--border-warning); color: var(--text-warning);
+  }
+  .empty { padding: 18px 10px; text-align: center; color: var(--text-secondary); }
+</style>
+</head>
+<body>
+<div id="root" class="shell"></div>
+<!--__DD_EVAL_APP_SCRIPT__-->
+</body>
+</html>

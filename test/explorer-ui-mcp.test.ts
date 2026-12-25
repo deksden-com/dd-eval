@@ -1,0 +1,959 @@
+import { execFileSync, spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { fileURLToPath } from "node:url";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  buildExplorerIndex,
+  createEvalExplorerService,
+  ensureUnpackedArchive,
+  makeCellKey,
+  maybeRefreshExistingProjection,
+  queryAnalyticsOverview,
+  readCellStageBreakdown,
+  readContainedTextFile,
+  readProjectionCatalog,
+  startEvalUiServer,
+  syncAnalyticsProjection,
+} from "../src/explorer/index.js";
+import { inspectEvalStatus } from "../src/job.js";
+import { runDdEvalSetup } from "../src/setup.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(__dirname, "..");
+const tmpDirs: string[] = [];
+
+function makeTmpDir(prefix: string): string {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tmpDirs.push(d);
+  return d;
+}
+
+function createSyntheticCoordinatorDb(dbPath: string, opts?: { legacyStageCol?: boolean }): void {
+  fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+  const db = new DatabaseSync(dbPath);
+  try {
+    const stageCol = opts?.legacyStageCol ? "current_stage" : "current_stage_id";
+    db.exec(`
+      CREATE TABLE runs (
+        run_id TEXT PRIMARY KEY,
+        status TEXT NOT NULL,
+        ${stageCol} TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE works (
+        run_id TEXT NOT NULL,
+        work_id TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        slug TEXT NOT NULL,
+        stage_id TEXT NOT NULL,
+        stage_seq INTEGER NOT NULL,
+        parent_work_id TEXT,
+        status TEXT NOT NULL,
+        outcome TEXT,
+        repair_round INTEGER NOT NULL DEFAULT 0,
+        harness TEXT,
+        model TEXT,
+        effort TEXT,
+        error TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        run_id TEXT NOT NULL,
+        work_id TEXT,
+        type TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+    `);
+
+    db.prepare("INSERT INTO runs (run_id, status, " + stageCol + ", created_at, updated_at) VALUES (?, ?, ?, ?, ?)").run(
+      "run_1",
+      "running",
+      "plan",
+      "2026-12-25T10:00:00.000Z",
+      "2026-12-25T10:05:00.000Z",
+    );
+
+    const insertWork = db.prepare(`
+      INSERT INTO works (
+        run_id, work_id, seq, slug, stage_id, stage_seq, parent_work_id, status, outcome,
+        repair_round, harness, model, effort, error, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+
+    // plan visit #1: two parallel works overlapping [10:00:00 .. 10:00:20] -> wall duration 20s (not 40s!)
+    insertWork.run("run_1", "w1", 1, "plan-a", "plan", 1, null, "done", "ok", 0, "agy", "gemini-helium-xhigh", "xhigh", null, "2026-12-25T10:00:00.000Z", "2026-12-25T10:00:20.000Z");
+    insertWork.run("run_1", "w2", 2, "plan-b", "plan", 1, "w1", "done", "ok", 1, "agy", "gemini-helium-xhigh", "xhigh", null, "2026-12-25T10:00:05.000Z", "2026-12-25T10:00:20.000Z");
+    // plan visit #2: 10s -> total plan wall duration = 30s, visits = 2
+    insertWork.run("run_1", "w3", 3, "plan-revisit", "plan", 3, null, "done", "ok", 0, "opencode", "deepseek-v4.1-flash-free", "high", null, "2026-12-25T10:01:00.000Z", "2026-12-25T10:01:10.000Z");
+    insertWork.run("run_1", "w4", 4, "code-main", "code", 4, null, "running", null, 0, "claude", "claude-sonnet", null, null, "2026-12-25T10:02:00.000Z", "2026-12-25T10:02:15.000Z");
+
+    const insertEv = db.prepare("INSERT INTO events (run_id, work_id, type, payload_json, created_at) VALUES (?, ?, ?, ?, ?)");
+    // agy reports exclusive inputTokens -> normalized input = 1000 + 4000 = 5000
+    insertEv.run(
+      "run_1",
+      "w1",
+      "work.agent_turn",
+      JSON.stringify({
+        harness: "agy",
+        usage: { inputTokens: 1000, cacheReadTokens: 4000, outputTokens: 500, totalTokens: 5500, costUsd: 0.01, completeness: "complete" },
+      }),
+      "2026-12-25T10:00:10.000Z",
+    );
+    // opencode explicit cacheWriteTokens -> normalized input = 200 + 800 + 300 = 1300
+    insertEv.run(
+      "run_1",
+      "w3",
+      "work.agent_turn",
+      JSON.stringify({
+        harness: "opencode",
+        usage: { inputTokens: 200, cacheReadTokens: 800, cacheWriteTokens: 300, outputTokens: 100, totalTokens: 1400, costUsd: 0, completeness: "complete" },
+      }),
+      "2026-12-25T10:01:05.000Z",
+    );
+  } finally {
+    db.close();
+  }
+}
+
+function buildFixtureWorkspace(): {
+  resultsDir: string;
+  casesDir: string;
+  cacheDir: string;
+  slotsFile: string;
+  keyA: string;
+  keyB: string;
+  keyUnjudged: string;
+} {
+  const root = makeTmpDir("dd-eval-explorer-fixture-");
+  const resultsDir = path.join(root, "results");
+  const casesDir = path.join(root, "cases");
+  const cacheDir = path.join(root, "cache");
+  const slotsFile = path.join(root, "host-slots.json");
+  fs.mkdirSync(path.join(resultsDir, "archives"), { recursive: true });
+
+  // Case metadata: assessment.yaml + risk-catalog
+  const caseDir = path.join(casesDir, "demo-case");
+  fs.mkdirSync(path.join(caseDir, "risk-catalog", "auth"), { recursive: true });
+  fs.writeFileSync(
+    path.join(caseDir, "assessment.yaml"),
+    `case_id: demo-case
+assessment_version: v2
+scopes:
+  plan:
+    outcome:
+      - id: correctness
+        weight: 2
+        essential: true
+        description: Plan correctness
+    flow:
+      - id: scoping
+        weight: 1
+        essential: false
+        description: Plan scoping
+`,
+    "utf8",
+  );
+  fs.writeFileSync(
+    path.join(caseDir, "risk-catalog", "index.md"),
+    `---
+case_id: demo-case
+catalog_version: v2
+domains:
+  - id: auth
+    dir: auth
+    title: Auth & Access
+---
+`,
+    "utf8",
+  );
+  fs.writeFileSync(
+    path.join(caseDir, "risk-catalog", "auth", "AUTH-01.md"),
+    `---
+id: AUTH-01
+domain: auth
+severity: critical
+stages: [plan, code]
+title: Missing tenant guard
+---
+Checks tenant ownership enforcement.
+`,
+    "utf8",
+  );
+  fs.writeFileSync(
+    path.join(caseDir, "risk-catalog", "auth", "AUTH-02.md"),
+    `---
+id: AUTH-02
+domain: auth
+severity: material
+stages: [code]
+title: Weak role check
+---
+Checks role hierarchy.
+`,
+    "utf8",
+  );
+
+  // Build archived eval A (tar.gz so test doesn't require zstd)
+  const stageA = makeTmpDir("dd-eval-arch-a-");
+  const cellADir = path.join(stageA, "cells", "cell_a");
+  fs.mkdirSync(path.join(cellADir, "flow-home", "runs", "run_a", "shared", "specify"), { recursive: true });
+  fs.writeFileSync(path.join(cellADir, "flow-home", "runs", "run_a", "shared", "specify", "spec.md"), "# Spec A\nDetails A\n", "utf8");
+  fs.writeFileSync(path.join(cellADir, "diff.patch"), "diff --git a/x.ts b/x.ts\n--- a/x.ts\n+++ b/x.ts\n@@ -1 +1 @@\n-old\n+new\n", "utf8");
+  createSyntheticCoordinatorDb(path.join(cellADir, "flow-home", "coordinator.sqlite"));
+  fs.writeFileSync(
+    path.join(stageA, "eval-state.json"),
+    JSON.stringify({
+      evalId: "eval_a",
+      caseId: "demo-case",
+      artifacts: [
+        {
+          cell: { id: "cell_a", label: "profile:model-a@sdlc-free", harness: "agy", model: "model-a", flow: "sdlc-free" },
+          checks: [{ name: "unit", command: "pnpm test", ok: true, exitCode: 0, durationMs: 1200, outputTail: "all passed" }],
+          flowMetrics: { runId: "run_a", runStatus: "completed", stagesVisited: ["plan"], totalWorks: 4, repairRounds: 1, hitlTurns: 0, durationMs: 60000, usage: null },
+        },
+      ],
+    }),
+    "utf8",
+  );
+  const archiveA = path.join(resultsDir, "archives", "eval_a.tar.gz");
+  execFileSync("tar", ["-czf", archiveA, "-C", stageA, "."]);
+
+  // Build local unjudged eval C
+  const evalCDir = path.join(resultsDir, "run-c");
+  fs.mkdirSync(evalCDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(evalCDir, "eval-state.json"),
+    JSON.stringify({
+      evalId: "eval_c",
+      caseId: "demo-case",
+      artifacts: [
+        {
+          cell: { id: "cell_c", label: "profile:model-c@sdlc-free", harness: "opencode", model: "model-c", flow: "sdlc-free" },
+          checks: [],
+          flowMetrics: { runId: "run_c", runStatus: "completed", stagesVisited: ["plan"], totalWorks: 2, repairRounds: 0, hitlTurns: 0, durationMs: 30000, usage: null },
+        },
+      ],
+    }),
+    "utf8",
+  );
+
+  // Standalone audit files (A has downgraded AUTH-01 critical -> material, B mitigated)
+  const auditDir = path.join(resultsDir, "audit-v2-demo");
+  fs.mkdirSync(path.join(auditDir, "cells", "cell_a"), { recursive: true });
+  fs.mkdirSync(path.join(auditDir, "cells", "cell_b"), { recursive: true });
+  const baseAudit = {
+    version: 1,
+    caseId: "demo-case",
+    runId: "r",
+    catalogVersion: "v2",
+    catalogHash: "abc123456789ffff",
+    auditorHarness: "codex",
+    auditorModel: "gpt-6.2-sol",
+    auditorEffort: "high",
+    createdAt: "2026-12-25T10:00:00.000Z",
+    durationMs: 1000,
+  };
+  fs.writeFileSync(
+    path.join(auditDir, "cells", "cell_a", "risk-audit.json"),
+    JSON.stringify({
+      ...baseAudit,
+      evalId: "eval_a",
+      cellId: "cell_a",
+      domains: [
+        {
+          domain: "auth",
+          title: "Auth & Access",
+          durationMs: 500,
+          findings: [
+            {
+              id: "AUTH-01",
+              domain: "auth",
+              severity: "critical",
+              effectiveSeverity: "material",
+              status: "triggered",
+              stagesAffected: ["plan"],
+              evidence: "Plan omitted guard, fixed later in HEAD",
+              summary: "Downgraded finding",
+            },
+            {
+              id: "AUTH-02",
+              domain: "auth",
+              severity: "material",
+              status: "mitigated",
+              stagesAffected: [],
+              evidence: "Role check present",
+              summary: "OK",
+            },
+          ],
+        },
+      ],
+      summary: { total: 2, triggered: 1, mitigated: 1, notApplicable: 0, notEvaluated: 0, criticalTriggered: 0, materialTriggered: 1, strongTriggered: 0 },
+    }),
+    "utf8",
+  );
+  fs.writeFileSync(
+    path.join(auditDir, "cells", "cell_b", "risk-audit.json"),
+    JSON.stringify({
+      ...baseAudit,
+      evalId: "eval_b",
+      cellId: "cell_b",
+      domains: [
+        {
+          domain: "auth",
+          title: "Auth & Access",
+          durationMs: 500,
+          findings: [
+            {
+              id: "AUTH-01",
+              domain: "auth",
+              severity: "critical",
+              status: "mitigated",
+              stagesAffected: [],
+              evidence: "Tenant check enforced in both plan and code",
+              summary: "OK",
+            },
+            {
+              id: "AUTH-02",
+              domain: "auth",
+              severity: "material",
+              status: "mitigated",
+              stagesAffected: [],
+              evidence: "Role check present",
+              summary: "OK",
+            },
+          ],
+        },
+      ],
+      summary: { total: 2, triggered: 0, mitigated: 2, notApplicable: 0, notEvaluated: 0, criticalTriggered: 0, materialTriggered: 0, strongTriggered: 0 },
+    }),
+    "utf8",
+  );
+
+  // Standalone rejudge report for cell_a with auditDispute on AUTH-01
+  const rejudgeDir = path.join(resultsDir, "rejudge-demo", "claude");
+  fs.mkdirSync(rejudgeDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(rejudgeDir, "report.json"),
+    JSON.stringify({
+      evalId: "eval_a",
+      caseId: "demo-case",
+      createdAt: "2026-12-25T10:10:00.000Z",
+      judgeHarness: "claude",
+      judgeModel: null,
+      judgingScheme: "risk-audit:v2",
+      cells: [
+        {
+          cell: { id: "cell_a", label: "profile:model-a@sdlc-free", harness: "agy", model: "model-a", flow: "sdlc-free" },
+          judgments: {
+            plan: {
+              stage: "plan",
+              outcomeScores: [{ id: "correctness", score: 8, weight: 2, essential: true, passedEssential: true, evidence: ["src/a.ts:10"], rationale: "Good plan" }],
+              flowScores: [{ id: "scoping", score: 7, weight: 1, essential: false, passedEssential: true, evidence: [], rationale: "Tight scope" }],
+              outcomeWeighted: 80,
+              flowWeighted: 70,
+              essentialPassed: true,
+              goldenCoverage: [],
+              auditDisputes: [{ id: "AUTH-01", reason: "Fixed before commit", evidence: "HEAD check" }],
+              criticalDefects: [],
+              summary: "Solid",
+            },
+          },
+          checks: [],
+          flowMetrics: { runId: "run_a", runStatus: "completed", stagesVisited: ["plan"], totalWorks: 4, repairRounds: 1, hitlTurns: 0, durationMs: 60000, usage: null },
+        },
+      ],
+      ranking: [],
+      grandJudgeSummary: null,
+    }),
+    "utf8",
+  );
+
+  // benchmarks.jsonl (plus one intentionally invalid line to test resilience)
+  const benchRows = [
+    {
+      evalId: "eval_a",
+      createdAt: "2026-12-25T10:10:00.000Z",
+      caseId: "demo-case",
+      tier: "L3",
+      complexity: 3,
+      cellId: "cell_a",
+      label: "profile:model-a@sdlc-free",
+      harness: "agy",
+      model: "model-a",
+      profileName: "model-a",
+      flow: "sdlc-free",
+      flowVersion: "1.0",
+      judge: "claude",
+      judgingScheme: "risk-audit:v2",
+      riskCatalogVersion: "v2",
+      riskCatalogHash: "abc123456789",
+      combinedScore: 80,
+      outcomeScore: 80,
+      flowScore: 80,
+      allChecksPassed: true,
+      allEssentialPassed: true,
+      totalWorks: 4,
+      repairRounds: 1,
+      hitlTurns: 0,
+      durationSec: 60,
+      tokensTotal: 10000,
+      tokensInput: 8000,
+      tokensCached: 6000,
+      tokensUncached: 2000,
+      tokensOutput: 2000,
+      archivePath: archiveA,
+    },
+    {
+      evalId: "eval_a",
+      createdAt: "2026-12-25T10:12:00.000Z",
+      caseId: "demo-case",
+      tier: "L3",
+      complexity: 3,
+      cellId: "cell_a",
+      label: "profile:model-a@sdlc-free",
+      harness: "agy",
+      model: "model-a",
+      profileName: "model-a",
+      flow: "sdlc-free",
+      flowVersion: "1.0",
+      judge: "codex:gpt-6.2-sol",
+      judgeEffort: "xhigh",
+      judgingScheme: "risk-audit:v2",
+      riskCatalogVersion: "v2",
+      riskCatalogHash: "abc123456789",
+      combinedScore: 90,
+      outcomeScore: 90,
+      flowScore: 90,
+      allChecksPassed: true,
+      allEssentialPassed: true,
+      totalWorks: 4,
+      repairRounds: 1,
+      hitlTurns: 0,
+      durationSec: 60,
+      tokensTotal: 10000,
+      tokensInput: 8000,
+      tokensCached: 6000,
+      tokensUncached: 2000,
+      tokensOutput: 2000,
+      archivePath: archiveA,
+    },
+    {
+      evalId: "eval_b",
+      createdAt: "2026-12-25T10:15:00.000Z",
+      caseId: "demo-case",
+      tier: "L3",
+      complexity: 3,
+      cellId: "cell_b",
+      label: "profile:model-b@sdlc-balanced",
+      harness: "codex",
+      model: "model-b",
+      profileName: "model-b",
+      flow: "sdlc-balanced",
+      flowVersion: "2.4",
+      judge: "claude",
+      judgingScheme: "risk-audit:v2",
+      riskCatalogVersion: "v2",
+      riskCatalogHash: "abc123456789",
+      combinedScore: 88,
+      outcomeScore: 86,
+      flowScore: 91,
+      allChecksPassed: true,
+      allEssentialPassed: true,
+      totalWorks: 6,
+      repairRounds: 0,
+      hitlTurns: 1,
+      durationSec: 90,
+      tokensTotal: 12000,
+      tokensInput: 10000,
+      tokensCached: 8000,
+      tokensUncached: 2000,
+      tokensOutput: 2000,
+      archivePath: null,
+    },
+  ];
+  fs.writeFileSync(
+    path.join(resultsDir, "benchmarks.jsonl"),
+    [...benchRows.map((r) => JSON.stringify(r)), "{bad json line"].join("\n") + "\n",
+    "utf8",
+  );
+  fs.writeFileSync(slotsFile, JSON.stringify({ version: 1, updatedAt: new Date().toISOString(), slots: [] }), "utf8");
+
+  return {
+    resultsDir,
+    casesDir,
+    cacheDir,
+    slotsFile,
+    keyA: makeCellKey("eval_a", "cell_a", "risk-audit:v2"),
+    keyB: makeCellKey("eval_b", "cell_b", "risk-audit:v2"),
+    keyUnjudged: makeCellKey("eval_c", "cell_c", "unjudged"),
+  };
+}
+
+afterEach(() => {
+  while (tmpDirs.length > 0) {
+    const dir = tmpDirs.pop()!;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe("dd-eval live SQLite status fix", () => {
+  it("reads current_stage_id and legacy current_stage safely", () => {
+    for (const legacy of [false, true]) {
+      const evalDir = makeTmpDir("dd-eval-status-");
+      const cellHome = path.join(evalDir, "cells", "cell_1", "flow-home");
+      createSyntheticCoordinatorDb(path.join(cellHome, "coordinator.sqlite"), { legacyStageCol: legacy });
+      const status = inspectEvalStatus(evalDir);
+      expect(status.cells).toHaveLength(1);
+      expect(status.cells[0]!.stage).toBe("plan");
+      expect(status.cells[0]!.worksDone).toBe(3);
+      expect(status.cells[0]!.worksRunning).toBe(1);
+    }
+  });
+});
+
+describe("dd-eval Explorer engine, archive cache, SQLite stages", () => {
+  it("aggregates parallel works without double-counting wall time and normalizes exclusive harness tokens", () => {
+    const tmp = makeTmpDir("dd-eval-sqlite-");
+    const dbPath = path.join(tmp, "coordinator.sqlite");
+    createSyntheticCoordinatorDb(dbPath);
+    const res = readCellStageBreakdown(dbPath);
+    expect(res.runId).toBe("run_1");
+    const plan = res.stages.find((s) => s.stageId === "plan")!;
+    expect(plan.visits).toBe(2);
+    expect(plan.workCount).toBe(3);
+    expect(plan.repairRounds).toBe(1);
+    // visit #1 = 20s, visit #2 = 10s => 30s
+    expect(plan.durationMs).toBe(30_000);
+    // w1 normalized input: 5000 (cached 4000), w3 normalized input: 1300 (cached 800)
+    expect(plan.tokensInput).toBe(6300);
+    expect(plan.tokensCached).toBe(4800);
+    expect(plan.tokensUncached).toBe(1500);
+    expect(plan.cacheHitPct).toBe(76.2);
+  });
+
+  it("enforces path containment, symlink rejection, extension whitelist, and binary rejection", () => {
+    const root = makeTmpDir("dd-eval-contain-");
+    const outside = makeTmpDir("dd-eval-outside-");
+    fs.writeFileSync(path.join(root, "ok.md"), "hello", "utf8");
+    fs.writeFileSync(path.join(root, "bin.txt"), Buffer.from([1, 2, 0, 3]));
+    fs.writeFileSync(path.join(root, "secret.sqlite"), "nope", "utf8");
+    fs.writeFileSync(path.join(outside, "leak.md"), "secret", "utf8");
+    fs.symlinkSync(path.join(outside, "leak.md"), path.join(root, "sym.md"));
+
+    expect(readContainedTextFile(root, "ok.md").content).toBe("hello");
+    expect(() => readContainedTextFile(root, "../outside/leak.md")).toThrow(/escapes|disallowed/);
+    expect(() => readContainedTextFile(root, "/etc/passwd")).toThrow(/relative/);
+    expect(() => readContainedTextFile(root, "sym.md")).toThrow(/symlink/i);
+    expect(() => readContainedTextFile(root, "secret.sqlite")).toThrow(/extension/i);
+    expect(() => readContainedTextFile(root, "bin.txt")).toThrow(/binary/i);
+  });
+
+  it("indexes benchmarks, tolerates corrupt lines, includes unjudged evals, and compares stages/criteria/risks", async () => {
+    const fx = buildFixtureWorkspace();
+    const idx = buildExplorerIndex({ resultsDir: fx.resultsDir, cacheDir: fx.cacheDir });
+    expect(idx.response.totalCells).toBe(3);
+    expect(idx.response.warnings.some((w) => w.includes("benchmarks.jsonl line 4"))).toBe(true);
+
+    const aSummary = idx.byKey.get(fx.keyA)!.summary;
+    expect(aSummary.judgeCount).toBe(2);
+    expect(aSummary.meanCombined).toBe(85);
+    expect(aSummary.judgeSpread).toBe(10);
+    expect(aSummary.cacheHitPct).toBe(75);
+    expect(aSummary.riskSummary?.materialTriggered).toBe(1);
+    expect(idx.byKey.has(fx.keyUnjudged)).toBe(true);
+
+    const explorer = createEvalExplorerService({
+      resultsDir: fx.resultsDir,
+      casesDir: fx.casesDir,
+      cacheDir: fx.cacheDir,
+      slotsFile: fx.slotsFile,
+    });
+    const comp = await explorer.compareCells([fx.keyA, fx.keyB]);
+    expect(comp.sameCase).toBe(true);
+    expect(comp.alignedStages).toContain("plan");
+    expect(comp.alignedCriteria).toHaveLength(2);
+    const crit = comp.alignedCriteria.find((c) => c.id === "correctness")!;
+    expect(crit.scoresByCell[fx.keyA]?.byJudge.claude?.rationale).toBe("Good plan");
+
+    const auth01 = comp.alignedRisks.find((r) => r.id === "AUTH-01")!;
+    expect(auth01.hasDiff).toBe(true);
+    expect(auth01.byCell[fx.keyA]?.effectiveSeverity).toBe("material");
+    expect(auth01.byCell[fx.keyA]?.disputes).toHaveLength(1);
+    const auth02 = comp.alignedRisks.find((r) => r.id === "AUTH-02")!;
+    expect(auth02.hasDiff).toBe(false);
+
+    const art = await explorer.readCellArtifact(fx.keyA, "diff.patch");
+    expect(art.content).toContain("diff --git");
+    await expect(explorer.readCellArtifact(fx.keyA, "../../etc/passwd")).rejects.toThrow(/escapes|disallowed/);
+
+    // Archive LRU reuse check
+    const unpacked1 = await ensureUnpackedArchive(path.join(fx.resultsDir, "archives", "eval_a.tar.gz"), fx.cacheDir);
+    const unpacked2 = await ensureUnpackedArchive(path.join(fx.resultsDir, "archives", "eval_a.tar.gz"), fx.cacheDir);
+    expect(unpacked1).toBe(unpacked2);
+  });
+
+  it("syncs SQLite analytical projection incrementally, rebuilds on schema mismatch, filters by riskId, and aggregates overview", () => {
+    const fx = buildFixtureWorkspace();
+    const dbPath = path.join(fx.cacheDir, "analytics.sqlite");
+
+    const first = syncAnalyticsProjection({ resultsDir: fx.resultsDir, dbPath });
+    expect(first.rebuilt).toBe(true);
+    expect(first.unpackedArchives).toBe(1);
+    expect(first.stats.totalCells).toBe(3);
+    expect(first.stats.totalStages).toBeGreaterThanOrEqual(2);
+    expect(first.stats.totalRisks).toBe(4);
+    expect(first.stats.totalCriteria).toBe(2);
+
+    // Warm sync must reuse every file with zero archive unpacks
+    const second = syncAnalyticsProjection({ resultsDir: fx.resultsDir, dbPath });
+    expect(second.rebuilt).toBe(false);
+    expect(second.updatedFiles).toBe(0);
+    expect(second.unpackedArchives).toBe(0);
+    expect(second.reusedFiles).toBe(first.updatedFiles);
+
+    // Filter catalog by triggered risk ID directly via SQLite
+    const filtered = readProjectionCatalog(dbPath, { riskId: "AUTH-01", riskStatus: "triggered" });
+    expect(filtered.response.totalCells).toBe(1);
+    expect(filtered.response.cells[0]!.cellId).toBe("cell_a");
+    expect(filtered.response.facets.riskIds).toContain("AUTH-01");
+
+    // Overview SQL aggregations
+    const analytics = queryAnalyticsOverview(dbPath, { tier: "L3" });
+    expect(analytics.leaderboard).toHaveLength(2);
+    expect(analytics.stageProfile.some((s) => s.stageId === "plan")).toBe(true);
+    const auth01 = analytics.riskHeatmap.find((r) => r.riskId === "AUTH-01")!;
+    expect(auth01.triggeredCount).toBe(1);
+    expect(auth01.auditedCount).toBe(2);
+    expect(auth01.triggerRatePct).toBe(50);
+
+    // Schema user_version mismatch triggers atomic rebuild
+    const rawDb = new DatabaseSync(dbPath);
+    rawDb.exec("PRAGMA user_version = 999;");
+    rawDb.close();
+    const rebuilt = syncAnalyticsProjection({ resultsDir: fx.resultsDir, dbPath });
+    expect(rebuilt.rebuilt).toBe(true);
+    expect(rebuilt.schemaVersion).toBe(2);
+  });
+
+  it("rejects symlink entries in tar archives and prevents cross-scheme audit leakage onto direct cells", async () => {
+    const symSrc = makeTmpDir("dd-eval-sym-tar-");
+    fs.writeFileSync(path.join(symSrc, "ok.txt"), "ok", "utf8");
+    fs.symlinkSync("/etc/passwd", path.join(symSrc, "evil"));
+    const badTar = path.join(makeTmpDir("dd-eval-bad-arch-"), "bad.tar.gz");
+    execFileSync("tar", ["-czf", badTar, "-C", symSrc, "ok.txt", "evil"]);
+    await expect(ensureUnpackedArchive(badTar, makeTmpDir("dd-eval-sym-cache-"))).rejects.toThrow(/non-file\/non-dir/i);
+
+    // Cross-scheme: direct cell must NOT receive risk-audit:v2 for same (evalId, cellId)
+    const fx = buildFixtureWorkspace();
+    const benchPath = path.join(fx.resultsDir, "benchmarks.jsonl");
+    const directRow = {
+      evalId: "eval_a",
+      createdAt: "2026-12-25T10:05:00.000Z",
+      caseId: "demo-case",
+      tier: "L3",
+      complexity: 3,
+      cellId: "cell_a",
+      label: "profile:model-a@sdlc-free",
+      harness: "agy",
+      model: "model-a",
+      profileName: "model-a",
+      flow: "sdlc-free",
+      flowVersion: "1.0",
+      judge: "claude",
+      judgingScheme: "direct",
+      combinedScore: 79,
+      outcomeScore: 79,
+      flowScore: 79,
+      allChecksPassed: true,
+      allEssentialPassed: true,
+      totalWorks: 4,
+      repairRounds: 1,
+      hitlTurns: 0,
+      durationSec: 60,
+      tokensTotal: 10000,
+      tokensInput: 8000,
+      tokensCached: 6000,
+      tokensUncached: 2000,
+      tokensOutput: 2000,
+      archivePath: null,
+    };
+    fs.appendFileSync(benchPath, `${JSON.stringify(directRow)}\n`, "utf8");
+    const dbPath = path.join(fx.cacheDir, "analytics.sqlite");
+    syncAnalyticsProjection({ resultsDir: fx.resultsDir, dbPath });
+    const cat = readProjectionCatalog(dbPath);
+    const directKey = makeCellKey("eval_a", "cell_a", "direct");
+    expect(cat.byKey.get(directKey)!.summary.hasRiskAudit).toBe(false);
+    expect(cat.byKey.get(directKey)!.summary.riskSummary).toBeNull();
+    // Deduplicated heatmap must count physical (eval_a, cell_a) once
+    const ana = queryAnalyticsOverview(dbPath, { tier: "L3" });
+    expect(ana.riskHeatmap.find((r) => r.riskId === "AUTH-01")!.auditedCount).toBe(2);
+
+    // maybeRefreshExistingProjection must refuse to overwrite another resultsDir's DB via DD_EVAL_ANALYTICS_DB
+    const otherDir = makeTmpDir("dd-eval-other-res-");
+    const prevEnv = process.env.DD_EVAL_ANALYTICS_DB;
+    process.env.DD_EVAL_ANALYTICS_DB = dbPath;
+    try {
+      maybeRefreshExistingProjection(otherDir);
+    } finally {
+      if (prevEnv === undefined) delete process.env.DD_EVAL_ANALYTICS_DB;
+      else process.env.DD_EVAL_ANALYTICS_DB = prevEnv;
+    }
+    expect(readProjectionCatalog(dbPath).response.totalCells).toBe(4);
+  });
+
+  it("discovers standalone audits inside results/archives/audit-*", () => {
+    const fx = buildFixtureWorkspace();
+    const archAuditDir = path.join(fx.resultsDir, "archives", "audit-eval_c", "cells", "cell_c");
+    fs.mkdirSync(archAuditDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(archAuditDir, "risk-audit.json"),
+      JSON.stringify({
+        version: 1,
+        evalId: "eval_c",
+        caseId: "demo-case",
+        cellId: "cell_c",
+        runId: "run_c",
+        catalogVersion: "v2",
+        catalogHash: "abc123456789ffff",
+        auditorHarness: "codex",
+        auditorModel: "gpt-6.2-sol",
+        auditorEffort: "high",
+        createdAt: "2026-12-25T10:20:00.000Z",
+        durationMs: 100,
+        domains: [{ domain: "auth", title: "Auth", durationMs: 100, findings: [{ id: "AUTH-01", domain: "auth", severity: "critical", status: "triggered", stagesAffected: ["code"], evidence: "e", summary: "s" }] }],
+        summary: { total: 1, triggered: 1, mitigated: 0, notApplicable: 0, notEvaluated: 0, criticalTriggered: 1, materialTriggered: 0, strongTriggered: 0 },
+      }),
+      "utf8",
+    );
+    const dbPath = path.join(fx.cacheDir, "analytics.sqlite");
+    syncAnalyticsProjection({ resultsDir: fx.resultsDir, dbPath });
+    const cat = readProjectionCatalog(dbPath);
+    expect(cat.byKey.get(fx.keyUnjudged)!.summary.hasRiskAudit).toBe(true);
+    expect(cat.byKey.get(fx.keyUnjudged)!.summary.riskSummary?.criticalTriggered).toBe(1);
+  });
+});
+
+describe("dd-eval ui HTTP server & HTML hygiene", () => {
+  it("keeps built single-file HTML bundles clean, small, and free of dangerous sinks or external URLs", () => {
+    const browserHtml = fs.readFileSync(path.join(repoRoot, "dist", "ui", "dd-eval-browser.html"), "utf8");
+    const mcpHtml = fs.readFileSync(path.join(repoRoot, "dist", "mcp", "ui", "dd-eval-app.html"), "utf8");
+    for (const [name, html] of [
+      ["browser", browserHtml],
+      ["mcp", mcpHtml],
+    ] as const) {
+      expect(Buffer.byteLength(html, "utf8"), name).toBeLessThan(2 * 1024 * 1024);
+      expect(html, name).not.toMatch(/\.innerHTML\s*=|\.outerHTML\s*=|document\.write\(/);
+    }
+    const strippedBrowserSvg = browserHtml.replace(/http:\/\/www\.w3\.org\/2000\/svg/g, "");
+    expect(strippedBrowserSvg, "browser").not.toMatch(/https?:\/\//);
+    expect(mcpHtml, "mcp").not.toMatch(/<(script|link|img)[^>]+(src|href)=["']https?:\/\//i);
+    expect(mcpHtml, "mcp").not.toMatch(/url\(\s*["']?https?:\/\//i);
+    expect(mcpHtml, "mcp").not.toMatch(/\bfetch\s*\(|\bnew\s+WebSocket\s*\(/);
+    expect(mcpHtml).not.toContain("localStorage");
+  });
+
+  it("serves read-only API endpoints with strict CSP and rejects mutations/traversal", async () => {
+    const fx = buildFixtureWorkspace();
+    const handle = await startEvalUiServer({
+      port: 0,
+      open: false,
+      resultsDir: fx.resultsDir,
+      casesDir: fx.casesDir,
+      cacheDir: fx.cacheDir,
+      slotsFile: fx.slotsFile,
+    });
+    try {
+      expect(handle.host).toBe("127.0.0.1");
+      const home = await fetch(`${handle.url}/`);
+      expect(home.status).toBe(200);
+      expect(home.headers.get("content-security-policy")).toContain("default-src 'none'");
+      expect(home.headers.get("x-content-type-options")).toBe("nosniff");
+
+      const catRes = await fetch(`${handle.url}/api/catalog`);
+      expect(catRes.status).toBe(200);
+      const cat = (await catRes.json()) as { totalCells: number };
+      expect(cat.totalCells).toBe(3);
+
+      const riskCatRes = await fetch(`${handle.url}/api/catalog?riskId=AUTH-01&riskStatus=triggered`);
+      expect(riskCatRes.status).toBe(200);
+      const riskCat = (await riskCatRes.json()) as { totalCells: number; cells: Array<{ cellId: string }> };
+      expect(riskCat.totalCells).toBe(1);
+      expect(riskCat.cells[0]!.cellId).toBe("cell_a");
+
+      const analyticsRes = await fetch(`${handle.url}/api/analytics?tier=L3`);
+      expect(analyticsRes.status).toBe(200);
+      const analyticsBody = (await analyticsRes.json()) as { leaderboard: unknown[]; riskHeatmap: unknown[] };
+      expect(analyticsBody.leaderboard).toHaveLength(2);
+      expect(analyticsBody.riskHeatmap.length).toBeGreaterThanOrEqual(2);
+
+      const cmpUrl = new URL(`${handle.url}/api/compare`);
+      cmpUrl.searchParams.append("id", fx.keyA);
+      cmpUrl.searchParams.append("id", fx.keyB);
+      const cmpRes = await fetch(cmpUrl);
+      expect(cmpRes.status).toBe(200);
+
+      const badMethod = await fetch(`${handle.url}/api/catalog`, { method: "POST" });
+      expect(badMethod.status).toBe(405);
+
+      const badPath = await fetch(`${handle.url}/api/artifact?id=${encodeURIComponent(fx.keyA)}&path=../../etc/passwd`);
+      expect(badPath.status).toBe(403);
+
+      const unknownCompare = await fetch(`${handle.url}/api/compare?id=does_not_exist`);
+      expect(unknownCompare.status).toBe(404);
+
+      const tooManyUrl = new URL(`${handle.url}/api/compare`);
+      for (let i = 0; i < 7; i++) tooManyUrl.searchParams.append("id", `k${i}`);
+      expect((await fetch(tooManyUrl)).status).toBe(400);
+
+      // DNS rebinding Host header guard (use node http to set forbidden Host header)
+      const httpMod = await import("node:http");
+      const rebindStatus = await new Promise<number>((resolve, reject) => {
+        const req = httpMod.request(
+          { hostname: "127.0.0.1", port: handle.port, path: "/api/catalog", headers: { Host: "evil.example:9999" } },
+          (res) => {
+            res.resume();
+            resolve(res.statusCode ?? 0);
+          },
+        );
+        req.on("error", reject);
+        req.end();
+      });
+      expect(rebindStatus).toBe(403);
+    } finally {
+      await handle.close();
+    }
+  });
+});
+
+describe("dd-eval setup & stdio MCP server", () => {
+  it("supports dryRun and writes plugin manifest & mcp_config without secrets", () => {
+    const userHome = makeTmpDir("dd-eval-home-");
+    const dry = runDdEvalSetup({ userHome, dryRun: true });
+    expect(dry.dryRun).toBe(true);
+    expect(fs.existsSync(dry.manifestPath)).toBe(false);
+
+    const real = runDdEvalSetup({ userHome });
+    expect(fs.existsSync(real.manifestPath)).toBe(true);
+    expect(fs.existsSync(real.mcpConfigPath)).toBe(true);
+    expect(fs.existsSync(real.logoPath)).toBe(true);
+    const manifest = JSON.parse(fs.readFileSync(real.manifestPath, "utf8")) as { name: string };
+    expect(manifest.name).toBe("dd-eval");
+    const mcpCfg = JSON.parse(fs.readFileSync(real.mcpConfigPath, "utf8")) as { mcpServers: { console: { args: string[] } } };
+    expect(mcpCfg.mcpServers.console.args).toContain("mcp-server");
+    expect(real.antigravityPluginLink).toBe("customization://dd-eval");
+
+    // Verify force=false preserves existing manifest while force=true overwrites
+    fs.writeFileSync(real.manifestPath, "{\"custom\":true}\n", "utf8");
+    runDdEvalSetup({ userHome, force: false });
+    expect(fs.readFileSync(real.manifestPath, "utf8")).toContain("custom");
+    runDdEvalSetup({ userHome, force: true });
+    expect(fs.readFileSync(real.manifestPath, "utf8")).toContain("\"name\": \"dd-eval\"");
+  });
+
+  it("speaks clean JSON-RPC over stdio and lazily manages dd-eval ui browser", async () => {
+    const fx = buildFixtureWorkspace();
+    const cliEntry = path.join(repoRoot, "dist", "cli.js");
+    const child = spawn(
+      process.execPath,
+      [cliEntry, "mcp-server", "--results-dir", fx.resultsDir, "--cases-dir", fx.casesDir, "--cache-dir", fx.cacheDir],
+      { stdio: ["pipe", "pipe", "pipe"] },
+    );
+
+    let buf = "";
+    const pending = new Map<number, (msg: Record<string, unknown>) => void>();
+    child.stdout.on("data", (chunk: Buffer) => {
+      buf += chunk.toString("utf8");
+      let nl = buf.indexOf("\n");
+      while (nl !== -1) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (line) {
+          const parsed = JSON.parse(line) as { id?: number } & Record<string, unknown>;
+          if (typeof parsed.id === "number") {
+            pending.get(parsed.id)?.(parsed);
+            pending.delete(parsed.id);
+          }
+        }
+        nl = buf.indexOf("\n");
+      }
+    });
+
+    const send = (id: number, method: string, params: Record<string, unknown> = {}) =>
+      new Promise<Record<string, unknown>>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`RPC timeout for ${method}`)), 8000);
+        pending.set(id, (msg) => {
+          clearTimeout(timer);
+          resolve(msg);
+        });
+        child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+      });
+
+    try {
+      const init = await send(1, "initialize", {
+        protocolVersion: "2025-11-25",
+        capabilities: {},
+        clientInfo: { name: "test", version: "1.0.0" },
+      });
+      expect(init.result).toBeTruthy();
+      child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`);
+
+      const toolsResp = (await send(2, "tools/list")) as { result: { tools: Array<{ name: string; _meta?: Record<string, unknown> }> } };
+      const names = toolsResp.result.tools.map((t) => t.name);
+      expect(names).toContain("dd_eval_console");
+      expect(names).toContain("dd_eval_ui_open_browser");
+
+      const consoleTool = toolsResp.result.tools.find((t) => t.name === "dd_eval_console")!;
+      const agyUi = consoleTool._meta?.["com.google.antigravity/ui"] as { entrypoints?: Array<{ type: string }> } | undefined;
+      expect(agyUi?.entrypoints?.map((e) => e.type)).toEqual(["aux_pane", "global"]);
+
+      const resRead = (await send(3, "resources/read", { uri: "ui://dd-eval/console.html" })) as {
+        result: { contents: Array<{ mimeType: string; text: string }> };
+      };
+      expect(resRead.result.contents[0]!.mimeType).toBe("text/html;profile=mcp-app");
+      expect(resRead.result.contents[0]!.text).toContain("<!doctype html>");
+
+      const conCall = (await send(4, "tools/call", { name: "dd_eval_console", arguments: {} })) as {
+        result: { structuredContent: { catalog: { totalCells: number } } };
+      };
+      expect(conCall.result.structuredContent.catalog.totalCells).toBe(3);
+
+      const cmpCall = (await send(5, "tools/call", {
+        name: "dd_eval_compare_summary",
+        arguments: { cellKeys: [fx.keyA, fx.keyB] },
+      })) as { result: { structuredContent: { comparison: { totalDiffRisks: number } } } };
+      expect(cmpCall.result.structuredContent.comparison.totalDiffRisks).toBe(1);
+
+      const openCall = (await send(6, "tools/call", {
+        name: "dd_eval_ui_open_browser",
+        arguments: { cellKeys: [fx.keyA], tab: "analytics" },
+      })) as { result: { structuredContent: { url: string; baseUrl: string } } };
+      expect(openCall.result.structuredContent.baseUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+      expect(openCall.result.structuredContent.url).toContain("tab=analytics");
+      const liveCheck = await fetch(openCall.result.structuredContent.baseUrl);
+      expect(liveCheck.status).toBe(200);
+
+      const analyticsCall = (await send(7, "tools/call", {
+        name: "dd_eval_analytics",
+        arguments: { tier: "L3" },
+      })) as { result: { structuredContent: { leaderboard: unknown[]; dbStats: { totalCells: number } } } };
+      expect(analyticsCall.result.structuredContent.leaderboard).toHaveLength(2);
+      expect(analyticsCall.result.structuredContent.dbStats.totalCells).toBe(3);
+    } finally {
+      child.stdin.end();
+      await new Promise<void>((resolve) => {
+        child.once("exit", () => resolve());
+        setTimeout(() => {
+          child.kill("SIGTERM");
+          resolve();
+        }, 2000);
+      });
+    }
+  }, 20_000);
+});
