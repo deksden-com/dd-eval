@@ -293,5 +293,16 @@
         "model": "gemini-helium-xhigh"
       }
     }
+  },
+  "opencode-deepseek-v41-flash": {
+    "harness": "opencode",
+    "model": "opencode/deepseek-v4.1-flash-free",
+    "runtimeEnvMode": "inherit"
+  },
+  "opencode-deepseek-v41-flash-high": {
+    "harness": "opencode",
+    "model": "opencode/deepseek-v4.1-flash-free",
+    "effort": "high",
+    "runtimeEnvMode": "inherit"
   }
 }

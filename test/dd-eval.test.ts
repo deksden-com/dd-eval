@@ -1231,6 +1231,41 @@ scopes:
     expect(openCodeTurn.inputTokens).toBe(1000);
     expect(openCodeTurn.totalTokens).toBe(1050);
 
+    // OpenCode with explicit cacheWriteTokens (e.g. Anthropic / Bailian / v2.6.7 cache.write)
+    const openCodeExplicitWrite = normalizeTurnUsage(
+      {
+        inputTokens: 150,
+        outputTokens: 30,
+        reasoningTokens: 20,
+        cacheReadTokens: 850,
+        cacheWriteTokens: 200,
+        totalTokens: 1250,
+        costUsd: 0.01,
+        completeness: "complete",
+      },
+      "opencode",
+    );
+    expect(openCodeExplicitWrite.inputTokens).toBe(1200);
+    expect(openCodeExplicitWrite.inputTokens! - openCodeExplicitWrite.cacheReadTokens!).toBe(350);
+    expect(openCodeExplicitWrite.totalTokens).toBe(1250);
+
+    // OpenCode with cacheWriteTokens omitted: infer cache-write without miscounting reasoningTokens
+    const openCodeInferredWrite = normalizeTurnUsage(
+      {
+        inputTokens: 150,
+        outputTokens: 30,
+        reasoningTokens: 20,
+        cacheReadTokens: 850,
+        totalTokens: 1250,
+        costUsd: 0.01,
+        completeness: "complete",
+      },
+      "opencode",
+    );
+    expect(openCodeInferredWrite.inputTokens).toBe(1200);
+    expect(openCodeInferredWrite.inputTokens! - openCodeInferredWrite.cacheReadTokens!).toBe(350);
+    expect(openCodeInferredWrite.totalTokens).toBe(1250);
+
     // Claude cache creation on first turn (cacheReadTokens: null, cacheCreate inside totalTokens)
     const claudeWarmupTurn = normalizeTurnUsage(
       {

@@ -84,17 +84,25 @@ export function normalizeTurnUsage(usage: UsageSnapshot, harness?: string | null
     typeof usage.reasoningTokens === "number" && Number.isFinite(usage.reasoningTokens) ? usage.reasoningTokens : 0;
   const hasTotal = typeof usage.totalTokens === "number" && Number.isFinite(usage.totalTokens);
 
-  // Claude counts cache_creation_input_tokens in totalTokens but omits it from both inputTokens and cacheReadTokens.
-  const claudeCacheCreate =
-    harness === "claude" && hasTotal && hasOutput
-      ? Math.max(0, usage.totalTokens! - (usage.inputTokens + baseCacheRead + outputForMax))
+  // Claude/OpenCode report cache-write separately from inputTokens and cacheReadTokens;
+  // prefer explicit cacheWriteTokens when present, else infer from totalTokens minus reasoning.
+  const explicitCacheWrite =
+    typeof usage.cacheWriteTokens === "number" &&
+    Number.isFinite(usage.cacheWriteTokens) &&
+    usage.cacheWriteTokens >= 0
+      ? usage.cacheWriteTokens
+      : null;
+  const inferredCacheWrite =
+    (harness === "claude" || harness === "opencode") && hasTotal && hasOutput
+      ? Math.max(0, usage.totalTokens! - (usage.inputTokens + baseCacheRead + outputForMax + reasoningForMax))
       : 0;
+  const cacheWrite = explicitCacheWrite ?? inferredCacheWrite;
 
-  if (!hasCacheRead && claudeCacheCreate === 0) {
+  if (!hasCacheRead && cacheWrite === 0) {
     return usage;
   }
 
-  const normalizedInput = usage.inputTokens + baseCacheRead + claudeCacheCreate;
+  const normalizedInput = usage.inputTokens + baseCacheRead + cacheWrite;
   const normalizedTotal = hasTotal
     ? Math.max(usage.totalTokens!, normalizedInput + outputForMax + reasoningForMax)
     : null;
