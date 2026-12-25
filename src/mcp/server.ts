@@ -185,7 +185,7 @@ function filterCatalogRows(
     if (filter.judgingScheme && c.judgingScheme !== filter.judgingScheme) return false;
     if (harnessNeedle && c.harness.toLowerCase() !== harnessNeedle) return false;
     if (modelNeedle) {
-      const hay = `${c.profileName ?? ""} ${c.model ?? ""} ${c.harness}`.toLowerCase();
+      const hay = `${c.profileName ?? ""} ${c.model ?? ""} ${c.modelRevision ?? ""} ${c.harness}`.toLowerCase();
       if (!hay.includes(modelNeedle)) return false;
     }
     if (flowNeedle) {
@@ -194,7 +194,7 @@ function filterCatalogRows(
     }
     if (searchNeedle) {
       const flowTok = c.flowVersion ? `${c.flow}@${c.flowVersion}` : c.flow;
-      const hay = `${c.evalId} ${c.cellId} ${c.caseId} ${c.label} ${c.profileName ?? ""} ${c.model ?? ""} ${c.harness} ${flowTok} ${c.judgingScheme}`.toLowerCase();
+      const hay = `${c.evalId} ${c.cellId} ${c.caseId} ${c.label} ${c.profileName ?? ""} ${c.model ?? ""} ${c.modelRevision ?? ""} ${c.effort ?? ""} ${c.harness} ${flowTok} ${c.judgingScheme}`.toLowerCase();
       if (!hay.includes(searchNeedle)) return false;
     }
     return true;
@@ -288,6 +288,7 @@ function compactComparisonPayload(comp: ComparisonResponse): Record<string, unkn
           worksDone: s.worksDone,
           worksFailed: s.worksFailed,
           repairRounds: s.repairRounds,
+          harnesses: s.harnesses,
           models: s.models,
           tokensTotal: s.tokensTotal,
           tokensUncached: s.tokensUncached,
@@ -300,6 +301,7 @@ function compactComparisonPayload(comp: ComparisonResponse): Record<string, unkn
             outcome: w.outcome,
             repairRound: w.repairRound,
             model: w.model,
+            effort: w.effort,
             durationMs: w.durationMs,
             tokensUncached: w.tokensUncached,
             error: w.error ? truncateText(w.error, 200) : null,
@@ -388,6 +390,7 @@ function compactCellDetailPayload(comp: ComparisonResponse): Record<string, unkn
         outcome: w.outcome,
         repairRound: w.repairRound,
         model: w.model,
+        effort: w.effort,
         durationMs: w.durationMs,
         tokensUncached: w.tokensUncached,
         error: w.error ? truncateText(w.error, 200) : null,
@@ -432,6 +435,15 @@ function compactLivePayload(live: LiveSnapshotResponse): Record<string, unknown>
   };
 }
 
+function formatModelSummarySuffix(c: CatalogCellSummary): string {
+  const short = c.profileName || c.model || c.harness;
+  const parts: string[] = [];
+  if (c.model && c.model !== short) parts.push(c.model);
+  if (c.modelRevision) parts.push(`rev ${c.modelRevision}`);
+  if (c.effort) parts.push(`effort: ${c.effort}`);
+  return parts.length > 0 ? ` [${parts.join(" · ")}]` : "";
+}
+
 function formatConsoleMarkdown(
   live: LiveSnapshotResponse,
   catalogCells: CatalogCellSummary[],
@@ -457,11 +469,15 @@ function formatConsoleMarkdown(
     for (const c of catalogCells.slice(0, 12)) {
       const score = c.meanCombined !== null ? `${c.meanCombined.toFixed(1)}` : "—";
       lines.push(
-        `- \`${c.profileName || c.model || c.harness}\` @ \`${c.flow}${c.flowVersion ? `@${c.flowVersion}` : ""}\` (${c.caseId}, ${c.judgingScheme}): **${score}** (${c.judgeCount}j, checks ${c.allChecksPassed ? "PASS" : "FAIL"})`,
+        `- \`${c.profileName || c.model || c.harness}\`${formatModelSummarySuffix(c)} @ \`${c.flow}${c.flowVersion ? `@${c.flowVersion}` : ""}\` (${c.caseId}, ${c.judgingScheme}): **${score}** (${c.judgeCount}j, checks ${c.allChecksPassed ? "PASS" : "FAIL"})`,
       );
     }
   }
   return lines.join("\n");
+}
+
+function escapeMdCell(s: string): string {
+  return s.replace(/\|/g, "\\|").replace(/\r?\n/g, " ");
 }
 
 function formatComparisonMarkdown(comp: ComparisonResponse): string {
@@ -474,8 +490,10 @@ function formatComparisonMarkdown(comp: ComparisonResponse): string {
   for (const c of comp.cells) {
     const s = c.summary;
     const uncached = s.tokensUncached !== null ? `${(s.tokensUncached / 1_000_000).toFixed(2)}M` : "—";
+    const runCell = escapeMdCell(`${s.profileName || s.model || s.harness}${formatModelSummarySuffix(s)}`);
+    const flowCell = escapeMdCell(`${s.flow}${s.flowVersion ? `@${s.flowVersion}` : ""}`);
     lines.push(
-      `| ${s.profileName || s.model || s.harness} | ${s.flow}${s.flowVersion ? `@${s.flowVersion}` : ""} | ${s.meanCombined?.toFixed(1) ?? "—"} | ${s.meanOutcome?.toFixed(1) ?? "—"} | ${s.meanFlow?.toFixed(1) ?? "—"} | ${uncached} | ${s.durationSec.toFixed(0)}s | ${s.allChecksPassed ? "PASS" : "FAIL"} |`,
+      `| ${runCell} | ${flowCell} | ${s.meanCombined?.toFixed(1) ?? "—"} | ${s.meanOutcome?.toFixed(1) ?? "—"} | ${s.meanFlow?.toFixed(1) ?? "—"} | ${uncached} | ${s.durationSec.toFixed(0)}s | ${s.allChecksPassed ? "PASS" : "FAIL"} |`,
     );
   }
   const diffs = comp.alignedRisks.filter((r) => r.hasDiff);

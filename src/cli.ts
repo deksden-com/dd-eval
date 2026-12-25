@@ -3,7 +3,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { loadHarnessProfiles, type EffortLevel, type HarnessProfile } from "@deksden-com/dd-harness";
+import { loadEvalProfiles } from "./profiles.js";
+import type { EffortLevel } from "@deksden-com/dd-harness";
+import type { EvalHarnessProfile } from "./types.js";
 import {
   archiveEvalDir,
   buildBenchmarkEntries,
@@ -443,16 +445,16 @@ function defaultProfilesFile(): string {
   return path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "profiles", "hybrid-benchmarks.json");
 }
 
-function loadMatrixProfiles(repoRoot: string, explicitProfilesPath?: string): Record<string, HarnessProfile> | undefined {
+function loadMatrixProfiles(repoRoot: string, explicitProfilesPath?: string): Record<string, EvalHarnessProfile> | undefined {
   if (explicitProfilesPath) {
     const resolved = path.resolve(explicitProfilesPath);
     if (!fs.existsSync(resolved)) {
       throw new Error(`Profiles file not found: ${resolved}`);
     }
-    return loadHarnessProfiles(path.join(os.homedir(), ".dd-flow"), repoRoot, [defaultProfilesFile(), resolved]);
+    return loadEvalProfiles(path.join(os.homedir(), ".dd-flow"), repoRoot, [defaultProfilesFile(), resolved]);
   }
   const defaults = [defaultProfilesFile()].filter((p) => fs.existsSync(p));
-  return loadHarnessProfiles(path.join(os.homedir(), ".dd-flow"), repoRoot, defaults);
+  return loadEvalProfiles(path.join(os.homedir(), ".dd-flow"), repoRoot, defaults);
 }
 
 function usage(): string {

@@ -31,6 +31,8 @@ interface CatalogCellSummary {
   label: string;
   harness: string;
   model: string | null;
+  effort: string | null;
+  modelRevision: string | null;
   profileName: string | null;
   flow: string;
   flowVersion: string | null;
@@ -477,6 +479,15 @@ function shortModel(c: CatalogCellSummary): string {
   return c.profileName || c.model || c.harness;
 }
 
+function formatExactModel(c: CatalogCellSummary): string {
+  const parts: string[] = [];
+  const short = shortModel(c);
+  if (c.model && c.model !== short) parts.push(c.model);
+  if (c.modelRevision) parts.push(`rev ${c.modelRevision}`);
+  if (c.effort) parts.push(`effort: ${c.effort}`);
+  return parts.join(" · ");
+}
+
 function shortFlow(c: CatalogCellSummary): string {
   return c.flowVersion ? `${c.flow}@${c.flowVersion}` : c.flow;
 }
@@ -758,7 +769,7 @@ function getFilteredCatalogCells(): CatalogCellSummary[] {
     if (state.filterFlows.size > 0 && !state.filterFlows.has(shortFlow(c))) return false;
     if (q) {
       const flowTok = c.flowVersion ? `${c.flow}@${c.flowVersion}` : c.flow;
-      const hay = `${c.evalId} ${c.cellId} ${c.caseId} ${c.label} ${c.model ?? ""} ${c.profileName ?? ""} ${c.harness} ${flowTok} ${c.judgingScheme}`.toLowerCase();
+      const hay = `${c.evalId} ${c.cellId} ${c.caseId} ${c.label} ${c.model ?? ""} ${c.modelRevision ?? ""} ${c.effort ?? ""} ${c.profileName ?? ""} ${c.harness} ${flowTok} ${c.judgingScheme}`.toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
@@ -1078,6 +1089,7 @@ function populateCatalogList(container: HTMLElement): void {
         "div",
         { className: "run-card-body" },
         el("div", { className: "run-card-title", title: `${c.evalId} / ${c.cellId}`, text: shortModel(c) }),
+        formatExactModel(c) ? el("div", { className: "mono small muted", text: formatExactModel(c) }) : null,
         el(
           "div",
           { className: "run-card-meta" },
@@ -1143,6 +1155,7 @@ function renderCellColumnHeader(cell: DeepCellComparison, idx: number): HTMLElem
       c.tier ? el("span", { className: "pill", text: c.tier }) : null,
     ),
     el("div", { style: "color: var(--text); font-weight: 700;", text: shortModel(c) }),
+    formatExactModel(c) ? el("div", { className: "mono small muted", text: formatExactModel(c) }) : null,
     el("div", { className: "mono small muted", text: `${shortFlow(c)} · ${c.judgingScheme}` }),
   );
 }
@@ -1162,11 +1175,11 @@ function renderOverviewTab(comp: ComparisonResponse): HTMLElement {
   // KPI Matrix
   const kpiRows: Array<{
     label: string;
-    render: (c: CatalogCellSummary, isBase: boolean) => HTMLElement;
+    render: (cell: DeepCellComparison, c: CatalogCellSummary, isBase: boolean) => HTMLElement;
   }> = [
     {
       label: "Combined Score (mean)",
-      render: (c, isBase) =>
+      render: (_cell, c, isBase) =>
         el(
           "span",
           { className: "num", style: "font-weight: 700; font-size: 13.5px;" },
@@ -1177,17 +1190,17 @@ function renderOverviewTab(comp: ComparisonResponse): HTMLElement {
     },
     {
       label: "Outcome Score (60%)",
-      render: (c, isBase) =>
+      render: (_cell, c, isBase) =>
         el("span", { className: "num" }, fmtNum(c.meanOutcome), !isBase ? deltaBadge(c.meanOutcome, base?.meanOutcome, true, (d) => d.toFixed(1)) : null),
     },
     {
       label: "Flow Score (40%)",
-      render: (c, isBase) =>
+      render: (_cell, c, isBase) =>
         el("span", { className: "num" }, fmtNum(c.meanFlow), !isBase ? deltaBadge(c.meanFlow, base?.meanFlow, true, (d) => d.toFixed(1)) : null),
     },
     {
       label: "Checks / Essential",
-      render: (c) =>
+      render: (_cell, c) =>
         el(
           "div",
           { style: "display: flex; gap: 5px; flex-wrap: wrap;" },
@@ -1199,27 +1212,27 @@ function renderOverviewTab(comp: ComparisonResponse): HTMLElement {
     },
     {
       label: "Duration",
-      render: (c, isBase) =>
+      render: (_cell, c, isBase) =>
         el("span", { className: "num" }, fmtDurationSec(c.durationSec), !isBase ? deltaBadge(c.durationSec, base?.durationSec, false, (d) => `${d.toFixed(0)}s`) : null),
     },
     {
       label: "Tokens — Total",
-      render: (c, isBase) =>
+      render: (_cell, c, isBase) =>
         el("span", { className: "num" }, fmtTokens(c.tokensTotal), !isBase ? deltaBadge(c.tokensTotal, base?.tokensTotal, false, (d) => fmtTokens(Math.abs(d)).replace(/^/, d < 0 ? "-" : "")) : null),
     },
     {
       label: "Tokens — Uncached",
-      render: (c, isBase) =>
+      render: (_cell, c, isBase) =>
         el("span", { className: "num" }, fmtTokens(c.tokensUncached), !isBase ? deltaBadge(c.tokensUncached, base?.tokensUncached, false, (d) => fmtTokens(Math.abs(d)).replace(/^/, d < 0 ? "-" : "")) : null),
     },
     {
       label: "Cache Hit %",
-      render: (c, isBase) =>
+      render: (_cell, c, isBase) =>
         el("span", { className: "num" }, c.cacheHitPct !== null ? `${fmtNum(c.cacheHitPct)}%` : "—", !isBase ? deltaBadge(c.cacheHitPct, base?.cacheHitPct, true, (d) => `${d.toFixed(1)}%`) : null),
     },
     {
       label: "Works / Repairs / HITL",
-      render: (c, isBase) =>
+      render: (_cell, c, isBase) =>
         el(
           "span",
           { className: "num" },
@@ -1229,7 +1242,7 @@ function renderOverviewTab(comp: ComparisonResponse): HTMLElement {
     },
     {
       label: "Risks (Crit / Mat / Strong)",
-      render: (c) =>
+      render: (_cell, c) =>
         c.riskSummary
           ? el(
               "span",
@@ -1243,24 +1256,49 @@ function renderOverviewTab(comp: ComparisonResponse): HTMLElement {
           : el("span", { className: "muted", text: "No audit" }),
     },
     {
+      label: "Exact Model",
+      render: (_cell, c) =>
+        el(
+          "div",
+          { style: "display: flex; gap: 4px; flex-wrap: wrap; align-items: center;" },
+          el("span", { className: "mono small", text: c.model ?? "—" }),
+          c.modelRevision ? el("span", { className: "pill info", text: `rev ${c.modelRevision}` }) : null,
+          c.effort ? el("span", { className: "pill", text: `effort: ${c.effort}` }) : null,
+        ),
+    },
+    {
+      label: "Profile / Stage Models",
+      render: (cell, c) => {
+        const stageModels = cell.stages.filter((s) => s.models.length > 0);
+        return el(
+          "div",
+          { style: "display: flex; flex-direction: column; gap: 2px;" },
+          el("span", { className: "mono small", text: c.profileName ?? "—" }),
+          ...stageModels.map((s) =>
+            el("span", { className: "mono small muted", text: `${s.stageId}: ${s.models.join(", ")}` }),
+          ),
+        );
+      },
+    },
+    {
       label: "Eval ID",
-      render: (c) => el("span", { className: "mono small muted", text: c.evalId }),
+      render: (_cell, c) => el("span", { className: "mono small muted", text: c.evalId }),
     },
     {
       label: "Harness",
-      render: (c) => el("span", { className: "pill info", text: c.harness }),
+      render: (_cell, c) => el("span", { className: "pill info", text: c.harness }),
     },
     {
       label: "Flow / Commit",
-      render: (c) => el("span", { className: "mono small", text: `${shortFlow(c)}${c.flowCommit ? ` (${c.flowCommit})` : ""}` }),
+      render: (_cell, c) => el("span", { className: "mono small", text: `${shortFlow(c)}${c.flowCommit ? ` (${c.flowCommit})` : ""}` }),
     },
     {
       label: "Scheme & Auditor",
-      render: (c) => el("span", { className: "mono small", text: `${c.judgingScheme}${c.auditor ? ` · ${c.auditor}` : ""}` }),
+      render: (_cell, c) => el("span", { className: "mono small", text: `${c.judgingScheme}${c.auditor ? ` · ${c.auditor}` : ""}` }),
     },
     {
       label: "Created",
-      render: (c) => el("span", { className: "small muted num", text: c.createdAt ? `${c.createdAt.slice(0, 16).replace("T", " ")} UTC` : "—" }),
+      render: (_cell, c) => el("span", { className: "small muted num", text: c.createdAt ? `${c.createdAt.slice(0, 16).replace("T", " ")} UTC` : "—" }),
     },
   ];
 
@@ -1276,7 +1314,7 @@ function renderOverviewTab(comp: ComparisonResponse): HTMLElement {
           "tr",
           {},
           el("td", { className: "sticky-col", style: "font-weight: 600;", text: r.label }),
-          ...comp.cells.map((cell, idx) => el("td", {}, r.render(cell.summary, idx === 0))),
+          ...comp.cells.map((cell, idx) => el("td", {}, r.render(cell, cell.summary, idx === 0))),
         ),
       ),
     ),
@@ -1581,7 +1619,7 @@ function renderStagesTab(comp: ComparisonResponse): HTMLElement {
                   ),
                   el("div", {
                     className: "small muted num",
-                    text: `${fmtDurationSec(w.durationMs / 1000)} · uncached ${fmtTokens(w.tokensUncached)} / tot ${fmtTokens(w.tokensTotal)}${w.repairRound > 0 ? ` · repair ${w.repairRound}` : ""}${w.model ? ` · ${w.model}` : ""}`,
+                    text: `${fmtDurationSec(w.durationMs / 1000)} · uncached ${fmtTokens(w.tokensUncached)} / tot ${fmtTokens(w.tokensTotal)}${w.repairRound > 0 ? ` · repair ${w.repairRound}` : ""}${w.model ? ` · ${w.model}` : ""}${w.effort ? ` @${w.effort}` : ""}`,
                   }),
                   w.error ? el("div", { className: "small", style: "color: var(--bad);", text: w.error }) : null,
                 ),

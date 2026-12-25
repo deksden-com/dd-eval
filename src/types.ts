@@ -1,4 +1,8 @@
-import type { EffortLevel, UsageSnapshot } from "@deksden-com/dd-harness";
+import type { EffortLevel, HarnessProfile, UsageSnapshot } from "@deksden-com/dd-harness";
+
+export interface EvalHarnessProfile extends HarnessProfile {
+  modelRevision?: string;
+}
 
 export interface CheckDef {
   name: string;
@@ -95,6 +99,7 @@ export interface MatrixCellSpec {
   label: string;
   harness: string;
   model?: string;
+  modelRevision?: string;
   flow?: string;
   effort?: EffortLevel;
   profileName?: string;
@@ -330,6 +335,9 @@ export interface ExecutionCellSummary {
   label: string;
   harness: string;
   model: string | null;
+  effort?: EffortLevel | null;
+  modelRevision?: string | null;
+  profileName?: string | null;
   flow: string;
   flowVersion?: string | null;
   flowCommit?: string | null;

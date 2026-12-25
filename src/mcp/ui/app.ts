@@ -51,6 +51,8 @@ interface CatalogCell {
   tier: string | null;
   profileName: string | null;
   model: string | null;
+  effort: string | null;
+  modelRevision: string | null;
   harness: string;
   flow: string;
   flowVersion: string | null;
@@ -100,6 +102,7 @@ interface WorkItem {
   outcome: string | null;
   repairRound: number;
   model: string | null;
+  effort?: string | null;
   durationMs: number;
   tokensUncached: number | null;
   error: string | null;
@@ -302,6 +305,15 @@ function fmtDur(sec: number | null | undefined): string {
 
 function shortLabel(c: CatalogCell): string {
   return c.profileName || c.model || c.harness;
+}
+
+function formatExactModel(c: CatalogCell): string {
+  const parts: string[] = [];
+  const short = shortLabel(c);
+  if (c.model && c.model !== short) parts.push(c.model);
+  if (c.modelRevision) parts.push(`rev ${c.modelRevision}`);
+  if (c.effort) parts.push(`effort: ${c.effort}`);
+  return parts.join(" · ");
 }
 
 function flowLabel(c: CatalogCell): string {
@@ -765,6 +777,7 @@ function renderResults(): HTMLElement {
           el("span", { className: "pill info", text: c.harness }),
           c.tier ? el("span", { className: "pill", text: c.tier }) : null,
         ),
+        formatExactModel(c) ? el("div", { className: "muted mono", text: formatExactModel(c) }) : null,
         el("div", { className: "muted mono", text: `${flowLabel(c)} · ${c.caseId} · ${c.judgingScheme}` }),
       ),
       el(
@@ -901,6 +914,14 @@ function renderDetail(): HTMLElement {
       ),
       el("div", { className: "row" }, cmpToggle, openFullBtn),
     ),
+    el(
+      "div",
+      { className: "row", style: "gap: 4px; flex-wrap: wrap;" },
+      el("span", { className: "mono", style: "font-size: 11px;", text: `model: ${s.model ?? "(default)"}` }),
+      s.modelRevision ? el("span", { className: "pill info", text: `rev ${s.modelRevision}` }) : null,
+      s.effort ? el("span", { className: "pill", text: `effort: ${s.effort}` }) : null,
+      s.profileName ? el("span", { className: "muted mono", text: `profile: ${s.profileName}` }) : null,
+    ),
     el("div", { className: "muted mono", text: `${s.caseId} · ${flowLabel(s)}${s.flowCommit ? ` (${s.flowCommit})` : ""} · ${s.judgingScheme}${s.auditor ? ` · auditor: ${s.auditor}` : ""}` }),
     el("div", { className: "muted mono", text: `eval: ${s.evalId} · cell: ${s.cellId}${s.createdAt ? ` · ${s.createdAt.slice(0, 16).replace("T", " ")} UTC` : ""}` }),
   );
@@ -937,6 +958,29 @@ function renderDetail(): HTMLElement {
         el("div", { className: "kpi-box" }, el("div", { className: "kpi-label", text: "Duration" }), el("div", { className: "kpi-val", text: fmtDur(s.durationSec) }), el("div", { className: "kpi-sub", text: `${s.totalWorks ?? 0}w · ${s.repairRounds ?? 0}r` })),
       ),
     );
+
+    const stageModels = d.stages.filter((st) => st.models && st.models.length > 0);
+    if (stageModels.length > 0) {
+      nodes.push(
+        el(
+          "div",
+          { className: "card" },
+          el("div", { className: "card-head" }, el("span", { text: "Models by Stage" })),
+          el(
+            "div",
+            { style: "display: flex; flex-direction: column; gap: 3px;" },
+            ...stageModels.map((st) =>
+              el(
+                "div",
+                { className: "row", style: "justify-content: space-between; gap: 6px;" },
+                el("span", { className: "mono", style: "font-weight: 600;", text: st.stageId }),
+                el("span", { className: "muted mono", text: (st.models ?? []).join(", ") }),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
 
     if ((s.judges ?? []).length > 0) {
       nodes.push(
@@ -1021,7 +1065,14 @@ function renderDetail(): HTMLElement {
       const tr = el(
         "tr",
         { className: "clickable" },
-        el("td", { className: "mono", style: "font-weight: 600;", text: `${exp ? "▾" : "▸"} ${st.stageId}${st.visits > 1 ? ` ×${st.visits}` : ""}` }),
+        el(
+          "td",
+          {},
+          el("div", { className: "mono", style: "font-weight: 600;", text: `${exp ? "▾" : "▸"} ${st.stageId}${st.visits > 1 ? ` ×${st.visits}` : ""}` }),
+          st.models && st.models.length > 0
+            ? el("div", { className: "muted mono", style: "font-size: 10px;", text: st.models.join(", ") })
+            : null,
+        ),
         el("td", { className: "num", text: fmtDur(st.durationMs / 1000) }),
         el("td", { className: "num", text: `${fmtTok(st.tokensUncached)} / ${fmtTok(st.tokensTotal)}${st.cacheHitPct != null ? ` (${st.cacheHitPct.toFixed(0)}%)` : ""}` }),
         el("td", { className: "num", text: `${st.worksDone ?? st.workCount}/${st.workCount}${st.repairRounds > 0 ? ` · ${st.repairRounds}r` : ""}` }),
@@ -1054,7 +1105,7 @@ function renderDetail(): HTMLElement {
                         el("span", { className: "mono", text: `#${w.seq} ${w.slug}` }),
                         el("span", { className: `pill ${w.status === "done" ? "ok" : w.status === "failed" ? "bad" : "warn"}`, text: w.outcome || w.status }),
                       ),
-                      el("div", { className: "muted num", text: `${fmtDur(w.durationMs / 1000)} · unc ${fmtTok(w.tokensUncached)}${w.repairRound > 0 ? ` · repair ${w.repairRound}` : ""}${w.model ? ` · ${w.model}` : ""}` }),
+                      el("div", { className: "muted num", text: `${fmtDur(w.durationMs / 1000)} · unc ${fmtTok(w.tokensUncached)}${w.repairRound > 0 ? ` · repair ${w.repairRound}` : ""}${w.model ? ` · ${w.model}` : ""}${w.effort ? ` @${w.effort}` : ""}` }),
                       w.error ? el("div", { className: "ev-text", style: "color: var(--text-danger);", text: w.error }) : null,
                     ),
                   )),
@@ -1223,7 +1274,13 @@ function renderCompare(): HTMLElement {
         return el(
           "tr",
           {},
-          el("td", {}, el("div", { className: "row", style: "gap: 3px;" }, el("span", { style: "font-weight: 600;", text: shortLabel(c.summary) }), el("span", { className: "pill info", text: c.summary.harness })), el("div", { className: "muted mono", text: flowLabel(c.summary) })),
+          el(
+            "td",
+            {},
+            el("div", { className: "row", style: "gap: 3px;" }, el("span", { style: "font-weight: 600;", text: shortLabel(c.summary) }), el("span", { className: "pill info", text: c.summary.harness })),
+            formatExactModel(c.summary) ? el("div", { className: "muted mono", text: formatExactModel(c.summary) }) : null,
+            el("div", { className: "muted mono", text: flowLabel(c.summary) }),
+          ),
           el(
             "td",
             { className: "num" },
@@ -1254,7 +1311,14 @@ function renderCompare(): HTMLElement {
           ...comp.cells.map((c) => {
             const st = c.stages.find((s) => s.stageId === stId);
             if (!st) return el("td", { className: "muted", text: "—" });
-            return el("td", { className: "num", text: `${Math.round(st.durationMs / 1000)}s · ${fmtTok(st.tokensUncached)}` });
+            return el(
+              "td",
+              { className: "num" },
+              el("div", { text: `${Math.round(st.durationMs / 1000)}s · ${fmtTok(st.tokensUncached)}` }),
+              st.models && st.models.length > 0
+                ? el("div", { className: "muted mono", style: "font-size: 10px;", text: st.models.join(", ") })
+                : null,
+            );
           }),
         ),
       ),

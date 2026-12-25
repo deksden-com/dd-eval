@@ -36,7 +36,7 @@ import {
   type StageProfileRow,
 } from "./types.js";
 
-export const ANALYTICS_SCHEMA_VERSION = 2;
+export const ANALYTICS_SCHEMA_VERSION = 3;
 const ARCHIVE_RE = /\.(tar\.zst|tzst|tar\.gz|tgz)$/i;
 const SKIP_SCAN_DIRS = new Set(["archives", "node_modules", "repo", "worktrees", ".git"]);
 
@@ -91,6 +91,8 @@ interface EvalStateLight {
     label: string;
     harness: string;
     model: string | null;
+    effort: string | null;
+    modelRevision: string | null;
     profileName: string | null;
     flow: string;
     flowVersion: string | null;
@@ -220,6 +222,8 @@ function initSchema(db: DatabaseSync, resultsDir: string): void {
       label TEXT NOT NULL,
       harness TEXT NOT NULL,
       model TEXT,
+      effort TEXT,
+      model_revision TEXT,
       profile_name TEXT,
       model_group TEXT NOT NULL,
       flow TEXT NOT NULL,
@@ -511,6 +515,8 @@ function parseEvalStateFile(filePath: string, overrideDirPath?: string): EvalSta
         label: a.cell.label || a.cell.id,
         harness: a.cell.harness,
         model: a.cell.model ?? null,
+        effort: a.cell.effort ?? null,
+        modelRevision: a.cell.modelRevision ?? null,
         profileName: a.cell.profileName ?? null,
         flow: a.cell.flow ?? "sdlc-free",
         flowVersion: a.flowVersion ?? null,
@@ -880,9 +886,18 @@ function rebuildProjectionTablesInTx(db: DatabaseSync, syncedAt: string): string
   }
 
   const evalDirByEvalId = new Map<string, string>();
+  const evalStateMetaByEvalCell = new Map<string, { effort: string | null; modelRevision: string | null }>();
   for (const es of evalStates) {
     if (es.dirPath && !evalDirByEvalId.has(es.evalId)) {
       evalDirByEvalId.set(es.evalId, es.dirPath);
+    }
+    for (const art of es.artifacts) {
+      const k = `${es.evalId}::${art.cellId}`;
+      const prev = evalStateMetaByEvalCell.get(k);
+      evalStateMetaByEvalCell.set(k, {
+        effort: pickPreferredString([prev?.effort, art.effort]),
+        modelRevision: pickPreferredString([prev?.modelRevision, art.modelRevision]),
+      });
     }
   }
 
@@ -897,7 +912,7 @@ function rebuildProjectionTablesInTx(db: DatabaseSync, syncedAt: string): string
 
   const insertCell = db.prepare(`
     INSERT INTO cells (
-      cell_key, eval_id, cell_id, case_id, tier, complexity, label, harness, model, profile_name,
+      cell_key, eval_id, cell_id, case_id, tier, complexity, label, harness, model, effort, model_revision, profile_name,
       model_group, flow, flow_version, flow_label, flow_commit, flow_hash, judging_scheme,
       assessment_version, assessment_hash, risk_catalog_version, risk_catalog_hash, auditor,
       created_at, judge_count, mean_combined, mean_outcome, mean_flow, min_combined, max_combined,
@@ -908,7 +923,7 @@ function rebuildProjectionTablesInTx(db: DatabaseSync, syncedAt: string): string
       risk_critical_triggered, risk_material_triggered, risk_strong_triggered, archive_path,
       eval_dir_path, judges_json, risk_audit_paths_json, report_refs_json
     ) VALUES (
-      ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+      ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
       ?, ?, ?, ?, ?, ?, ?,
       ?, ?, ?, ?, ?,
       ?, ?, ?, ?, ?, ?, ?,
@@ -1091,6 +1106,11 @@ function rebuildProjectionTablesInTx(db: DatabaseSync, syncedAt: string): string
     const flowLabel = flowVersion ? `${latest.flow}@${flowVersion}` : latest.flow;
     const latestCreated = rowsForCell.map((r) => r.createdAt || "").sort().at(-1) ?? latest.createdAt;
     const rs = bestAudit?.ref.summary ?? null;
+    const esMeta = evalStateMetaByEvalCell.get(`${latest.evalId}::${latest.cellId}`);
+    const cellEffort = pickPreferredString([...rowsForCell].reverse().map((r) => r.effort).concat(esMeta?.effort ?? null));
+    const cellModelRevision = pickPreferredString(
+      [...rowsForCell].reverse().map((r) => r.modelRevision).concat(esMeta?.modelRevision ?? null),
+    );
 
     insertCell.run(
       key,
@@ -1102,6 +1122,8 @@ function rebuildProjectionTablesInTx(db: DatabaseSync, syncedAt: string): string
       latest.label,
       latest.harness,
       latest.model ?? null,
+      cellEffort,
+      cellModelRevision,
       latest.profileName ?? null,
       modelGroup,
       latest.flow,
@@ -1187,6 +1209,8 @@ function rebuildProjectionTablesInTx(db: DatabaseSync, syncedAt: string): string
         art.label,
         art.harness,
         art.model,
+        pickPreferredString([art.effort]),
+        pickPreferredString([art.modelRevision]),
         art.profileName,
         modelGroup,
         art.flow,
@@ -1515,6 +1539,8 @@ interface RawCellDbRow {
   label: string;
   harness: string;
   model: string | null;
+  effort: string | null;
+  model_revision: string | null;
   profile_name: string | null;
   flow: string;
   flow_version: string | null;
@@ -1619,6 +1645,8 @@ export function readProjectionCatalog(
         label: r.label,
         harness: r.harness,
         model: r.model,
+        effort: r.effort,
+        modelRevision: r.model_revision,
         profileName: r.profile_name,
         flow: r.flow,
         flowVersion: r.flow_version,

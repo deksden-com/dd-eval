@@ -297,11 +297,13 @@
   "opencode-deepseek-v41-flash": {
     "harness": "opencode",
     "model": "opencode/deepseek-v4.1-flash-free",
+    "modelRevision": "1214",
     "runtimeEnvMode": "inherit"
   },
   "opencode-deepseek-v41-flash-high": {
     "harness": "opencode",
     "model": "opencode/deepseek-v4.1-flash-free",
+    "modelRevision": "1214",
     "effort": "high",
     "runtimeEnvMode": "inherit"
   }

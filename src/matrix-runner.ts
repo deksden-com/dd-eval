@@ -3,7 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { createDefaultAdapters, type EffortLevel, type HarnessAdapter, type HarnessProfile } from "@deksden-com/dd-harness";
+import { createDefaultAdapters, type EffortLevel, type HarnessAdapter } from "@deksden-com/dd-harness";
 import { createWorktree, FlowEngine, LocalCoordinator, removeWorktree, type RunRecord } from "@deksden-com/dd-flow-cli";
 import {
   archiveEvalDirAsync,
@@ -61,6 +61,7 @@ import type {
   CheckDef,
   CheckResult,
   EvalCase,
+  EvalHarnessProfile,
   ExecutionSummaryReport,
   JudgeMode,
   MatrixCellSpec,
@@ -122,7 +123,7 @@ export interface RunMatrixOptions {
   onAdditionalJudgeResult?: (item: BatchRejudgeItemResult) => void;
   onEvent?: (event: EvalEvent) => void;
   effort?: EffortLevel;
-  profiles?: Record<string, HarnessProfile>;
+  profiles?: Record<string, EvalHarnessProfile>;
   adapters?: Record<string, HarnessAdapter>;
   concurrency?: number;
   judgeConcurrency?: number;
@@ -145,7 +146,7 @@ export interface RunMatrixOptions {
 
 export interface ResumeMatrixOptions {
   evalDir: string;
-  profiles?: Record<string, HarnessProfile>;
+  profiles?: Record<string, EvalHarnessProfile>;
   adapters?: Record<string, HarnessAdapter>;
   judgeHarness?: string;
   judgeModel?: string;
@@ -501,7 +502,7 @@ async function runSubjectCell(
   cell: MatrixCellSpec,
   opts: RunMatrixOptions,
   adapters: Record<string, HarnessAdapter>,
-  profile?: HarnessProfile,
+  profile?: EvalHarnessProfile,
 ): Promise<CellEvalArtifact> {
   const cellRoot = path.join(opts.outDir, "cells", cell.id);
   const runHomeDir = path.join(cellRoot, "flow-home");
@@ -632,7 +633,7 @@ async function resumeSubjectCell(
   cell: MatrixCellSpec,
   opts: RunMatrixOptions,
   adapters: Record<string, HarnessAdapter>,
-  profile?: HarnessProfile,
+  profile?: EvalHarnessProfile,
   prior?: CellEvalArtifact,
 ): Promise<CellEvalArtifact> {
   const cellRoot = path.join(opts.outDir, "cells", cell.id);
@@ -1189,18 +1190,30 @@ export async function runMatrixEval(opts: RunMatrixOptions): Promise<MatrixEvalR
   }
 
   const resolvedCells = opts.cells.map((cell) => {
-    if (!cell.profileName) return { cell, profile: undefined };
+    if (!cell.profileName) {
+      const cleanRev = cell.modelRevision?.trim() || undefined;
+      return {
+        cell: {
+          ...cell,
+          effort: cell.effort ?? opts.effort,
+          ...(cleanRev ? { modelRevision: cleanRev } : {}),
+        },
+        profile: undefined,
+      };
+    }
     const profile = opts.profiles?.[cell.profileName];
     if (!profile) {
       const avail = opts.profiles && Object.keys(opts.profiles).length > 0 ? Object.keys(opts.profiles).join(", ") : "(none loaded)";
       throw new Error(`Harness profile "${cell.profileName}" for matrix cell "${cell.label}" not found (available: ${avail})`);
     }
+    const modelRevision = cell.modelRevision?.trim() || profile.modelRevision?.trim() || undefined;
     return {
       cell: {
         ...cell,
         harness: profile.harness,
         model: profile.model,
-        effort: profile.effort ?? opts.effort,
+        effort: cell.effort ?? profile.effort ?? opts.effort,
+        ...(modelRevision ? { modelRevision } : {}),
       },
       profile,
     };
@@ -1574,6 +1587,9 @@ export async function runMatrixEval(opts: RunMatrixOptions): Promise<MatrixEvalR
           label: a.cell.label,
           harness: a.cell.harness,
           model: a.cell.model ?? null,
+          effort: a.cell.effort ?? null,
+          modelRevision: a.cell.modelRevision ?? null,
+          profileName: a.cell.profileName ?? null,
           flow: a.cell.flow ?? opts.evalCase.flow,
           flowVersion: a.flowVersion ?? null,
           flowCommit: a.flowCommit ?? null,
@@ -1762,6 +1778,7 @@ export async function resumeMatrixEval(opts: ResumeMatrixOptions): Promise<{
   if (cells.length === 0) {
     throw new Error(`Cannot resume ${evalDir}: no expectedCells or artifacts recorded in eval-state.json`);
   }
+  const resumeCells = opts.effort ? cells.map((c) => ({ ...c, effort: opts.effort })) : cells;
 
   const savedCfg = saved.runConfig;
   let judgeHarness = opts.judgeHarness;
@@ -1825,7 +1842,7 @@ export async function resumeMatrixEval(opts: ResumeMatrixOptions): Promise<{
 
   const report = await runMatrixEval({
     evalCase,
-    cells,
+    cells: resumeCells,
     outDir: evalDir,
     evalId: saved.evalId,
     runConfig: nextRunConfig,

@@ -24,6 +24,8 @@ export interface BenchmarkEntry {
   label: string;
   harness: string;
   model: string | null;
+  effort?: string | null;
+  modelRevision?: string | null;
   profileName: string | null;
   flow: string;
   flowVersion?: string | null;
@@ -369,6 +371,8 @@ export function buildBenchmarkEntries(
       label: c.cell.label,
       harness: c.cell.harness,
       model: c.cell.model ?? null,
+      effort: c.cell.effort ?? null,
+      modelRevision: c.cell.modelRevision ?? null,
       profileName: c.cell.profileName ?? null,
       flow: c.cell.flow ?? evalCase?.flow ?? report.caseFlow ?? "sdlc-free",
       flowVersion: c.flowVersion ?? null,

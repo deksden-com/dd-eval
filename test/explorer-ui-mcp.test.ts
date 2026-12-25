@@ -19,6 +19,7 @@ import {
   syncAnalyticsProjection,
 } from "../src/explorer/index.js";
 import { inspectEvalStatus } from "../src/job.js";
+import { loadEvalProfiles } from "../src/profiles.js";
 import { runDdEvalSetup } from "../src/setup.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -640,7 +641,7 @@ describe("dd-eval Explorer engine, archive cache, SQLite stages", () => {
     rawDb.close();
     const rebuilt = syncAnalyticsProjection({ resultsDir: fx.resultsDir, dbPath });
     expect(rebuilt.rebuilt).toBe(true);
-    expect(rebuilt.schemaVersion).toBe(2);
+    expect(rebuilt.schemaVersion).toBe(3);
   });
 
   it("rejects symlink entries in tar archives and prevents cross-scheme audit leakage onto direct cells", async () => {
@@ -1025,6 +1026,391 @@ describe("dd-eval setup & stdio MCP server", () => {
         arguments: { cellKey: fx.keyA, relPath: "flow-home/coordinator.sqlite" },
       })) as { result: { isError?: boolean } };
       expect(badExtCall.result.isError).toBe(true);
+    } finally {
+      child.stdin.end();
+      await new Promise<void>((resolve) => {
+        child.once("exit", () => resolve());
+        setTimeout(() => {
+          child.kill("SIGTERM");
+          resolve();
+        }, 2000);
+      });
+    }
+  }, 20_000);
+
+  it("loadEvalProfiles overlays modelRevision, rejects invalid values, and clears stale overrides", () => {
+    const homeDir = makeTmpDir("dd-eval-prof-home-");
+    const projectDir = makeTmpDir("dd-eval-prof-proj-");
+    const extraDir = makeTmpDir("dd-eval-prof-extra-");
+
+    fs.writeFileSync(
+      path.join(homeDir, "profiles.json"),
+      JSON.stringify({
+        ds: { harness: "opencode", model: "opencode/deepseek-v4.1-flash-free", effort: "high", modelRevision: " 1017 " },
+        stale: { harness: "opencode", model: "opencode/deepseek-v4.1-flash-free", modelRevision: "1017" },
+      }),
+      "utf8",
+    );
+    fs.mkdirSync(path.join(projectDir, ".dd-flow"), { recursive: true });
+    fs.writeFileSync(
+      path.join(projectDir, ".dd-flow", "profiles.json"),
+      JSON.stringify({
+        ds: { harness: "opencode", model: "opencode/deepseek-v4.1-flash-free", effort: "high", modelRevision: "1214" },
+        stale: { harness: "opencode", model: "opencode/deepseek-v4.1-flash-free" },
+      }),
+      "utf8",
+    );
+
+    const loaded = loadEvalProfiles(homeDir, projectDir);
+    expect(loaded.ds?.modelRevision).toBe("1214");
+    expect(loaded.ds?.effort).toBe("high");
+    expect(loaded.stale?.modelRevision).toBeUndefined();
+
+    // Invalid empty / non-string modelRevision throws clearly
+    const badEmpty = path.join(extraDir, "bad-empty.json");
+    fs.writeFileSync(badEmpty, JSON.stringify({ x: { harness: "opencode", modelRevision: "   " } }), "utf8");
+    expect(() => loadEvalProfiles(homeDir, projectDir, [badEmpty])).toThrow(/modelRevision.*x/);
+
+    const badNum = path.join(extraDir, "bad-num.json");
+    fs.writeFileSync(badNum, JSON.stringify({ x: { harness: "opencode", modelRevision: 1214 } }), "utf8");
+    expect(() => loadEvalProfiles(homeDir, projectDir, [badNum])).toThrow(/modelRevision.*x/);
+
+    const badNull = path.join(extraDir, "bad-null.json");
+    fs.writeFileSync(badNull, JSON.stringify({ x: { harness: "opencode", modelRevision: null } }), "utf8");
+    expect(() => loadEvalProfiles(homeDir, projectDir, [badNull])).toThrow(/modelRevision.*x/);
+
+    // 3rd-tier extra file overrides project file
+    const overrideFile = path.join(extraDir, "override.json");
+    fs.writeFileSync(overrideFile, JSON.stringify({ ds: { harness: "opencode", model: "opencode/deepseek-v4.1-flash-free", modelRevision: "1220" } }), "utf8");
+    expect(loadEvalProfiles(homeDir, projectDir, [overrideFile]).ds?.modelRevision).toBe("1220");
+
+    // Real bundled profiles file parses cleanly with DeepSeek modelRevision
+    const bundled = loadEvalProfiles(makeTmpDir("dd-eval-empty-home-"), undefined, [path.join(repoRoot, "profiles", "hybrid-benchmarks.json")]);
+    expect(bundled["opencode-deepseek-v41-flash-high"]?.modelRevision).toBe("1214");
+    expect(bundled["opencode-deepseek-v41-flash"]?.modelRevision).toBe("1214");
+  });
+
+  it("readCellStageBreakdown joins sessions via works.session_id and work.agent_turn events", () => {
+    const dbPath = path.join(makeTmpDir("dd-eval-ses-db-"), "coordinator.sqlite");
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec(`
+        CREATE TABLE runs (
+          run_id TEXT PRIMARY KEY,
+          status TEXT NOT NULL,
+          current_stage_id TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        CREATE TABLE sessions (
+          id TEXT PRIMARY KEY,
+          run_id TEXT,
+          harness TEXT,
+          model TEXT,
+          effort TEXT
+        );
+        CREATE TABLE works (
+          run_id TEXT NOT NULL,
+          work_id TEXT NOT NULL,
+          seq INTEGER NOT NULL,
+          slug TEXT NOT NULL,
+          stage_id TEXT NOT NULL,
+          stage_seq INTEGER NOT NULL,
+          parent_work_id TEXT,
+          status TEXT NOT NULL,
+          outcome TEXT,
+          repair_round INTEGER NOT NULL DEFAULT 0,
+          harness TEXT,
+          model TEXT,
+          session_id TEXT,
+          error TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        CREATE TABLE events (
+          run_id TEXT NOT NULL,
+          work_id TEXT,
+          type TEXT NOT NULL,
+          payload_json TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
+      `);
+      db.prepare("INSERT INTO runs VALUES (?, ?, ?, ?, ?)").run(
+        "run_ses",
+        "completed",
+        "code",
+        "2026-12-25T10:00:00.000Z",
+        "2026-12-25T10:05:00.000Z",
+      );
+      db.prepare("INSERT INTO sessions VALUES (?, ?, ?, ?, ?)").run(
+        "ses_prime",
+        "run_ses",
+        "agy",
+        "gemini-4-hydrogen-low",
+        "low",
+      );
+      db.prepare("INSERT INTO sessions VALUES (?, ?, ?, ?, ?)").run(
+        "ses_main",
+        "run_ses",
+        "agy",
+        "gemini-helium-xhigh",
+        "xhigh",
+      );
+      db.prepare("INSERT INTO sessions VALUES (?, ?, ?, ?, ?)").run(
+        "ses_opencode",
+        "run_ses",
+        "opencode",
+        "opencode/deepseek-v4.1-flash-free",
+        "high",
+      );
+      // w1 has works.session_id = ses_main and works.harness/model NULL, plus prime turn on ses_prime and an orphaned last turn
+      db.prepare("INSERT INTO works VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").run(
+        "run_ses", "w1", 1, "code-a", "code", 1, null, "done", "ok", 0,
+        null, null, "ses_main", null, "2026-12-25T10:00:00.000Z", "2026-12-25T10:01:00.000Z",
+      );
+      // w2 has works.session_id = NULL, works.harness = 'codex' (to verify turnSession harness wins over workRow.harness) + orphaned last turn
+      db.prepare("INSERT INTO works VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").run(
+        "run_ses", "w2", 2, "plan-a", "plan", 0, null, "done", "ok", 0,
+        "codex", null, null, null, "2026-12-25T10:00:00.000Z", "2026-12-25T10:00:30.000Z",
+      );
+      db.prepare("INSERT INTO events VALUES (?, ?, ?, ?, ?)").run(
+        "run_ses", "w1", "work.agent_turn",
+        JSON.stringify({ sessionId: "ses_prime", usage: { inputTokens: 100, outputTokens: 20, totalTokens: 120, costUsd: null, completeness: "complete" } }),
+        "2026-12-25T10:00:10.000Z",
+      );
+      db.prepare("INSERT INTO events VALUES (?, ?, ?, ?, ?)").run(
+        "run_ses", "w1", "work.agent_turn",
+        JSON.stringify({ sessionId: "ses_main", usage: { inputTokens: 200, outputTokens: 50, totalTokens: 250, costUsd: null, completeness: "complete" } }),
+        "2026-12-25T10:00:40.000Z",
+      );
+      db.prepare("INSERT INTO events VALUES (?, ?, ?, ?, ?)").run(
+        "run_ses", "w2", "work.agent_turn",
+        JSON.stringify({ sessionId: "ses_opencode", usage: { inputTokens: 500, cacheReadTokens: 200, outputTokens: 100, totalTokens: 800, costUsd: 0, completeness: "complete" } }),
+        "2026-12-25T10:00:15.000Z",
+      );
+      // Orphaned trailing turn ID should NOT block fallback to ses_opencode
+      db.prepare("INSERT INTO events VALUES (?, ?, ?, ?, ?)").run(
+        "run_ses", "w2", "work.agent_turn",
+        JSON.stringify({ sessionId: "ses_missing", usage: { inputTokens: 0, cacheReadTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0, completeness: "complete" } }),
+        "2026-12-25T10:00:25.000Z",
+      );
+    } finally {
+      db.close();
+    }
+
+    const res = readCellStageBreakdown(dbPath);
+    const plan = res.stages.find((s) => s.stageId === "plan")!;
+    expect(plan.harnesses).toEqual(["codex", "opencode"]);
+    expect(plan.models).toEqual(["opencode/deepseek-v4.1-flash-free"]);
+    expect(plan.works[0]?.model).toBe("opencode/deepseek-v4.1-flash-free");
+    expect(plan.works[0]?.effort).toBe("high");
+    // opencode turn must be normalized via ses_opencode (input 500 + cacheRead 200 = 700, uncached 500), NOT skipped by works.harness='codex'
+    expect(plan.works[0]?.tokensInput).toBe(700);
+    expect(plan.works[0]?.tokensUncached).toBe(500);
+
+    const code = res.stages.find((s) => s.stageId === "code")!;
+    expect(code.harnesses).toEqual(["agy"]);
+    expect(code.models).toEqual(["gemini-4-hydrogen-low", "gemini-helium-xhigh"]);
+    expect(code.works[0]?.model).toBe("gemini-helium-xhigh");
+    expect(code.works[0]?.effort).toBe("xhigh");
+  });
+
+  it("indexes effort/modelRevision (with eval-state fallback) and exposes them in MCP search & cell detail", async () => {
+    const root = makeTmpDir("dd-eval-rev-mcp-");
+    const resultsDir = path.join(root, "results");
+    const casesDir = path.join(root, "cases");
+    const cacheDir = path.join(root, "cache");
+    const dbPath = path.join(cacheDir, "analytics.sqlite");
+    fs.mkdirSync(resultsDir, { recursive: true });
+    fs.mkdirSync(casesDir, { recursive: true });
+
+    const evalDir = path.join(resultsDir, "eval_rev_run");
+    const dbFile = path.join(evalDir, "cells", "cell_ds", "flow-home", "coordinator.sqlite");
+    fs.mkdirSync(path.dirname(dbFile), { recursive: true });
+    const cdb = new DatabaseSync(dbFile);
+    try {
+      cdb.exec(`
+        CREATE TABLE runs (run_id TEXT PRIMARY KEY, status TEXT, current_stage_id TEXT, created_at TEXT, updated_at TEXT);
+        CREATE TABLE sessions (id TEXT PRIMARY KEY, run_id TEXT, harness TEXT, model TEXT);
+        CREATE TABLE works (run_id TEXT, work_id TEXT, seq INTEGER, slug TEXT, stage_id TEXT, stage_seq INTEGER, parent_work_id TEXT, status TEXT, outcome TEXT, repair_round INTEGER, harness TEXT, model TEXT, session_id TEXT, error TEXT, created_at TEXT, updated_at TEXT);
+      `);
+      cdb.prepare("INSERT INTO runs VALUES ('r1', 'completed', 'plan', '2026-12-25T10:00:00Z', '2026-12-25T10:01:00Z')").run();
+      cdb.prepare("INSERT INTO sessions VALUES ('ses1', 'r1', 'opencode', 'opencode/deepseek-v4.1-flash-free')").run();
+      cdb.prepare("INSERT INTO works VALUES ('r1', 'w1', 1, 'plan-main', 'plan', 1, NULL, 'done', 'ok', 0, NULL, NULL, 'ses1', NULL, '2026-12-25T10:00:00Z', '2026-12-25T10:01:00Z')").run();
+    } finally {
+      cdb.close();
+    }
+
+    fs.writeFileSync(
+      path.join(evalDir, "eval-state.json"),
+      JSON.stringify({
+        evalId: "eval_rev",
+        caseId: "demo-case",
+        createdAt: "2026-12-25T10:00:00.000Z",
+        artifacts: [
+          {
+            cell: {
+              id: "cell_ds",
+              label: "profile:opencode-deepseek-v41-flash-high@sdlc-free",
+              harness: "opencode",
+              model: "opencode/deepseek-v4.1-flash-free",
+              effort: "high",
+              modelRevision: "1214",
+              profileName: "opencode-deepseek-v41-flash-high",
+              flow: "sdlc-free",
+            },
+            checks: [],
+            flowMetrics: { runId: "r1", runStatus: "completed", stagesVisited: ["plan"], totalWorks: 1, repairRounds: 0, hitlTurns: 0, durationMs: 60000, usage: null },
+          },
+          {
+            cell: {
+              id: "cell_ds_unjudged",
+              label: "profile:opencode-deepseek-v41-flash-high@sdlc-balanced",
+              harness: "opencode",
+              model: "opencode/deepseek-v4.1-flash-free",
+              effort: " high ",
+              modelRevision: " 1214 ",
+              profileName: "opencode-deepseek-v41-flash-high",
+              flow: "sdlc-balanced",
+            },
+            checks: [],
+            flowMetrics: { runId: "r2", runStatus: "failed", stagesVisited: ["plan"], totalWorks: 1, repairRounds: 0, hitlTurns: 0, durationMs: 10000, usage: null },
+          },
+        ],
+      }),
+      "utf8",
+    );
+
+    // benchmarks.jsonl intentionally omits both effort and modelRevision to verify eval-state.json fallback
+    fs.writeFileSync(
+      path.join(resultsDir, "benchmarks.jsonl"),
+      JSON.stringify({
+        evalId: "eval_rev",
+        createdAt: "2026-12-25T10:02:00.000Z",
+        caseId: "demo-case",
+        tier: "L3",
+        complexity: 3,
+        cellId: "cell_ds",
+        label: "profile:opencode-deepseek-v41-flash-high@sdlc-free",
+        harness: "opencode",
+        model: "opencode/deepseek-v4.1-flash-free",
+        profileName: "opencode-deepseek-v41-flash-high",
+        flow: "sdlc-free",
+        flowVersion: "1.0",
+        judge: "claude",
+        judgingScheme: "direct",
+        combinedScore: 84.6,
+        outcomeScore: 83.7,
+        flowScore: 86.0,
+        allChecksPassed: true,
+        allEssentialPassed: true,
+        totalWorks: 1,
+        repairRounds: 0,
+        hitlTurns: 0,
+        durationSec: 60,
+        tokensTotal: null,
+        tokensInput: null,
+        tokensCached: null,
+        tokensUncached: null,
+        tokensOutput: null,
+        archivePath: null,
+      }) + "\n",
+      "utf8",
+    );
+
+    const synced = syncAnalyticsProjection({ resultsDir, dbPath });
+    expect(synced.schemaVersion).toBe(3);
+    const cat = readProjectionCatalog(dbPath);
+    expect(cat.response.cells).toHaveLength(2);
+    const cell = cat.response.cells.find((c) => c.cellId === "cell_ds")!;
+    expect(cell.model).toBe("opencode/deepseek-v4.1-flash-free");
+    expect(cell.effort).toBe("high");
+    expect(cell.modelRevision).toBe("1214");
+    const unjudged = cat.response.cells.find((c) => c.cellId === "cell_ds_unjudged")!;
+    expect(unjudged.effort).toBe("high");
+    expect(unjudged.modelRevision).toBe("1214");
+
+    const cliPath = path.join(repoRoot, "dist", "cli.js");
+    const child = spawn(process.execPath, [cliPath, "mcp-server"], {
+      env: {
+        ...process.env,
+        DD_EVAL_RESULTS_DIR: resultsDir,
+        DD_EVAL_CASES_DIR: casesDir,
+        DD_EVAL_CACHE_DIR: cacheDir,
+        DD_EVAL_ANALYTICS_DB: dbPath,
+      },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const pending = new Map<number, (msg: unknown) => void>();
+    let buf = "";
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => {
+      buf += chunk;
+      let idx = buf.indexOf("\n");
+      while (idx !== -1) {
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        if (line) {
+          const parsed = JSON.parse(line) as { id?: number };
+          if (typeof parsed.id === "number" && pending.has(parsed.id)) {
+            const cb = pending.get(parsed.id)!;
+            pending.delete(parsed.id);
+            cb(parsed);
+          }
+        }
+        idx = buf.indexOf("\n");
+      }
+    });
+    const send = (id: number, method: string, params?: Record<string, unknown>) =>
+      new Promise<unknown>((resolve) => {
+        pending.set(id, resolve);
+        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+      });
+
+    try {
+      await send(1, "initialize", {
+        protocolVersion: "2024-11-05",
+        capabilities: {},
+        clientInfo: { name: "test", version: "1.0" },
+      });
+      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
+
+      const listRes = (await send(2, "tools/call", {
+        name: "dd_eval_list_results",
+        arguments: { model: "1214", search: "high" },
+      })) as {
+        result: {
+          content: Array<{ type: string; text: string }>;
+          structuredContent: { catalog: { matchedCells: number; cells: Array<{ model: string; effort: string; modelRevision: string }> } };
+        };
+      };
+      expect(listRes.result.structuredContent.catalog.matchedCells).toBe(2);
+      expect(listRes.result.structuredContent.catalog.cells[0]?.model).toBe("opencode/deepseek-v4.1-flash-free");
+      expect(listRes.result.structuredContent.catalog.cells[0]?.effort).toBe("high");
+      expect(listRes.result.structuredContent.catalog.cells[0]?.modelRevision).toBe("1214");
+      expect(listRes.result.content[0]?.text).toContain("rev 1214");
+      expect(listRes.result.content[0]?.text).toContain("effort: high");
+
+      const detailRes = (await send(3, "tools/call", {
+        name: "dd_eval_ui_cell_detail",
+        arguments: { cellKey: cell.key },
+      })) as {
+        result: {
+          structuredContent: {
+            detail: {
+              summary: { model: string; effort: string; modelRevision: string };
+              stages: Array<{ stageId: string; models: string[]; harnesses: string[]; works: Array<{ model: string; effort: string | null }> }>;
+            };
+          };
+        };
+      };
+      const det = detailRes.result.structuredContent.detail;
+      expect(det.summary.model).toBe("opencode/deepseek-v4.1-flash-free");
+      expect(det.summary.effort).toBe("high");
+      expect(det.summary.modelRevision).toBe("1214");
+      expect(det.stages[0]?.models).toEqual(["opencode/deepseek-v4.1-flash-free"]);
+      expect(det.stages[0]?.harnesses).toEqual(["opencode"]);
+      expect(det.stages[0]?.works[0]?.model).toBe("opencode/deepseek-v4.1-flash-free");
     } finally {
       child.stdin.end();
       await new Promise<void>((resolve) => {

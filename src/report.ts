@@ -95,7 +95,15 @@ export function renderMarkdownReport(report: MatrixEvalReport): string {
     const flowMeta = [c.flowCommit ? `commit=${c.flowCommit}` : "", c.flowHash ? `hash=${c.flowHash}` : ""]
       .filter(Boolean)
       .join(", ");
+    const modelParts = [
+      `harness=\`${escapeCell(c.cell.harness)}\``,
+      `model=\`${escapeCell(c.cell.model ?? "(default)")}\``,
+      ...(c.cell.modelRevision ? [`rev=\`${escapeCell(c.cell.modelRevision)}\``] : []),
+      ...(c.cell.effort ? [`effort=\`${escapeCell(c.cell.effort)}\``] : []),
+      ...(c.cell.profileName ? [`profile=\`${escapeCell(c.cell.profileName)}\``] : []),
+    ];
     lines.push(
+      `- **Model:** ${modelParts.join(" | ")}`,
       `- **Flow:** \`${escapeCell(flowLabel)}\`${flowMeta ? ` (${escapeCell(flowMeta)})` : ""}`,
       `- **Stages Visited:** ${c.flowMetrics.stagesVisited.join(" -> ") || "(none)"}`,
       `- **Works:** ${c.flowMetrics.totalWorks} | **Repairs:** ${c.flowMetrics.repairRounds} | **HITL:** ${c.flowMetrics.hitlTurns}`,

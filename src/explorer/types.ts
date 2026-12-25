@@ -47,6 +47,8 @@ export interface CatalogCellSummary {
   label: string;
   harness: string;
   model: string | null;
+  effort: string | null;
+  modelRevision: string | null;
   profileName: string | null;
   flow: string;
   flowVersion: string | null;
