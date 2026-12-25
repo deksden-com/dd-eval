@@ -95,9 +95,10 @@ function lastSessionField(
 export function readCellStageBreakdown(dbPath: string): {
   runId: string | null;
   stages: StageBreakdown[];
+  resolvedModels: string[];
 } {
   if (!fs.existsSync(dbPath)) {
-    return { runId: null, stages: [] };
+    return { runId: null, stages: [], resolvedModels: [] };
   }
 
   let db: DatabaseSync | null = null;
@@ -107,7 +108,7 @@ export function readCellStageBreakdown(dbPath: string): {
       .prepare("SELECT run_id FROM runs ORDER BY created_at DESC LIMIT 1")
       .get() as { run_id?: string } | undefined;
     if (!run?.run_id) {
-      return { runId: null, stages: [] };
+      return { runId: null, stages: [], resolvedModels: [] };
     }
     const runId = String(run.run_id);
 
@@ -187,6 +188,13 @@ export function readCellStageBreakdown(dbPath: string): {
     const turnSessionIdsByWork = new Map<string, string[]>();
     const turnHarnessesByWork = new Map<string, string[]>();
     const turnModelsByWork = new Map<string, string[]>();
+    const turnResolvedModelsByWork = new Map<string, string[]>();
+    const resolvedModelByWorkSession = new Map<string, string>();
+    const turnEntriesByWork = new Map<
+      string,
+      Array<{ sessionId: string | null; resolvedModel: string | null; fallbackModel: string | null }>
+    >();
+    const runResolvedModels = new Set<string>();
 
     for (const ev of events) {
       if (!ev.work_id) continue;
@@ -218,6 +226,24 @@ export function readCellStageBreakdown(dbPath: string): {
         ms.push(turnModelRaw);
         turnModelsByWork.set(ev.work_id, ms);
       }
+      const turnResolvedModelRaw = nonEmptyStr(parsed?.resolvedModel);
+      if (turnResolvedModelRaw) {
+        runResolvedModels.add(turnResolvedModelRaw);
+        const rms = turnResolvedModelsByWork.get(ev.work_id) ?? [];
+        rms.push(turnResolvedModelRaw);
+        turnResolvedModelsByWork.set(ev.work_id, rms);
+        if (turnSessionId) {
+          resolvedModelByWorkSession.set(`${ev.work_id}::${turnSessionId}`, turnResolvedModelRaw);
+        }
+      }
+      const turnSessionModel = turnSessionId ? (sessionsById.get(turnSessionId)?.model ?? null) : null;
+      const entries = turnEntriesByWork.get(ev.work_id) ?? [];
+      entries.push({
+        sessionId: turnSessionId,
+        resolvedModel: turnResolvedModelRaw,
+        fallbackModel: turnSessionModel ?? turnModelRaw,
+      });
+      turnEntriesByWork.set(ev.work_id, entries);
 
       const rawUsage = parsed?.usage;
       const list = usagesByWork.get(ev.work_id) ?? [];
@@ -264,6 +290,19 @@ export function readCellStageBreakdown(dbPath: string): {
       const turnSids = turnSessionIdsByWork.get(w.work_id) ?? [];
       const turnHarnesses = turnHarnessesByWork.get(w.work_id) ?? [];
       const turnModels = turnModelsByWork.get(w.work_id) ?? [];
+      const turnResolvedModels = turnResolvedModelsByWork.get(w.work_id) ?? [];
+      const turnEntries = turnEntriesByWork.get(w.work_id) ?? [];
+      const workSessionResolved = workSesId ? (resolvedModelByWorkSession.get(`${w.work_id}::${workSesId}`) ?? null) : null;
+      let lastTurnSesResolved: string | null = null;
+      if (!workSesId) {
+        for (let i = turnSids.length - 1; i >= 0; i -= 1) {
+          const rm = resolvedModelByWorkSession.get(`${w.work_id}::${turnSids[i]!}`);
+          if (rm) {
+            lastTurnSesResolved = rm;
+            break;
+          }
+        }
+      }
 
       const workHarness =
         nonEmptyStr(w.harness) ??
@@ -272,6 +311,9 @@ export function readCellStageBreakdown(dbPath: string): {
         lastOf(turnHarnesses) ??
         null;
       const workModel =
+        workSessionResolved ??
+        lastTurnSesResolved ??
+        (!workSesId ? lastOf(turnResolvedModels) : null) ??
         nonEmptyStr(w.model) ??
         workSession?.model ??
         lastSessionField(turnSids, sessionsById, "model") ??
@@ -341,19 +383,30 @@ export function readCellStageBreakdown(dbPath: string): {
         bucket.usages.push(...workUsages);
       }
       if (workHarness) bucket.harnesses.add(workHarness);
-      if (workModel) bucket.models.add(workModel);
       if (workSesId) {
         const ses = sessionsById.get(workSesId);
         if (ses?.harness) bucket.harnesses.add(ses.harness);
-        if (ses?.model) bucket.models.add(ses.model);
       }
       for (const sid of turnSids) {
         const ses = sessionsById.get(sid);
         if (ses?.harness) bucket.harnesses.add(ses.harness);
-        if (ses?.model) bucket.models.add(ses.model);
       }
       for (const th of turnHarnesses) bucket.harnesses.add(th);
-      for (const tm of turnModels) bucket.models.add(tm);
+      if (turnEntries.length > 0) {
+        for (const entry of turnEntries) {
+          const sesResolved = entry.sessionId
+            ? (resolvedModelByWorkSession.get(`${w.work_id}::${entry.sessionId}`) ?? null)
+            : null;
+          const m = entry.resolvedModel ?? sesResolved ?? entry.fallbackModel;
+          if (m) bucket.models.add(m);
+        }
+      } else {
+        if (workModel) bucket.models.add(workModel);
+        if (workSesId) {
+          const ses = sessionsById.get(workSesId);
+          if (ses?.model) bucket.models.add(ses.model);
+        }
+      }
       if (w.status === "done") bucket.worksDone += 1;
       else if (w.status === "failed") bucket.worksFailed += 1;
       bucket.repairRounds += Number(w.repair_round ?? 0);
@@ -390,7 +443,7 @@ export function readCellStageBreakdown(dbPath: string): {
       });
     }
 
-    return { runId, stages };
+    return { runId, stages, resolvedModels: Array.from(runResolvedModels).sort() };
   } finally {
     try {
       db?.close();

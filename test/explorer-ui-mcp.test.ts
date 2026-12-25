@@ -5,6 +5,8 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
+import { buildBenchmarkEntries } from "../src/archive.js";
+import { computeModelGroup } from "../src/explorer/analytics-db.js";
 import {
   buildExplorerIndex,
   createEvalExplorerService,
@@ -20,7 +22,9 @@ import {
 } from "../src/explorer/index.js";
 import { inspectEvalStatus } from "../src/job.js";
 import { loadEvalProfiles } from "../src/profiles.js";
+import { extractFlowMetrics } from "../src/scoring.js";
 import { runDdEvalSetup } from "../src/setup.js";
+import type { LocalCoordinator } from "@deksden-com/dd-flow-cli";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
@@ -641,7 +645,7 @@ describe("dd-eval Explorer engine, archive cache, SQLite stages", () => {
     rawDb.close();
     const rebuilt = syncAnalyticsProjection({ resultsDir: fx.resultsDir, dbPath });
     expect(rebuilt.rebuilt).toBe(true);
-    expect(rebuilt.schemaVersion).toBe(3);
+    expect(rebuilt.schemaVersion).toBe(4);
   });
 
   it("rejects symlink entries in tar archives and prevents cross-scheme audit leakage onto direct cells", async () => {
@@ -1319,7 +1323,7 @@ describe("dd-eval setup & stdio MCP server", () => {
     );
 
     const synced = syncAnalyticsProjection({ resultsDir, dbPath });
-    expect(synced.schemaVersion).toBe(3);
+    expect(synced.schemaVersion).toBe(4);
     const cat = readProjectionCatalog(dbPath);
     expect(cat.response.cells).toHaveLength(2);
     const cell = cat.response.cells.find((c) => c.cellId === "cell_ds")!;
@@ -1422,4 +1426,262 @@ describe("dd-eval setup & stdio MCP server", () => {
       });
     }
   }, 20_000);
+
+  it("propagates resolvedModel across scoring, benchmark entries, sqlite-stages, and revision-aware model_group", () => {
+    // 1. computeModelGroup separates distinct revisions, avoids double-appending, and uses resolvedModel when no profile
+    expect(
+      computeModelGroup({
+        profileName: "opencode-deepseek-v41-flash-high",
+        model: "opencode/deepseek-v4.1-flash-free",
+        resolvedModel: null,
+        modelRevision: "1214",
+        harness: "opencode",
+      }),
+    ).toBe("opencode-deepseek-v41-flash-high (rev 1214)");
+    expect(
+      computeModelGroup({
+        profileName: "opencode-deepseek-v41-flash-high",
+        model: "opencode/deepseek-v4.1-flash-free",
+        resolvedModel: null,
+        modelRevision: "1017",
+        harness: "opencode",
+      }),
+    ).toBe("opencode-deepseek-v41-flash-high (rev 1017)");
+    expect(
+      computeModelGroup({
+        profileName: null,
+        model: "opus",
+        resolvedModel: "claude-opus-5-5",
+        modelRevision: null,
+        harness: "claude",
+      }),
+    ).toBe("claude-opus-5-5");
+    expect(
+      computeModelGroup({
+        profileName: null,
+        model: "openrouter/deepseek/deepseek-v4.1-flash-1214",
+        resolvedModel: null,
+        modelRevision: "1214",
+        harness: "opencode",
+      }),
+    ).toBe("openrouter/deepseek/deepseek-v4.1-flash-1214");
+    // Short revision token must NOT be swallowed by substring matches (e.g. "10" inside "v10" or "1017")
+    expect(
+      computeModelGroup({
+        profileName: "opencode-model-1017",
+        model: "opencode/model",
+        resolvedModel: null,
+        modelRevision: "10",
+        harness: "opencode",
+      }),
+    ).toBe("opencode-model-1017 (rev 10)");
+
+    // 2. extractFlowMetrics deduplicates resolvedModels; buildBenchmarkEntries records resolvedModel
+    const fakeCoordinator = {
+      getRun: () => ({ status: "completed" }),
+      listWorks: () => [{ parentWorkId: null, stageId: "plan", repairRound: 0 }],
+      listEvents: () => [
+        { type: "work.agent_turn", payload: { harness: "claude", resolvedModel: "claude-opus-5-5", usage: null } },
+        { type: "work.agent_turn", payload: { harness: "claude", resolvedModel: "claude-opus-5-5", usage: null } },
+        { type: "work.agent_turn", payload: { harness: "claude", resolvedModel: "claude-sonnet-4-6", usage: null } },
+      ],
+    } as unknown as LocalCoordinator;
+    const fm = extractFlowMetrics(fakeCoordinator, "r1", 1000);
+    expect(fm.resolvedModels).toEqual(["claude-opus-5-5", "claude-sonnet-4-6"]);
+
+    const entries = buildBenchmarkEntries(
+      {
+        evalId: "ev_rm",
+        caseId: "demo-case",
+        caseDir: "/tmp/demo",
+        createdAt: "2026-12-25T10:00:00.000Z",
+        judgeHarness: "codex",
+        judgeModel: "gpt-6.2-sol",
+        cells: [
+          {
+            cell: {
+              id: "claude_opus",
+              label: "claude:opus",
+              harness: "claude",
+              model: "opus",
+              resolvedModel: "claude-opus-5-5",
+              flow: "sdlc-free",
+            },
+            caseId: "demo-case",
+            runId: "r1",
+            runHomeDir: "/tmp",
+            repoCheckoutDir: "/tmp",
+            baseCommit: "a",
+            headCommit: "b",
+            flowMetrics: { ...fm, resolvedModels: ["claude-opus-5-5"] },
+            checks: [],
+            judgments: {},
+            overallOutcomeScore: 90,
+            overallFlowScore: 85,
+            combinedScore: 88,
+            allChecksPassed: true,
+            allEssentialPassed: true,
+          },
+        ],
+        ranking: [],
+        grandJudgeSummary: null,
+      },
+      { flow: "sdlc-free", tier: "L3", complexity: 3 },
+    );
+    expect(entries[0]?.resolvedModel).toBe("claude-opus-5-5");
+
+    // 3. sqlite-stages prefers turn.resolvedModel over alias without duplicating alias in stage.models (while keeping prime + main)
+    const dbPath = path.join(makeTmpDir("dd-eval-rm-stage-"), "coordinator.sqlite");
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec(`
+        CREATE TABLE runs (run_id TEXT PRIMARY KEY, status TEXT, current_stage_id TEXT, created_at TEXT, updated_at TEXT);
+        CREATE TABLE sessions (id TEXT PRIMARY KEY, run_id TEXT, harness TEXT, model TEXT);
+        CREATE TABLE works (run_id TEXT, work_id TEXT, seq INTEGER, slug TEXT, stage_id TEXT, stage_seq INTEGER, parent_work_id TEXT, status TEXT, outcome TEXT, repair_round INTEGER, harness TEXT, model TEXT, session_id TEXT, error TEXT, created_at TEXT, updated_at TEXT);
+        CREATE TABLE events (run_id TEXT, work_id TEXT, type TEXT, payload_json TEXT, created_at TEXT);
+      `);
+      db.prepare("INSERT INTO runs VALUES ('r1', 'completed', 'code', '2026-12-25T10:00:00Z', '2026-12-25T10:02:00Z')").run();
+      db.prepare("INSERT INTO sessions VALUES ('s_main', 'r1', 'claude', 'opus')").run();
+      db.prepare("INSERT INTO sessions VALUES ('s_prime', 'r1', 'claude', 'haiku')").run();
+      db.prepare("INSERT INTO works VALUES ('r1', 'w1', 1, 'code-a', 'code', 1, NULL, 'done', 'ok', 0, 'claude', 'opus', 's_main', NULL, '2026-12-25T10:00:00Z', '2026-12-25T10:02:00Z')").run();
+      db.prepare("INSERT INTO events VALUES ('r1', 'w1', 'work.agent_turn', ?, '2026-12-25T10:00:10Z')").run(
+        JSON.stringify({ sessionId: "s_prime", resolvedModel: "claude-haiku-4-5" }),
+      );
+      db.prepare("INSERT INTO events VALUES ('r1', 'w1', 'work.agent_turn', ?, '2026-12-25T10:01:00Z')").run(
+        JSON.stringify({ sessionId: "s_main", resolvedModel: "claude-opus-5-5" }),
+      );
+    } finally {
+      db.close();
+    }
+    const stagesRes = readCellStageBreakdown(dbPath);
+    expect(stagesRes.stages[0]?.models).toEqual(["claude-haiku-4-5", "claude-opus-5-5"]);
+    expect(stagesRes.stages[0]?.works[0]?.model).toBe("claude-opus-5-5");
+    expect(stagesRes.resolvedModels).toEqual(["claude-haiku-4-5", "claude-opus-5-5"]);
+
+    // 3b. Prime turn resolvedModel must NOT misattribute main work.model when main turn omitted resolvedModel;
+    //     unresolved retry on same sessionId must reuse that session's resolvedModel instead of leaking alias
+    const dbPath2 = path.join(makeTmpDir("dd-eval-rm-stage2-"), "coordinator.sqlite");
+    const db2 = new DatabaseSync(dbPath2);
+    try {
+      db2.exec(`
+        CREATE TABLE runs (run_id TEXT PRIMARY KEY, status TEXT, current_stage_id TEXT, created_at TEXT, updated_at TEXT);
+        CREATE TABLE sessions (id TEXT PRIMARY KEY, run_id TEXT, harness TEXT, model TEXT);
+        CREATE TABLE works (run_id TEXT, work_id TEXT, seq INTEGER, slug TEXT, stage_id TEXT, stage_seq INTEGER, parent_work_id TEXT, status TEXT, outcome TEXT, repair_round INTEGER, harness TEXT, model TEXT, session_id TEXT, error TEXT, created_at TEXT, updated_at TEXT);
+        CREATE TABLE events (run_id TEXT, work_id TEXT, type TEXT, payload_json TEXT, created_at TEXT);
+      `);
+      db2.prepare("INSERT INTO runs VALUES ('r2', 'completed', 'code', '2026-12-25T10:00:00Z', '2026-12-25T10:02:00Z')").run();
+      db2.prepare("INSERT INTO sessions VALUES ('s_prime', 'r2', 'claude', 'haiku')").run();
+      db2.prepare("INSERT INTO sessions VALUES ('s_main', 'r2', 'claude', 'opus')").run();
+      db2.prepare("INSERT INTO works VALUES ('r2', 'w1', 1, 'code-a', 'code', 1, NULL, 'done', 'ok', 0, 'claude', 'opus', 's_main', NULL, '2026-12-25T10:00:00Z', '2026-12-25T10:02:00Z')").run();
+      db2.prepare("INSERT INTO works VALUES ('r2', 'w2', 2, 'plan-a', 'plan', 0, NULL, 'done', 'ok', 0, 'claude', 'opus', 's_main', NULL, '2026-12-25T09:58:00Z', '2026-12-25T09:59:00Z')").run();
+      // w1: prime has resolvedModel, main does NOT -> w1.model must remain 'opus', NOT 'claude-haiku-4-5'
+      db2.prepare("INSERT INTO events VALUES ('r2', 'w1', 'work.agent_turn', ?, '2026-12-25T10:00:10Z')").run(
+        JSON.stringify({ sessionId: "s_prime", resolvedModel: "claude-haiku-4-5" }),
+      );
+      db2.prepare("INSERT INTO events VALUES ('r2', 'w1', 'work.agent_turn', ?, '2026-12-25T10:00:40Z')").run(
+        JSON.stringify({ sessionId: "s_main" }),
+      );
+      // w2: turn 1 on s_main resolves to claude-opus-5-5, retry turn 2 omits resolvedModel -> no alias leak
+      db2.prepare("INSERT INTO events VALUES ('r2', 'w2', 'work.agent_turn', ?, '2026-12-25T09:58:10Z')").run(
+        JSON.stringify({ sessionId: "s_main", resolvedModel: "claude-opus-5-5" }),
+      );
+      db2.prepare("INSERT INTO events VALUES ('r2', 'w2', 'work.agent_turn', ?, '2026-12-25T09:58:40Z')").run(
+        JSON.stringify({ sessionId: "s_main" }),
+      );
+    } finally {
+      db2.close();
+    }
+    const res2 = readCellStageBreakdown(dbPath2);
+    const codeStage = res2.stages.find((s) => s.stageId === "code")!;
+    expect(codeStage.works[0]?.model).toBe("opus");
+    const planStage = res2.stages.find((s) => s.stageId === "plan")!;
+    expect(planStage.models).toEqual(["claude-opus-5-5"]);
+    expect(planStage.works[0]?.model).toBe("claude-opus-5-5");
+
+    // 4. analytics.sqlite v4 separates revision 1017 vs 1214 in Leaderboard and facets.models,
+    //    and does NOT promote unresolved session alias into resolvedModel
+    const root = makeTmpDir("dd-eval-rev-group-");
+    const resultsDir = path.join(root, "results");
+    fs.mkdirSync(resultsDir, { recursive: true });
+    const legacyDir = path.join(resultsDir, "legacy_alias");
+    const legacyDbPath = path.join(legacyDir, "cells", "c_legacy", "flow-home", "coordinator.sqlite");
+    fs.mkdirSync(path.dirname(legacyDbPath), { recursive: true });
+    const ldb = new DatabaseSync(legacyDbPath);
+    try {
+      ldb.exec(`
+        CREATE TABLE runs (run_id TEXT PRIMARY KEY, status TEXT, current_stage_id TEXT, created_at TEXT, updated_at TEXT);
+        CREATE TABLE sessions (id TEXT PRIMARY KEY, run_id TEXT, harness TEXT, model TEXT);
+        CREATE TABLE works (run_id TEXT, work_id TEXT, seq INTEGER, slug TEXT, stage_id TEXT, stage_seq INTEGER, parent_work_id TEXT, status TEXT, outcome TEXT, repair_round INTEGER, harness TEXT, model TEXT, session_id TEXT, error TEXT, created_at TEXT, updated_at TEXT);
+      `);
+      ldb.prepare("INSERT INTO runs VALUES ('rL', 'completed', 'plan', '2026-12-23T10:00:00Z', '2026-12-23T10:01:00Z')").run();
+      ldb.prepare("INSERT INTO sessions VALUES ('sL', 'rL', 'claude', 'haiku')").run();
+      ldb.prepare("INSERT INTO works VALUES ('rL', 'w1', 1, 'plan-a', 'plan', 1, NULL, 'done', 'ok', 0, 'claude', 'haiku', 'sL', NULL, '2026-12-23T10:00:00Z', '2026-12-23T10:01:00Z')").run();
+    } finally {
+      ldb.close();
+    }
+    fs.writeFileSync(
+      path.join(legacyDir, "eval-state.json"),
+      JSON.stringify({
+        evalId: "ev_legacy",
+        caseId: "demo-case",
+        createdAt: "2026-12-23T10:00:00.000Z",
+        artifacts: [
+          {
+            cell: { id: "c_legacy", label: "claude:opus", harness: "claude", model: "opus", flow: "sdlc-free" },
+            checks: [],
+            flowMetrics: { runId: "rL", runStatus: "completed", stagesVisited: ["plan"], totalWorks: 1, repairRounds: 0, hitlTurns: 0, durationMs: 10000, usage: null },
+          },
+        ],
+      }),
+      "utf8",
+    );
+    const baseRow = {
+      caseId: "demo-case",
+      tier: "L3",
+      complexity: 3,
+      harness: "opencode",
+      model: "opencode/deepseek-v4.1-flash-free",
+      profileName: "opencode-deepseek-v41-flash-high",
+      flow: "sdlc-free",
+      flowVersion: "1.0",
+      judge: "claude",
+      judgingScheme: "direct",
+      outcomeScore: 80,
+      flowScore: 80,
+      allChecksPassed: true,
+      allEssentialPassed: true,
+      totalWorks: 1,
+      repairRounds: 0,
+      hitlTurns: 0,
+      durationSec: 60,
+      tokensTotal: null,
+      tokensInput: null,
+      tokensCached: null,
+      tokensUncached: null,
+      tokensOutput: null,
+      archivePath: null,
+    };
+    fs.writeFileSync(
+      path.join(resultsDir, "benchmarks.jsonl"),
+      [
+        JSON.stringify({ ...baseRow, evalId: "ev_1017", cellId: "c1", label: "p", createdAt: "2026-12-24T10:00:00Z", modelRevision: "1017", combinedScore: 75 }),
+        JSON.stringify({ ...baseRow, evalId: "ev_1214", cellId: "c1", label: "p", createdAt: "2026-12-25T10:00:00Z", modelRevision: "1214", combinedScore: 85 }),
+        JSON.stringify({ ...baseRow, evalId: "ev_rm_only", cellId: "c2", label: "claude:opus", harness: "claude", profileName: null, model: "opus", resolvedModel: "claude-opus-5-5", createdAt: "2026-12-25T11:00:00Z", combinedScore: 91 }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    const gdb = path.join(root, "analytics.sqlite");
+    const syncRes = syncAnalyticsProjection({ resultsDir, dbPath: gdb });
+    expect(syncRes.schemaVersion).toBe(4);
+    const cat = readProjectionCatalog(gdb);
+    expect(cat.response.cells.find((c) => c.cellId === "c_legacy")?.resolvedModel).toBeNull();
+    expect(cat.response.facets.models).toEqual([
+      "claude-opus-5-5",
+      "opencode-deepseek-v41-flash-high (rev 1017)",
+      "opencode-deepseek-v41-flash-high (rev 1214)",
+      "opus",
+    ]);
+    const ov = queryAnalyticsOverview(gdb, { tier: "L3" });
+    expect(ov.leaderboard).toHaveLength(3);
+  });
 });

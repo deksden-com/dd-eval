@@ -185,7 +185,7 @@ function filterCatalogRows(
     if (filter.judgingScheme && c.judgingScheme !== filter.judgingScheme) return false;
     if (harnessNeedle && c.harness.toLowerCase() !== harnessNeedle) return false;
     if (modelNeedle) {
-      const hay = `${c.profileName ?? ""} ${c.model ?? ""} ${c.modelRevision ?? ""} ${c.harness}`.toLowerCase();
+      const hay = `${c.modelGroup} ${c.profileName ?? ""} ${c.model ?? ""} ${c.resolvedModel ?? ""} ${c.modelRevision ?? ""} ${c.harness}`.toLowerCase();
       if (!hay.includes(modelNeedle)) return false;
     }
     if (flowNeedle) {
@@ -194,7 +194,7 @@ function filterCatalogRows(
     }
     if (searchNeedle) {
       const flowTok = c.flowVersion ? `${c.flow}@${c.flowVersion}` : c.flow;
-      const hay = `${c.evalId} ${c.cellId} ${c.caseId} ${c.label} ${c.profileName ?? ""} ${c.model ?? ""} ${c.modelRevision ?? ""} ${c.effort ?? ""} ${c.harness} ${flowTok} ${c.judgingScheme}`.toLowerCase();
+      const hay = `${c.evalId} ${c.cellId} ${c.caseId} ${c.label} ${c.modelGroup} ${c.profileName ?? ""} ${c.model ?? ""} ${c.resolvedModel ?? ""} ${c.modelRevision ?? ""} ${c.effort ?? ""} ${c.harness} ${flowTok} ${c.judgingScheme}`.toLowerCase();
       if (!hay.includes(searchNeedle)) return false;
     }
     return true;
@@ -438,6 +438,9 @@ function compactLivePayload(live: LiveSnapshotResponse): Record<string, unknown>
 function formatModelSummarySuffix(c: CatalogCellSummary): string {
   const short = c.profileName || c.model || c.harness;
   const parts: string[] = [];
+  if (c.resolvedModel && c.resolvedModel !== short && c.resolvedModel !== c.model) {
+    parts.push(`resolved: ${c.resolvedModel}`);
+  }
   if (c.model && c.model !== short) parts.push(c.model);
   if (c.modelRevision) parts.push(`rev ${c.modelRevision}`);
   if (c.effort) parts.push(`effort: ${c.effort}`);
@@ -530,7 +533,7 @@ function formatAnalyticsMarkdown(data: AnalyticsResponse, limit = 15): string {
       ? `${r.avgCriticalRisks?.toFixed(1) ?? "0"}/${r.avgMaterialRisks?.toFixed(1) ?? "0"}`
       : "—";
     lines.push(
-      `| ${r.caseId} | ${r.modelGroup} | ${r.flowLabel} | ${r.samples} | ${score} | ${unc} | ${dur} | ${r.checksPassCount}/${r.samples} | ${risks} |`,
+      `| ${escapeMdCell(r.caseId)} | ${escapeMdCell(r.modelGroup)} | ${escapeMdCell(r.flowLabel)} | ${r.samples} | ${score} | ${unc} | ${dur} | ${r.checksPassCount}/${r.samples} | ${risks} |`,
     );
   }
   const topRisks = data.riskHeatmap.filter((r) => r.triggeredCount > 0).slice(0, 10);

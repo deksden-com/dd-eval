@@ -99,6 +99,7 @@ export interface MatrixCellSpec {
   label: string;
   harness: string;
   model?: string;
+  resolvedModel?: string;
   modelRevision?: string;
   flow?: string;
   effort?: EffortLevel;
@@ -123,6 +124,7 @@ export interface FlowMetrics {
   hitlTurns: number;
   durationMs: number;
   usage: UsageSnapshot | null;
+  resolvedModels?: string[];
 }
 
 export type DefectAttribution = "planner" | "flow_projection" | "worker" | "none";
@@ -335,6 +337,7 @@ export interface ExecutionCellSummary {
   label: string;
   harness: string;
   model: string | null;
+  resolvedModel?: string | null;
   effort?: EffortLevel | null;
   modelRevision?: string | null;
   profileName?: string | null;

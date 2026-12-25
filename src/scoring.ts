@@ -180,8 +180,17 @@ export function extractFlowMetrics(
 
   // Include EVERY work.agent_turn event: turns with usage: null force honest null/partial aggregation
   const usages: UsageSnapshot[] = [];
+  const resolvedModels: string[] = [];
+  const seenResolved = new Set<string>();
   for (const ev of events) {
     if (ev.type === "work.agent_turn") {
+      if (typeof ev.payload?.resolvedModel === "string") {
+        const rm = ev.payload.resolvedModel.trim();
+        if (rm && !seenResolved.has(rm)) {
+          seenResolved.add(rm);
+          resolvedModels.push(rm);
+        }
+      }
       if (ev.payload?.usage && typeof ev.payload.usage === "object") {
         const turnHarness = typeof ev.payload?.harness === "string" ? ev.payload.harness : null;
         usages.push(normalizeTurnUsage(ev.payload.usage as UsageSnapshot, turnHarness));
@@ -200,6 +209,7 @@ export function extractFlowMetrics(
     hitlTurns,
     durationMs,
     usage: aggregateRunUsage(usages),
+    ...(resolvedModels.length > 0 ? { resolvedModels } : {}),
   };
 }
 

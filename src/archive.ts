@@ -24,6 +24,7 @@ export interface BenchmarkEntry {
   label: string;
   harness: string;
   model: string | null;
+  resolvedModel?: string | null;
   effort?: string | null;
   modelRevision?: string | null;
   profileName: string | null;
@@ -371,6 +372,7 @@ export function buildBenchmarkEntries(
       label: c.cell.label,
       harness: c.cell.harness,
       model: c.cell.model ?? null,
+      resolvedModel: c.cell.resolvedModel ?? null,
       effort: c.cell.effort ?? null,
       modelRevision: c.cell.modelRevision ?? null,
       profileName: c.cell.profileName ?? null,

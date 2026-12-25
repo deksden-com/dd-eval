@@ -63,6 +63,7 @@ import type {
   EvalCase,
   EvalHarnessProfile,
   ExecutionSummaryReport,
+  FlowMetrics,
   JudgeMode,
   MatrixCellSpec,
   MatrixEvalReport,
@@ -498,6 +499,14 @@ function resetInterruptedSqliteState(runHomeDir: string, repoCheckoutDir: string
   return runId;
 }
 
+function attachResolvedModel(cell: MatrixCellSpec, flowMetrics: FlowMetrics): MatrixCellSpec {
+  if (cell.resolvedModel) return cell;
+  if (flowMetrics.resolvedModels?.length === 1) {
+    return { ...cell, resolvedModel: flowMetrics.resolvedModels[0] };
+  }
+  return cell;
+}
+
 async function runSubjectCell(
   cell: MatrixCellSpec,
   opts: RunMatrixOptions,
@@ -576,7 +585,7 @@ async function runSubjectCell(
         : [];
 
     return {
-      cell,
+      cell: attachResolvedModel(cell, flowMetrics),
       caseId: opts.evalCase.id,
       runId,
       runHomeDir,
@@ -609,7 +618,7 @@ async function runSubjectCell(
             usage: null,
           };
     return {
-      cell,
+      cell: attachResolvedModel(cell, flowMetrics),
       caseId: opts.evalCase.id,
       runId: runId || "unregistered",
       runHomeDir,
@@ -720,7 +729,7 @@ async function resumeSubjectCell(
         }
       : resolveFlowProvenance(opts.libraryDir, cell.flow ?? opts.evalCase.flow);
     return {
-      cell,
+      cell: attachResolvedModel(cell, flowMetrics),
       caseId: opts.evalCase.id,
       runId,
       runHomeDir,
@@ -759,9 +768,10 @@ async function resumeSubjectCell(
             hitlTurns: prior?.flowMetrics.hitlTurns ?? 0,
             durationMs: totalMs,
             usage: prior?.flowMetrics.usage ?? null,
+            ...(prior?.flowMetrics.resolvedModels ? { resolvedModels: prior.flowMetrics.resolvedModels } : {}),
           };
     return {
-      cell,
+      cell: attachResolvedModel(cell, flowMetrics),
       caseId: opts.evalCase.id,
       runId: runId || "unregistered",
       runHomeDir,
@@ -1587,6 +1597,7 @@ export async function runMatrixEval(opts: RunMatrixOptions): Promise<MatrixEvalR
           label: a.cell.label,
           harness: a.cell.harness,
           model: a.cell.model ?? null,
+          resolvedModel: a.cell.resolvedModel ?? null,
           effort: a.cell.effort ?? null,
           modelRevision: a.cell.modelRevision ?? null,
           profileName: a.cell.profileName ?? null,

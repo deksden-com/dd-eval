@@ -98,6 +98,9 @@ export function renderMarkdownReport(report: MatrixEvalReport): string {
     const modelParts = [
       `harness=\`${escapeCell(c.cell.harness)}\``,
       `model=\`${escapeCell(c.cell.model ?? "(default)")}\``,
+      ...(c.cell.resolvedModel && c.cell.resolvedModel !== c.cell.model
+        ? [`resolved=\`${escapeCell(c.cell.resolvedModel)}\``]
+        : []),
       ...(c.cell.modelRevision ? [`rev=\`${escapeCell(c.cell.modelRevision)}\``] : []),
       ...(c.cell.effort ? [`effort=\`${escapeCell(c.cell.effort)}\``] : []),
       ...(c.cell.profileName ? [`profile=\`${escapeCell(c.cell.profileName)}\``] : []),

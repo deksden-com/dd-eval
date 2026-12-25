@@ -51,6 +51,8 @@ interface CatalogCell {
   tier: string | null;
   profileName: string | null;
   model: string | null;
+  resolvedModel: string | null;
+  modelGroup: string;
   effort: string | null;
   modelRevision: string | null;
   harness: string;
@@ -310,7 +312,11 @@ function shortLabel(c: CatalogCell): string {
 function formatExactModel(c: CatalogCell): string {
   const parts: string[] = [];
   const short = shortLabel(c);
-  if (c.model && c.model !== short) parts.push(c.model);
+  if (c.resolvedModel && c.resolvedModel !== c.model) {
+    parts.push(`${c.resolvedModel}${c.model ? ` (req: ${c.model})` : ""}`);
+  } else if (c.model && c.model !== short) {
+    parts.push(c.model);
+  }
   if (c.modelRevision) parts.push(`rev ${c.modelRevision}`);
   if (c.effort) parts.push(`effort: ${c.effort}`);
   return parts.join(" · ");
@@ -917,7 +923,14 @@ function renderDetail(): HTMLElement {
     el(
       "div",
       { className: "row", style: "gap: 4px; flex-wrap: wrap;" },
-      el("span", { className: "mono", style: "font-size: 11px;", text: `model: ${s.model ?? "(default)"}` }),
+      el("span", {
+        className: "mono",
+        style: "font-size: 11px;",
+        text:
+          s.resolvedModel && s.resolvedModel !== s.model
+            ? `model: ${s.resolvedModel}${s.model ? ` (req: ${s.model})` : ""}`
+            : `model: ${s.model ?? "(default)"}`,
+      }),
       s.modelRevision ? el("span", { className: "pill info", text: `rev ${s.modelRevision}` }) : null,
       s.effort ? el("span", { className: "pill", text: `effort: ${s.effort}` }) : null,
       s.profileName ? el("span", { className: "muted mono", text: `profile: ${s.profileName}` }) : null,

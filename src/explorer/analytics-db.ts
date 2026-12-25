@@ -36,7 +36,7 @@ import {
   type StageProfileRow,
 } from "./types.js";
 
-export const ANALYTICS_SCHEMA_VERSION = 3;
+export const ANALYTICS_SCHEMA_VERSION = 4;
 const ARCHIVE_RE = /\.(tar\.zst|tzst|tar\.gz|tgz)$/i;
 const SKIP_SCAN_DIRS = new Set(["archives", "node_modules", "repo", "worktrees", ".git"]);
 
@@ -91,6 +91,7 @@ interface EvalStateLight {
     label: string;
     harness: string;
     model: string | null;
+    resolvedModel: string | null;
     effort: string | null;
     modelRevision: string | null;
     profileName: string | null;
@@ -114,11 +115,13 @@ interface EvalStateLight {
 interface CompactEvalStateMeta {
   state: EvalStateLight;
   stagesByCell: Record<string, StageBreakdown[]>;
+  resolvedModelsByCell?: Record<string, string[]>;
 }
 
 interface CompactArchiveMeta {
   evalId: string;
   stagesByCell: Record<string, StageBreakdown[]>;
+  resolvedModelsByCell?: Record<string, string[]>;
   audits: CompactAuditMeta[];
   reports: CompactReportMeta[];
   evalState: EvalStateLight | null;
@@ -188,6 +191,26 @@ function pickPreferredString(values: Array<string | null | undefined>): string |
   return null;
 }
 
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+export function computeModelGroup(opts: {
+  profileName: string | null | undefined;
+  model: string | null | undefined;
+  resolvedModel: string | null | undefined;
+  modelRevision: string | null | undefined;
+  harness: string;
+}): string {
+  const base =
+    pickPreferredString([opts.profileName, opts.resolvedModel, opts.model]) ??
+    opts.harness;
+  const rev = pickPreferredString([opts.modelRevision]);
+  if (!rev) return base;
+  const alreadyPresent = new RegExp(`(?<![a-z0-9])${escapeRegExp(rev)}(?![a-z0-9])`, "i").test(base);
+  return alreadyPresent ? base : `${base} (rev ${rev})`;
+}
+
 function isFailedEntry(e: BenchmarkEntry): boolean {
   return e.judgeFailed === true || (Array.isArray(e.failedJudgeStages) && e.failedJudgeStages.length > 0);
 }
@@ -222,6 +245,7 @@ function initSchema(db: DatabaseSync, resultsDir: string): void {
       label TEXT NOT NULL,
       harness TEXT NOT NULL,
       model TEXT,
+      resolved_model TEXT,
       effort TEXT,
       model_revision TEXT,
       profile_name TEXT,
@@ -515,6 +539,7 @@ function parseEvalStateFile(filePath: string, overrideDirPath?: string): EvalSta
         label: a.cell.label || a.cell.id,
         harness: a.cell.harness,
         model: a.cell.model ?? null,
+        resolvedModel: a.cell.resolvedModel ?? null,
         effort: a.cell.effort ?? null,
         modelRevision: a.cell.modelRevision ?? null,
         profileName: a.cell.profileName ?? null,
@@ -568,6 +593,7 @@ function parseArchiveFile(archivePath: string): CompactArchiveMeta {
     const evalId = evalState?.evalId || stemEvalId;
 
     const stagesByCell: Record<string, StageBreakdown[]> = {};
+    const resolvedModelsByCell: Record<string, string[]> = {};
     const audits: CompactAuditMeta[] = [];
     const reports: CompactReportMeta[] = [];
 
@@ -579,7 +605,11 @@ function parseArchiveFile(archivePath: string): CompactArchiveMeta {
         const dbPath = path.join(cellsDir, cellId, "flow-home", "coordinator.sqlite");
         if (isSafeRegularFileInside(tmpDir, dbPath)) {
           try {
-            stagesByCell[cellId] = readCellStageBreakdown(dbPath).stages;
+            const parsedStages = readCellStageBreakdown(dbPath);
+            stagesByCell[cellId] = parsedStages.stages;
+            if (parsedStages.resolvedModels.length > 0) {
+              resolvedModelsByCell[cellId] = parsedStages.resolvedModels;
+            }
           } catch {
             // ignore corrupt cell sqlite inside archive
           }
@@ -622,7 +652,7 @@ function parseArchiveFile(archivePath: string): CompactArchiveMeta {
       }
     }
 
-    return { evalId, stagesByCell, audits, reports, evalState };
+    return { evalId, stagesByCell, resolvedModelsByCell, audits, reports, evalState };
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -806,6 +836,7 @@ function rebuildProjectionTablesInTx(db: DatabaseSync, syncedAt: string): string
   const evalStates: EvalStateLight[] = [];
   const archiveByEvalId = new Map<string, string>();
   const stagesByEvalCell = new Map<string, StageBreakdown[]>();
+  const resolvedModelsByEvalCell = new Map<string, string[]>();
 
   for (const row of rows) {
     if (row.warning) warnings.push(row.warning);
@@ -833,12 +864,18 @@ function rebuildProjectionTablesInTx(db: DatabaseSync, syncedAt: string): string
         for (const [cid, stages] of Object.entries(es.stagesByCell ?? {})) {
           if (stages.length > 0) stagesByEvalCell.set(`${es.state.evalId}::${cid}`, stages);
         }
+        for (const [cid, rms] of Object.entries(es.resolvedModelsByCell ?? {})) {
+          if (rms.length > 0) resolvedModelsByEvalCell.set(`${es.state.evalId}::${cid}`, rms);
+        }
       }
     } else if (row.kind === "archive") {
       const arch = data as CompactArchiveMeta;
       if (arch.evalId) archiveByEvalId.set(arch.evalId, row.file_path);
       for (const [cid, stages] of Object.entries(arch.stagesByCell ?? {})) {
         if (stages.length > 0) stagesByEvalCell.set(`${arch.evalId}::${cid}`, stages);
+      }
+      for (const [cid, rms] of Object.entries(arch.resolvedModelsByCell ?? {})) {
+        if (rms.length > 0) resolvedModelsByEvalCell.set(`${arch.evalId}::${cid}`, rms);
       }
       if (Array.isArray(arch.audits)) audits.push(...arch.audits);
       if (Array.isArray(arch.reports)) reports.push(...arch.reports);
@@ -886,7 +923,10 @@ function rebuildProjectionTablesInTx(db: DatabaseSync, syncedAt: string): string
   }
 
   const evalDirByEvalId = new Map<string, string>();
-  const evalStateMetaByEvalCell = new Map<string, { effort: string | null; modelRevision: string | null }>();
+  const evalStateMetaByEvalCell = new Map<
+    string,
+    { resolvedModel: string | null; effort: string | null; modelRevision: string | null }
+  >();
   for (const es of evalStates) {
     if (es.dirPath && !evalDirByEvalId.has(es.evalId)) {
       evalDirByEvalId.set(es.evalId, es.dirPath);
@@ -895,6 +935,7 @@ function rebuildProjectionTablesInTx(db: DatabaseSync, syncedAt: string): string
       const k = `${es.evalId}::${art.cellId}`;
       const prev = evalStateMetaByEvalCell.get(k);
       evalStateMetaByEvalCell.set(k, {
+        resolvedModel: pickPreferredString([prev?.resolvedModel, art.resolvedModel]),
         effort: pickPreferredString([prev?.effort, art.effort]),
         modelRevision: pickPreferredString([prev?.modelRevision, art.modelRevision]),
       });
@@ -912,7 +953,7 @@ function rebuildProjectionTablesInTx(db: DatabaseSync, syncedAt: string): string
 
   const insertCell = db.prepare(`
     INSERT INTO cells (
-      cell_key, eval_id, cell_id, case_id, tier, complexity, label, harness, model, effort, model_revision, profile_name,
+      cell_key, eval_id, cell_id, case_id, tier, complexity, label, harness, model, resolved_model, effort, model_revision, profile_name,
       model_group, flow, flow_version, flow_label, flow_commit, flow_hash, judging_scheme,
       assessment_version, assessment_hash, risk_catalog_version, risk_catalog_hash, auditor,
       created_at, judge_count, mean_combined, mean_outcome, mean_flow, min_combined, max_combined,
@@ -923,7 +964,7 @@ function rebuildProjectionTablesInTx(db: DatabaseSync, syncedAt: string): string
       risk_critical_triggered, risk_material_triggered, risk_strong_triggered, archive_path,
       eval_dir_path, judges_json, risk_audit_paths_json, report_refs_json
     ) VALUES (
-      ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+      ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
       ?, ?, ?, ?, ?, ?, ?,
       ?, ?, ?, ?, ?,
       ?, ?, ?, ?, ?, ?, ?,
@@ -1102,15 +1143,27 @@ function rebuildProjectionTablesInTx(db: DatabaseSync, syncedAt: string): string
     const tokensInput = latest.tokensInput ?? null;
     const tokensCached = latest.tokensCached ?? null;
     const flowVersion = pickPreferredString([...rowsForCell].reverse().map((r) => r.flowVersion));
-    const modelGroup = latest.profileName || latest.model || latest.harness;
     const flowLabel = flowVersion ? `${latest.flow}@${flowVersion}` : latest.flow;
     const latestCreated = rowsForCell.map((r) => r.createdAt || "").sort().at(-1) ?? latest.createdAt;
     const rs = bestAudit?.ref.summary ?? null;
     const esMeta = evalStateMetaByEvalCell.get(`${latest.evalId}::${latest.cellId}`);
+    const cellResolvedFromEvents = resolvedModelsByEvalCell.get(`${latest.evalId}::${latest.cellId}`) ?? [];
+    const stageResolvedFallback =
+      cellResolvedFromEvents.length === 1 ? cellResolvedFromEvents[0]! : null;
+    const cellResolvedModel = pickPreferredString(
+      [...rowsForCell].reverse().map((r) => r.resolvedModel).concat(esMeta?.resolvedModel ?? null, stageResolvedFallback),
+    );
     const cellEffort = pickPreferredString([...rowsForCell].reverse().map((r) => r.effort).concat(esMeta?.effort ?? null));
     const cellModelRevision = pickPreferredString(
       [...rowsForCell].reverse().map((r) => r.modelRevision).concat(esMeta?.modelRevision ?? null),
     );
+    const modelGroup = computeModelGroup({
+      profileName: latest.profileName,
+      model: latest.model,
+      resolvedModel: cellResolvedModel,
+      modelRevision: cellModelRevision,
+      harness: latest.harness,
+    });
 
     insertCell.run(
       key,
@@ -1122,6 +1175,7 @@ function rebuildProjectionTablesInTx(db: DatabaseSync, syncedAt: string): string
       latest.label,
       latest.harness,
       latest.model ?? null,
+      cellResolvedModel,
       cellEffort,
       cellModelRevision,
       latest.profileName ?? null,
@@ -1195,7 +1249,19 @@ function rebuildProjectionTablesInTx(db: DatabaseSync, syncedAt: string): string
         .filter((a) => !a.ref.filePath.includes("#"))
         .map((a) => a.ref);
       const bestAudit = pickBestAudit(matchingAudits, "unjudged", null, null);
-      const modelGroup = art.profileName || art.model || art.harness;
+      const artResolvedFromEvents = resolvedModelsByEvalCell.get(`${es.evalId}::${art.cellId}`) ?? [];
+      const artStageResolvedFallback =
+        artResolvedFromEvents.length === 1 ? artResolvedFromEvents[0]! : null;
+      const artResolvedModel = pickPreferredString([art.resolvedModel, artStageResolvedFallback]);
+      const artEffort = pickPreferredString([art.effort]);
+      const artModelRevision = pickPreferredString([art.modelRevision]);
+      const modelGroup = computeModelGroup({
+        profileName: art.profileName,
+        model: art.model,
+        resolvedModel: artResolvedModel,
+        modelRevision: artModelRevision,
+        harness: art.harness,
+      });
       const flowLabel = art.flowVersion ? `${art.flow}@${art.flowVersion}` : art.flow;
       const rs = bestAudit?.ref.summary ?? null;
 
@@ -1209,8 +1275,9 @@ function rebuildProjectionTablesInTx(db: DatabaseSync, syncedAt: string): string
         art.label,
         art.harness,
         art.model,
-        pickPreferredString([art.effort]),
-        pickPreferredString([art.modelRevision]),
+        artResolvedModel,
+        artEffort,
+        artModelRevision,
         art.profileName,
         modelGroup,
         art.flow,
@@ -1290,6 +1357,7 @@ function parseSourceFile(file: { filePath: string; kind: SourceKind }): {
     if (file.kind === "eval-state") {
       const state = parseEvalStateFile(file.filePath);
       const stagesByCell: Record<string, StageBreakdown[]> = {};
+      const resolvedModelsByCell: Record<string, string[]> = {};
       if (state) {
         const cellsDir = path.join(state.dirPath, "cells");
         if (fs.existsSync(cellsDir)) {
@@ -1297,7 +1365,11 @@ function parseSourceFile(file: { filePath: string; kind: SourceKind }): {
             const dbPath = path.join(cellsDir, art.cellId, "flow-home", "coordinator.sqlite");
             if (fs.existsSync(dbPath)) {
               try {
-                stagesByCell[art.cellId] = readCellStageBreakdown(dbPath).stages;
+                const parsedStages = readCellStageBreakdown(dbPath);
+                stagesByCell[art.cellId] = parsedStages.stages;
+                if (parsedStages.resolvedModels.length > 0) {
+                  resolvedModelsByCell[art.cellId] = parsedStages.resolvedModels;
+                }
               } catch {
                 // ignore unreadable live sqlite
               }
@@ -1305,7 +1377,7 @@ function parseSourceFile(file: { filePath: string; kind: SourceKind }): {
           }
         }
       }
-      const meta: CompactEvalStateMeta | null = state ? { state, stagesByCell } : null;
+      const meta: CompactEvalStateMeta | null = state ? { state, stagesByCell, resolvedModelsByCell } : null;
       return { metaJson: JSON.stringify(meta), unpackedArchive: false };
     }
     if (file.kind === "archive") {
@@ -1539,9 +1611,11 @@ interface RawCellDbRow {
   label: string;
   harness: string;
   model: string | null;
+  resolved_model: string | null;
   effort: string | null;
   model_revision: string | null;
   profile_name: string | null;
+  model_group: string;
   flow: string;
   flow_version: string | null;
   flow_commit: string | null;
@@ -1645,6 +1719,8 @@ export function readProjectionCatalog(
         label: r.label,
         harness: r.harness,
         model: r.model,
+        resolvedModel: r.resolved_model,
+        modelGroup: r.model_group,
         effort: r.effort,
         modelRevision: r.model_revision,
         profileName: r.profile_name,

@@ -31,6 +31,8 @@ interface CatalogCellSummary {
   label: string;
   harness: string;
   model: string | null;
+  resolvedModel: string | null;
+  modelGroup: string;
   effort: string | null;
   modelRevision: string | null;
   profileName: string | null;
@@ -482,7 +484,11 @@ function shortModel(c: CatalogCellSummary): string {
 function formatExactModel(c: CatalogCellSummary): string {
   const parts: string[] = [];
   const short = shortModel(c);
-  if (c.model && c.model !== short) parts.push(c.model);
+  if (c.resolvedModel && c.resolvedModel !== c.model) {
+    parts.push(`${c.resolvedModel}${c.model ? ` (req: ${c.model})` : ""}`);
+  } else if (c.model && c.model !== short) {
+    parts.push(c.model);
+  }
   if (c.modelRevision) parts.push(`rev ${c.modelRevision}`);
   if (c.effort) parts.push(`effort: ${c.effort}`);
   return parts.join(" · ");
@@ -764,12 +770,12 @@ function getFilteredCatalogCells(): CatalogCellSummary[] {
     if (state.filterTier && c.tier !== state.filterTier) return false;
     if (state.filterCase && c.caseId !== state.filterCase) return false;
     if (state.filterScheme && c.judgingScheme !== state.filterScheme) return false;
-    if (state.filterModels.size > 0 && !state.filterModels.has(shortModel(c))) return false;
+    if (state.filterModels.size > 0 && !state.filterModels.has(c.modelGroup)) return false;
     if (state.filterHarnesses.size > 0 && !state.filterHarnesses.has(c.harness)) return false;
     if (state.filterFlows.size > 0 && !state.filterFlows.has(shortFlow(c))) return false;
     if (q) {
       const flowTok = c.flowVersion ? `${c.flow}@${c.flowVersion}` : c.flow;
-      const hay = `${c.evalId} ${c.cellId} ${c.caseId} ${c.label} ${c.model ?? ""} ${c.modelRevision ?? ""} ${c.effort ?? ""} ${c.profileName ?? ""} ${c.harness} ${flowTok} ${c.judgingScheme}`.toLowerCase();
+      const hay = `${c.evalId} ${c.cellId} ${c.caseId} ${c.label} ${c.modelGroup} ${c.model ?? ""} ${c.resolvedModel ?? ""} ${c.modelRevision ?? ""} ${c.effort ?? ""} ${c.profileName ?? ""} ${c.harness} ${flowTok} ${c.judgingScheme}`.toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
@@ -1261,7 +1267,13 @@ function renderOverviewTab(comp: ComparisonResponse): HTMLElement {
         el(
           "div",
           { style: "display: flex; gap: 4px; flex-wrap: wrap; align-items: center;" },
-          el("span", { className: "mono small", text: c.model ?? "—" }),
+          el("span", {
+            className: "mono small",
+            text:
+              c.resolvedModel && c.resolvedModel !== c.model
+                ? `${c.resolvedModel}${c.model ? ` (req: ${c.model})` : ""}`
+                : (c.model ?? "—"),
+          }),
           c.modelRevision ? el("span", { className: "pill info", text: `rev ${c.modelRevision}` }) : null,
           c.effort ? el("span", { className: "pill", text: `effort: ${c.effort}` }) : null,
         ),
