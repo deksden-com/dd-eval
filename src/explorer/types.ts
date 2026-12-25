@@ -90,6 +90,7 @@ export interface CatalogFacets {
   tiers: string[];
   cases: string[];
   models: string[];
+  harnesses: string[];
   flows: string[];
   judgingSchemes: string[];
   riskIds: string[];

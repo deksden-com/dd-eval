@@ -24,35 +24,111 @@ export const DD_EVAL_CLAUDE_DOMAIN = `${crypto
   .slice(0, 32)}.claudemcpcontent.com`;
 
 const DD_EVAL_VERSION = "3.0.0-alpha.1";
-const MAX_CATALOG_ITEMS = 60;
-const MAX_EVIDENCE_CHARS = 350;
+const MAX_CATALOG_ITEMS = 100;
+const MAX_EVIDENCE_CHARS = 400;
 const VALID_BROWSER_TABS = new Set(["overview", "stages", "risks", "artifacts", "analytics", "live"]);
 const MAX_TOOL_RESULT_BYTES = 900_000;
 
 function enforceToolPayloadCap(payload: Record<string, unknown>): Record<string, unknown> {
   const byteSize = (obj: unknown): number => Buffer.byteLength(JSON.stringify(obj), "utf8");
-  if (byteSize(payload) <= MAX_TOOL_RESULT_BYTES) return payload;
+  let size = byteSize(payload);
+  if (size <= MAX_TOOL_RESULT_BYTES) return payload;
   const trimmed = structuredClone(payload) as Record<string, unknown>;
-  const cat = trimmed.catalog as { cells?: unknown[]; warnings?: string[] } | undefined;
+  const refreshSize = () => {
+    size = byteSize(trimmed);
+  };
+
+  const cat = trimmed.catalog as { cells?: unknown[] } | undefined;
   if (cat?.cells && Array.isArray(cat.cells)) {
-    while (cat.cells.length > 5 && byteSize(trimmed) > MAX_TOOL_RESULT_BYTES) {
+    while (cat.cells.length > 5 && size > MAX_TOOL_RESULT_BYTES) {
       cat.cells.length = Math.max(5, Math.floor(cat.cells.length * 0.7));
+      refreshSize();
     }
   }
-  const cmp = trimmed.comparison as { riskDiffs?: unknown[] } | undefined;
+
+  const cmp = trimmed.comparison as {
+    riskDiffs?: unknown[];
+    allRisks?: unknown[];
+    cells?: Array<{
+      stages?: Array<{ works?: unknown[] }>;
+      checks?: Array<{ outputTail?: string }>;
+      criticalDefects?: unknown[];
+      stageSummaries?: unknown[];
+      artifacts?: unknown[];
+    }>;
+  } | undefined;
+  if (cmp?.cells && size > MAX_TOOL_RESULT_BYTES) {
+    for (const c of cmp.cells) {
+      for (const s of c.stages ?? []) {
+        if (s.works && s.works.length > 10) s.works.length = 10;
+      }
+      for (const ch of c.checks ?? []) {
+        if (ch.outputTail && ch.outputTail.length > 160) ch.outputTail = ch.outputTail.slice(0, 160);
+      }
+      if (c.criticalDefects && c.criticalDefects.length > 8) c.criticalDefects.length = 8;
+      if (c.stageSummaries && c.stageSummaries.length > 8) c.stageSummaries.length = 8;
+      if (c.artifacts && c.artifacts.length > 12) c.artifacts.length = 12;
+    }
+    refreshSize();
+  }
+  if (cmp?.allRisks && Array.isArray(cmp.allRisks)) {
+    while (cmp.allRisks.length > 10 && size > MAX_TOOL_RESULT_BYTES) {
+      cmp.allRisks.length = Math.max(10, Math.floor(cmp.allRisks.length * 0.7));
+      refreshSize();
+    }
+  }
   if (cmp?.riskDiffs && Array.isArray(cmp.riskDiffs)) {
-    while (cmp.riskDiffs.length > 5 && byteSize(trimmed) > MAX_TOOL_RESULT_BYTES) {
+    while (cmp.riskDiffs.length > 5 && size > MAX_TOOL_RESULT_BYTES) {
       cmp.riskDiffs.length = Math.max(5, Math.floor(cmp.riskDiffs.length * 0.7));
+      refreshSize();
     }
   }
+  if (cmp?.cells && size > MAX_TOOL_RESULT_BYTES) {
+    for (const c of cmp.cells) {
+      for (const s of c.stages ?? []) {
+        if (s.works) s.works.length = 0;
+      }
+      if (c.criticalDefects) c.criticalDefects.length = 0;
+      if (c.stageSummaries) c.stageSummaries.length = 0;
+      if (c.artifacts) c.artifacts.length = 0;
+    }
+    refreshSize();
+  }
+
+  const detail = trimmed.detail as {
+    risks?: unknown[];
+    criticalDefects?: unknown[];
+    stageSummaries?: unknown[];
+    stages?: Array<{ works?: unknown[] }>;
+    artifacts?: unknown[];
+  } | undefined;
+  if (detail && size > MAX_TOOL_RESULT_BYTES) {
+    for (const s of detail.stages ?? []) {
+      if (s.works && s.works.length > 10) s.works.length = 10;
+    }
+    if (detail.stageSummaries && detail.stageSummaries.length > 10) detail.stageSummaries.length = 10;
+    if (detail.artifacts && detail.artifacts.length > 15) detail.artifacts.length = 15;
+    refreshSize();
+    while (detail.risks && detail.risks.length > 10 && size > MAX_TOOL_RESULT_BYTES) {
+      detail.risks.length = Math.max(10, Math.floor(detail.risks.length * 0.7));
+      refreshSize();
+    }
+    while (detail.criticalDefects && detail.criticalDefects.length > 5 && size > MAX_TOOL_RESULT_BYTES) {
+      detail.criticalDefects.length = Math.max(5, Math.floor(detail.criticalDefects.length * 0.7));
+      refreshSize();
+    }
+  }
+
   if (Array.isArray(trimmed.stageProfile)) {
-    while (trimmed.stageProfile.length > 10 && byteSize(trimmed) > MAX_TOOL_RESULT_BYTES) {
+    while (trimmed.stageProfile.length > 10 && size > MAX_TOOL_RESULT_BYTES) {
       trimmed.stageProfile.length = Math.max(10, Math.floor(trimmed.stageProfile.length * 0.7));
+      refreshSize();
     }
   }
   if (Array.isArray(trimmed.riskHeatmap)) {
-    while (trimmed.riskHeatmap.length > 10 && byteSize(trimmed) > MAX_TOOL_RESULT_BYTES) {
+    while (trimmed.riskHeatmap.length > 10 && size > MAX_TOOL_RESULT_BYTES) {
       trimmed.riskHeatmap.length = Math.max(10, Math.floor(trimmed.riskHeatmap.length * 0.7));
+      refreshSize();
     }
   }
   return trimmed;
@@ -83,99 +159,254 @@ function truncateText(text: string | null | undefined, maxLen = MAX_EVIDENCE_CHA
   return `${text.slice(0, maxLen - 1)}…`;
 }
 
+interface CatalogFilterArgs {
+  tier?: string;
+  caseId?: string;
+  model?: string;
+  harness?: string;
+  flow?: string;
+  judgingScheme?: string;
+  search?: string;
+  limit?: number;
+}
+
 function filterCatalogRows(
   cells: CatalogCellSummary[],
-  filter: {
-    tier?: string;
-    caseId?: string;
-    model?: string;
-    flow?: string;
-    judgingScheme?: string;
-    limit?: number;
-  },
-): CatalogCellSummary[] {
+  filter: CatalogFilterArgs,
+): { cells: CatalogCellSummary[]; matchedCount: number } {
   const limit = Math.max(1, Math.min(100, filter.limit ?? MAX_CATALOG_ITEMS));
   const modelNeedle = filter.model?.trim().toLowerCase();
+  const harnessNeedle = filter.harness?.trim().toLowerCase();
   const flowNeedle = filter.flow?.trim().toLowerCase();
-  return cells
-    .filter((c) => {
-      if (filter.tier && c.tier !== filter.tier) return false;
-      if (filter.caseId && c.caseId !== filter.caseId) return false;
-      if (filter.judgingScheme && c.judgingScheme !== filter.judgingScheme) return false;
-      if (modelNeedle) {
-        const hay = `${c.profileName ?? ""} ${c.model ?? ""} ${c.harness}`.toLowerCase();
-        if (!hay.includes(modelNeedle)) return false;
-      }
-      if (flowNeedle) {
-        const hay = `${c.flow}${c.flowVersion ? `@${c.flowVersion}` : ""}`.toLowerCase();
-        if (!hay.includes(flowNeedle)) return false;
-      }
-      return true;
-    })
-    .slice(0, limit)
-    .map((c) => ({
+  const searchNeedle = filter.search?.trim().toLowerCase();
+  const matched = cells.filter((c) => {
+    if (filter.tier && c.tier !== filter.tier) return false;
+    if (filter.caseId && c.caseId !== filter.caseId) return false;
+    if (filter.judgingScheme && c.judgingScheme !== filter.judgingScheme) return false;
+    if (harnessNeedle && c.harness.toLowerCase() !== harnessNeedle) return false;
+    if (modelNeedle) {
+      const hay = `${c.profileName ?? ""} ${c.model ?? ""} ${c.harness}`.toLowerCase();
+      if (!hay.includes(modelNeedle)) return false;
+    }
+    if (flowNeedle) {
+      const hay = `${c.flow}${c.flowVersion ? `@${c.flowVersion}` : ""}`.toLowerCase();
+      if (!hay.includes(flowNeedle)) return false;
+    }
+    if (searchNeedle) {
+      const flowTok = c.flowVersion ? `${c.flow}@${c.flowVersion}` : c.flow;
+      const hay = `${c.evalId} ${c.cellId} ${c.caseId} ${c.label} ${c.profileName ?? ""} ${c.model ?? ""} ${c.harness} ${flowTok} ${c.judgingScheme}`.toLowerCase();
+      if (!hay.includes(searchNeedle)) return false;
+    }
+    return true;
+  });
+  return {
+    matchedCount: matched.length,
+    cells: matched.slice(0, limit).map((c) => ({
       ...c,
       judges: c.judges.slice(0, 8),
-    }));
+    })),
+  };
+}
+
+function extractCellDefectsAndSummaries(cell: ComparisonResponse["cells"][number]): {
+  criticalDefects: Array<{ stage: string; judge: string; severity: string; attribution: string; message: string; evidence: string }>;
+  stageSummaries: Array<{ stage: string; judge: string; summary: string }>;
+} {
+  const criticalDefects: Array<{ stage: string; judge: string; severity: string; attribution: string; message: string; evidence: string }> = [];
+  const stageSummaries: Array<{ stage: string; judge: string; summary: string }> = [];
+  for (const [stage, judgeMap] of Object.entries(cell.stageJudgments)) {
+    for (const [judge, sj] of Object.entries(judgeMap)) {
+      if (sj.summary) {
+        stageSummaries.push({ stage, judge, summary: truncateText(sj.summary, 280) });
+      }
+      for (const d of sj.criticalDefects ?? []) {
+        if (criticalDefects.length < 25) {
+          criticalDefects.push({
+            stage: d.stage || stage,
+            judge,
+            severity: d.severity,
+            attribution: d.attribution,
+            message: truncateText(d.message, 300),
+            evidence: truncateText(d.evidence, 240),
+          });
+        }
+      }
+    }
+  }
+  return { criticalDefects, stageSummaries: stageSummaries.slice(0, 30) };
 }
 
 function compactComparisonPayload(comp: ComparisonResponse): Record<string, unknown> {
+  const mapRiskRow = (r: ComparisonResponse["alignedRisks"][number]) => ({
+    id: r.id,
+    domain: r.domain,
+    catalogSeverity: r.catalogSeverity,
+    title: truncateText(r.title, 120),
+    hasDiff: r.hasDiff,
+    anyTriggered: r.anyTriggered,
+    byCell: Object.fromEntries(
+      Object.entries(r.byCell).map(([k, v]) => [
+        k,
+        {
+          status: v.finding?.status ?? "missing",
+          severity: v.finding?.severity ?? null,
+          effectiveSeverity: v.effectiveSeverity,
+          stagesAffected: v.finding?.stagesAffected ?? [],
+          summary: truncateText(v.finding?.summary, 200),
+          evidence: truncateText(v.finding?.evidence, MAX_EVIDENCE_CHARS),
+          disputeCount: v.disputes.length,
+        },
+      ]),
+    ),
+  });
+
+  const sortedAllRisks = [...comp.alignedRisks].sort((a, b) => {
+    if (a.anyTriggered !== b.anyTriggered) return a.anyTriggered ? -1 : 1;
+    if (a.hasDiff !== b.hasDiff) return a.hasDiff ? -1 : 1;
+    return a.id.localeCompare(b.id);
+  });
+
   return {
     generatedAt: comp.generatedAt,
     cellKeys: comp.cellKeys,
     sameCase: comp.sameCase,
     caseIds: comp.caseIds,
     alignedStages: comp.alignedStages,
-    warnings: comp.warnings.slice(0, 10),
-    cells: comp.cells.map((c) => ({
-      summary: {
-        ...c.summary,
-        judges: c.summary.judges.slice(0, 8),
-      },
-      stages: c.stages.map((s) => ({
-        stageId: s.stageId,
-        visits: s.visits,
-        durationMs: s.durationMs,
-        workCount: s.workCount,
-        worksDone: s.worksDone,
-        worksFailed: s.worksFailed,
-        repairRounds: s.repairRounds,
-        models: s.models,
-        tokensTotal: s.tokensTotal,
-        tokensUncached: s.tokensUncached,
-        tokensCached: s.tokensCached,
-        cacheHitPct: s.cacheHitPct,
-      })),
-      checksPassed: c.checks.filter((ch) => ch.ok).length,
-      checksTotal: c.checks.length,
-    })),
+    warnings: comp.warnings.slice(0, 10).map((w) => truncateText(w, 200)),
+    cells: comp.cells.map((c) => {
+      const { criticalDefects, stageSummaries } = extractCellDefectsAndSummaries(c);
+      return {
+        summary: {
+          ...c.summary,
+          judges: c.summary.judges.slice(0, 8),
+        },
+        stages: c.stages.map((s) => ({
+          stageId: s.stageId,
+          visits: s.visits,
+          durationMs: s.durationMs,
+          workCount: s.workCount,
+          worksDone: s.worksDone,
+          worksFailed: s.worksFailed,
+          repairRounds: s.repairRounds,
+          models: s.models,
+          tokensTotal: s.tokensTotal,
+          tokensUncached: s.tokensUncached,
+          tokensCached: s.tokensCached,
+          cacheHitPct: s.cacheHitPct,
+          works: s.works.slice(0, 40).map((w) => ({
+            seq: w.seq,
+            slug: w.slug,
+            status: w.status,
+            outcome: w.outcome,
+            repairRound: w.repairRound,
+            model: w.model,
+            durationMs: w.durationMs,
+            tokensUncached: w.tokensUncached,
+            error: w.error ? truncateText(w.error, 200) : null,
+          })),
+        })),
+        checks: c.checks.slice(0, 20).map((ch) => ({
+          name: ch.name,
+          ok: ch.ok,
+          exitCode: ch.exitCode,
+          durationMs: ch.durationMs,
+          outputTail: truncateText(ch.outputTail, 400),
+        })),
+        checksPassed: c.checks.filter((ch) => ch.ok).length,
+        checksTotal: c.checks.length,
+        artifacts: c.artifacts.slice(0, 30),
+        criticalDefects,
+        stageSummaries,
+      };
+    }),
     riskDiffs: comp.alignedRisks
-      .filter((r) => comp.cells.length === 1 ? r.anyTriggered : r.hasDiff)
+      .filter((r) => (comp.cells.length === 1 ? r.anyTriggered : r.hasDiff))
       .slice(0, 60)
-      .map((r) => ({
-        id: r.id,
-        domain: r.domain,
-        catalogSeverity: r.catalogSeverity,
-        title: truncateText(r.title, 120),
-        hasDiff: r.hasDiff,
-        anyTriggered: r.anyTriggered,
-        byCell: Object.fromEntries(
-          Object.entries(r.byCell).map(([k, v]) => [
-            k,
-            {
-              status: v.finding?.status ?? "missing",
-              severity: v.finding?.severity ?? null,
-              effectiveSeverity: v.effectiveSeverity,
-              stagesAffected: v.finding?.stagesAffected ?? [],
-              summary: truncateText(v.finding?.summary, 180),
-              evidence: truncateText(v.finding?.evidence, MAX_EVIDENCE_CHARS),
-              disputeCount: v.disputes.length,
-            },
-          ]),
-        ),
-      })),
+      .map(mapRiskRow),
+    ...(comp.cells.length === 1
+      ? { allRisks: sortedAllRisks.slice(0, 60).map(mapRiskRow) }
+      : {}),
     totalRisks: comp.alignedRisks.length,
     totalDiffRisks: comp.alignedRisks.filter((r) => r.hasDiff).length,
+  };
+}
+
+function compactCellDetailPayload(comp: ComparisonResponse): Record<string, unknown> {
+  const cell = comp.cells[0]!;
+  const { criticalDefects, stageSummaries } = extractCellDefectsAndSummaries(cell);
+  const key = cell.summary.key;
+  const risks = comp.alignedRisks
+    .map((r) => {
+      const st = r.byCell[key];
+      return {
+        id: r.id,
+        domain: r.domain,
+        domainTitle: r.domainTitle,
+        catalogSeverity: r.catalogSeverity,
+        title: truncateText(r.title, 140),
+        status: st?.finding?.status ?? "missing",
+        severity: st?.finding?.severity ?? r.catalogSeverity,
+        effectiveSeverity: st?.effectiveSeverity ?? null,
+        stagesAffected: st?.finding?.stagesAffected ?? [],
+        summary: truncateText(st?.finding?.summary, 240),
+        evidence: truncateText(st?.finding?.evidence, MAX_EVIDENCE_CHARS),
+        disputes: (st?.disputes ?? []).slice(0, 5).map((d) => ({
+          judge: d.judge,
+          stage: d.stage,
+          reason: truncateText(d.reason, 240),
+        })),
+      };
+    })
+    .sort((a, b) => {
+      const trigA = a.status === "triggered" ? 1 : 0;
+      const trigB = b.status === "triggered" ? 1 : 0;
+      if (trigA !== trigB) return trigB - trigA;
+      return a.id.localeCompare(b.id);
+    })
+    .slice(0, 60);
+
+  return {
+    summary: { ...cell.summary, judges: cell.summary.judges.slice(0, 8) },
+    stages: cell.stages.map((s) => ({
+      stageId: s.stageId,
+      visits: s.visits,
+      durationMs: s.durationMs,
+      workCount: s.workCount,
+      worksDone: s.worksDone,
+      worksFailed: s.worksFailed,
+      repairRounds: s.repairRounds,
+      models: s.models,
+      harnesses: s.harnesses,
+      tokensTotal: s.tokensTotal,
+      tokensUncached: s.tokensUncached,
+      tokensCached: s.tokensCached,
+      cacheHitPct: s.cacheHitPct,
+      works: s.works.slice(0, 40).map((w) => ({
+        seq: w.seq,
+        slug: w.slug,
+        status: w.status,
+        outcome: w.outcome,
+        repairRound: w.repairRound,
+        model: w.model,
+        durationMs: w.durationMs,
+        tokensUncached: w.tokensUncached,
+        error: w.error ? truncateText(w.error, 200) : null,
+      })),
+    })),
+    criticalDefects,
+    stageSummaries,
+    risks,
+    totalRisks: comp.alignedRisks.length,
+    checks: cell.checks.slice(0, 20).map((ch) => ({
+      name: ch.name,
+      command: truncateText(ch.command, 160),
+      ok: ch.ok,
+      exitCode: ch.exitCode,
+      durationMs: ch.durationMs,
+      outputTail: truncateText(ch.outputTail, 600),
+    })),
+    artifacts: cell.artifacts.slice(0, 50),
+    warnings: comp.warnings.slice(0, 8).map((w) => truncateText(w, 200)),
   };
 }
 
@@ -411,25 +642,36 @@ export function createDdEvalMcpServer(opts?: CreateDdEvalMcpServerOptions): DdEv
     tiers: facets.tiers.slice(0, 20),
     cases: facets.cases.slice(0, 60),
     models: facets.models.slice(0, 60),
+    harnesses: facets.harnesses.slice(0, 20),
     flows: facets.flows.slice(0, 60),
     judgingSchemes: facets.judgingSchemes.slice(0, 20),
     riskIds: facets.riskIds.slice(0, 60),
   });
 
-  const buildConsoleSnapshot = (args: { caseId?: string; tier?: string; cellKeys?: string[] }) => {
+  const buildConsoleSnapshot = (args: CatalogFilterArgs & { riskId?: string; cellKeys?: string[] }) => {
     const live = explorer.getLiveSnapshot();
-    const cat = explorer.getCatalog({ rescan: false });
-    const filtered = filterCatalogRows(cat.cells, {
+    const cat = explorer.getCatalog({
+      rescan: false,
+      riskId: args.riskId,
+      riskStatus: args.riskId ? "triggered" : undefined,
+    });
+    const { cells: filtered, matchedCount } = filterCatalogRows(cat.cells, {
       caseId: args.caseId,
       tier: args.tier,
-      limit: MAX_CATALOG_ITEMS,
+      model: args.model,
+      harness: args.harness,
+      flow: args.flow,
+      judgingScheme: args.judgingScheme,
+      search: args.search,
+      limit: args.limit ?? MAX_CATALOG_ITEMS,
     });
     return {
       live: compactLivePayload(live),
       catalog: {
         resultsDir: cat.resultsDir,
         scannedAt: cat.scannedAt,
-        totalCells: cat.totalCells,
+        totalCells: cat.dbStats?.totalCells ?? cat.totalCells,
+        matchedCells: matchedCount,
         facets: capFacets(cat.facets),
         cells: filtered,
         warnings: cat.warnings.slice(0, 8).map((w) => truncateText(w, 200)),
@@ -439,7 +681,7 @@ export function createDdEvalMcpServer(opts?: CreateDdEvalMcpServerOptions): DdEv
       cliHint: "dd-eval ui",
       rawLive: live,
       rawFiltered: filtered,
-      rawTotal: cat.totalCells,
+      rawTotal: cat.dbStats?.totalCells ?? cat.totalCells,
     };
   };
 
@@ -454,6 +696,12 @@ export function createDdEvalMcpServer(opts?: CreateDdEvalMcpServerOptions): DdEv
       inputSchema: z.object({
         caseId: z.string().min(1).optional().describe("Optional case ID filter"),
         tier: z.string().min(1).optional().describe("Optional tier filter (L1-L5)"),
+        model: z.string().min(1).optional().describe("Optional model/profile filter"),
+        harness: z.string().min(1).optional().describe("Optional harness filter (agy, codex, claude, opencode)"),
+        flow: z.string().min(1).optional().describe("Optional flow filter"),
+        judgingScheme: z.string().min(1).optional().describe("Optional judging scheme filter"),
+        riskId: z.string().min(1).optional().describe("Optional triggered risk ID filter"),
+        search: z.string().min(1).optional().describe("Optional text search"),
         cellKeys: z.array(z.string().min(1)).max(4).optional().describe("Optional cell keys to preselect for comparison"),
       }),
       _meta: uiMetaWithEntrypoints,
@@ -483,40 +731,22 @@ export function createDdEvalMcpServer(opts?: CreateDdEvalMcpServerOptions): DdEv
         tier: z.string().min(1).optional(),
         caseId: z.string().min(1).optional(),
         model: z.string().min(1).optional(),
+        harness: z.string().min(1).optional(),
         flow: z.string().min(1).optional(),
         judgingScheme: z.string().min(1).optional(),
         riskId: z.string().min(1).optional().describe("Filter runs where this risk ID triggered"),
+        search: z.string().min(1).optional(),
         limit: z.number().int().min(1).max(100).optional(),
       }),
       _meta: uiMetaInline,
     },
     async (args) => {
       try {
-        const live = explorer.getLiveSnapshot();
-        const cat = explorer.getCatalog({ rescan: false, riskId: args.riskId, riskStatus: args.riskId ? "triggered" : undefined });
-        const cells = filterCatalogRows(cat.cells, {
-          tier: args.tier,
-          caseId: args.caseId,
-          model: args.model,
-          flow: args.flow,
-          judgingScheme: args.judgingScheme,
-          limit: args.limit ?? 30,
-        });
+        const snap = buildConsoleSnapshot({ ...args, limit: args.limit ?? 50 });
+        const { rawLive, rawFiltered, rawTotal, ...structured } = snap;
         return {
-          content: [{ type: "text", text: formatConsoleMarkdown(live, cells, cat.totalCells, browserServer?.url ?? null) }],
-          structuredContent: {
-            live: compactLivePayload(live),
-            catalog: {
-              resultsDir: cat.resultsDir,
-              scannedAt: cat.scannedAt,
-              totalCells: cat.totalCells,
-              facets: capFacets(cat.facets),
-              cells,
-              warnings: cat.warnings.slice(0, 8).map((w) => truncateText(w, 200)),
-            },
-            browserUrl: browserServer?.url ?? null,
-            cliHint: "dd-eval ui",
-          } as Record<string, unknown>,
+          content: [{ type: "text", text: formatConsoleMarkdown(rawLive, rawFiltered, rawTotal, browserServer?.url ?? null) }],
+          structuredContent: enforceToolPayloadCap(structured as Record<string, unknown>),
         };
       } catch (err) {
         return errorResult(err);
@@ -541,11 +771,11 @@ export function createDdEvalMcpServer(opts?: CreateDdEvalMcpServerOptions): DdEv
         const comp = await explorer.compareCells(args.cellKeys);
         return {
           content: [{ type: "text", text: formatComparisonMarkdown(comp) }],
-          structuredContent: {
+          structuredContent: enforceToolPayloadCap({
             comparison: compactComparisonPayload(comp),
             browserUrl: browserServer?.url ?? null,
             cliHint: "dd-eval ui",
-          } as Record<string, unknown>,
+          }),
         };
       } catch (err) {
         return errorResult(err);
@@ -611,6 +841,12 @@ export function createDdEvalMcpServer(opts?: CreateDdEvalMcpServerOptions): DdEv
       inputSchema: z.object({
         caseId: z.string().min(1).optional(),
         tier: z.string().min(1).optional(),
+        model: z.string().min(1).optional(),
+        harness: z.string().min(1).optional(),
+        flow: z.string().min(1).optional(),
+        judgingScheme: z.string().min(1).optional(),
+        riskId: z.string().min(1).optional(),
+        search: z.string().min(1).optional(),
         rescan: z.boolean().optional(),
       }),
       _meta: appOnlyMeta,
@@ -618,7 +854,7 @@ export function createDdEvalMcpServer(opts?: CreateDdEvalMcpServerOptions): DdEv
     async (args) => {
       try {
         if (args.rescan) explorer.getCatalog({ rescan: true });
-        const snap = buildConsoleSnapshot({ caseId: args.caseId, tier: args.tier });
+        const snap = buildConsoleSnapshot(args);
         const { rawLive, rawFiltered, rawTotal, ...structured } = snap;
         return {
           content: [{ type: "text", text: formatConsoleMarkdown(rawLive, rawFiltered, rawTotal, browserServer?.url ?? null) }],
@@ -647,10 +883,64 @@ export function createDdEvalMcpServer(opts?: CreateDdEvalMcpServerOptions): DdEv
         const comp = await explorer.compareCells(args.cellKeys);
         return {
           content: [{ type: "text", text: formatComparisonMarkdown(comp) }],
-          structuredContent: {
+          structuredContent: enforceToolPayloadCap({
             comparison: compactComparisonPayload(comp),
             browserUrl: browserServer?.url ?? null,
-          } as Record<string, unknown>,
+          }),
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  // 5b. App-only single-eval detail inspector
+  server.registerTool(
+    "dd_eval_ui_cell_detail",
+    {
+      title: "Inspect Single dd-eval Run (App)",
+      description: "App-only endpoint returning rich details for one eval run (metadata, judges, defects, stages/works, risks, checks, artifact list).",
+      annotations: { readOnlyHint: true, openWorldHint: false },
+      inputSchema: z.object({
+        cellKey: z.string().min(1),
+      }),
+      _meta: appOnlyMeta,
+    },
+    async (args) => {
+      try {
+        const comp = await explorer.compareCells([args.cellKey]);
+        return {
+          content: [{ type: "text", text: formatComparisonMarkdown(comp) }],
+          structuredContent: enforceToolPayloadCap({
+            detail: compactCellDetailPayload(comp),
+            browserUrl: browserServer?.url ?? null,
+          }),
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  // 5c. App-only read-only artifact preview (strictly contained, 64 KiB cap)
+  server.registerTool(
+    "dd_eval_ui_read_artifact",
+    {
+      title: "Read dd-eval Artifact (App)",
+      description: "App-only read-only endpoint returning a contained UTF-8 artifact preview (up to 64 KiB) for one eval run.",
+      annotations: { readOnlyHint: true, openWorldHint: false },
+      inputSchema: z.object({
+        cellKey: z.string().min(1),
+        relPath: z.string().min(1),
+      }),
+      _meta: appOnlyMeta,
+    },
+    async (args) => {
+      try {
+        const art = await explorer.readCellArtifact(args.cellKey, args.relPath, 64 * 1024);
+        return {
+          content: [{ type: "text", text: truncateText(art.content, 2000) }],
+          structuredContent: art as unknown as Record<string, unknown>,
         };
       } catch (err) {
         return errorResult(err);

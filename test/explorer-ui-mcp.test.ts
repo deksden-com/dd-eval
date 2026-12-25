@@ -623,6 +623,7 @@ describe("dd-eval Explorer engine, archive cache, SQLite stages", () => {
     expect(filtered.response.totalCells).toBe(1);
     expect(filtered.response.cells[0]!.cellId).toBe("cell_a");
     expect(filtered.response.facets.riskIds).toContain("AUTH-01");
+    expect(filtered.response.facets.harnesses).toEqual(["agy", "codex", "opencode"]);
 
     // Overview SQL aggregations
     const analytics = queryAnalyticsOverview(dbPath, { tier: "L3" });
@@ -757,6 +758,8 @@ describe("dd-eval ui HTTP server & HTML hygiene", () => {
     expect(mcpHtml, "mcp").not.toMatch(/url\(\s*["']?https?:\/\//i);
     expect(mcpHtml, "mcp").not.toMatch(/\bfetch\s*\(|\bnew\s+WebSocket\s*\(/);
     expect(mcpHtml).not.toContain("localStorage");
+    expect(mcpHtml).not.toContain("sessionStorage");
+    expect(mcpHtml).not.toContain("XMLHttpRequest");
   });
 
   it("serves read-only API endpoints with strict CSP and rejects mutations/traversal", async () => {
@@ -912,6 +915,11 @@ describe("dd-eval setup & stdio MCP server", () => {
       const consoleTool = toolsResp.result.tools.find((t) => t.name === "dd_eval_console")!;
       const agyUi = consoleTool._meta?.["com.google.antigravity/ui"] as { entrypoints?: Array<{ type: string }> } | undefined;
       expect(agyUi?.entrypoints?.map((e) => e.type)).toEqual(["aux_pane", "global"]);
+      for (const appOnlyName of ["dd_eval_ui_poll", "dd_eval_ui_compare", "dd_eval_ui_cell_detail", "dd_eval_ui_read_artifact", "dd_eval_ui_open_browser"]) {
+        const t = toolsResp.result.tools.find((tool) => tool.name === appOnlyName);
+        expect(t, appOnlyName).toBeTruthy();
+        expect((t!._meta?.ui as { visibility?: string[] } | undefined)?.visibility, appOnlyName).toEqual(["app"]);
+      }
 
       const resRead = (await send(3, "resources/read", { uri: "ui://dd-eval/console.html" })) as {
         result: { contents: Array<{ mimeType: string; text: string }> };
@@ -945,6 +953,78 @@ describe("dd-eval setup & stdio MCP server", () => {
       })) as { result: { structuredContent: { leaderboard: unknown[]; dbStats: { totalCells: number } } } };
       expect(analyticsCall.result.structuredContent.leaderboard).toHaveLength(2);
       expect(analyticsCall.result.structuredContent.dbStats.totalCells).toBe(3);
+
+      // Filter by harness, flow@version, model, search + verify matchedCells
+      const listByHarness = (await send(8, "tools/call", {
+        name: "dd_eval_list_results",
+        arguments: { harness: "codex" },
+      })) as { result: { structuredContent: { catalog: { matchedCells: number; totalCells: number; cells: Array<{ cellId: string }>; facets: { harnesses: string[] } } } } };
+      expect(listByHarness.result.structuredContent.catalog.cells.map((c) => c.cellId)).toEqual(["cell_b"]);
+      expect(listByHarness.result.structuredContent.catalog.matchedCells).toBe(1);
+      expect(listByHarness.result.structuredContent.catalog.totalCells).toBe(3);
+      expect(listByHarness.result.structuredContent.catalog.facets.harnesses).toEqual(["agy", "codex", "opencode"]);
+
+      const pollBySearch = (await send(9, "tools/call", {
+        name: "dd_eval_ui_poll",
+        arguments: { flow: "sdlc-free", model: "model-a", search: "sdlc-free@1.0" },
+      })) as { result: { structuredContent: { catalog: { matchedCells: number; cells: Array<{ cellId: string }> } } } };
+      expect(pollBySearch.result.structuredContent.catalog.cells.map((c) => c.cellId)).toEqual(["cell_a"]);
+      expect(pollBySearch.result.structuredContent.catalog.matchedCells).toBe(1);
+
+      // Single-eval detail inspector + error path
+      const detailCall = (await send(10, "tools/call", {
+        name: "dd_eval_ui_cell_detail",
+        arguments: { cellKey: fx.keyA },
+      })) as {
+        result: {
+          structuredContent: {
+            detail: {
+              summary: { cellId: string; harness: string };
+              stages: Array<{ stageId: string; works: unknown[] }>;
+              risks: Array<{ id: string; status: string }>;
+              totalRisks: number;
+              stageSummaries: unknown[];
+              checks: Array<{ name: string; ok: boolean }>;
+              artifacts: Array<{ relPath: string }>;
+            };
+          };
+        };
+      };
+      expect(detailCall.result.structuredContent.detail.summary.cellId).toBe("cell_a");
+      expect(detailCall.result.structuredContent.detail.summary.harness).toBe("agy");
+      expect(detailCall.result.structuredContent.detail.stages.some((s) => s.stageId === "plan" && s.works.length > 0)).toBe(true);
+      expect(detailCall.result.structuredContent.detail.risks[0]!.id).toBe("AUTH-01");
+      expect(detailCall.result.structuredContent.detail.risks[0]!.status).toBe("triggered");
+      expect(detailCall.result.structuredContent.detail.totalRisks).toBeGreaterThanOrEqual(2);
+      expect(detailCall.result.structuredContent.detail.stageSummaries.length).toBeGreaterThanOrEqual(1);
+      expect(detailCall.result.structuredContent.detail.checks).toHaveLength(1);
+      expect(detailCall.result.structuredContent.detail.artifacts.some((a) => a.relPath === "diff.patch")).toBe(true);
+
+      const badDetail = (await send(13, "tools/call", {
+        name: "dd_eval_ui_cell_detail",
+        arguments: { cellKey: "nonexistent::cell::direct" },
+      })) as { result: { isError?: boolean } };
+      expect(badDetail.result.isError).toBe(true);
+
+      // Safe artifact preview + traversal + extension rejection
+      const artCall = (await send(11, "tools/call", {
+        name: "dd_eval_ui_read_artifact",
+        arguments: { cellKey: fx.keyA, relPath: "diff.patch" },
+      })) as { result: { isError?: boolean; structuredContent: { content: string } } };
+      expect(artCall.result.isError).toBeFalsy();
+      expect(artCall.result.structuredContent.content).toContain("diff --git");
+
+      const badArtCall = (await send(12, "tools/call", {
+        name: "dd_eval_ui_read_artifact",
+        arguments: { cellKey: fx.keyA, relPath: "../../etc/passwd" },
+      })) as { result: { isError?: boolean } };
+      expect(badArtCall.result.isError).toBe(true);
+
+      const badExtCall = (await send(14, "tools/call", {
+        name: "dd_eval_ui_read_artifact",
+        arguments: { cellKey: fx.keyA, relPath: "flow-home/coordinator.sqlite" },
+      })) as { result: { isError?: boolean } };
+      expect(badExtCall.result.isError).toBe(true);
     } finally {
       child.stdin.end();
       await new Promise<void>((resolve) => {

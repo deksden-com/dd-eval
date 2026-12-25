@@ -1689,6 +1689,7 @@ export function readProjectionCatalog(
       tiers: colDistinct("SELECT DISTINCT tier AS v FROM cells WHERE tier IS NOT NULL"),
       cases: colDistinct("SELECT DISTINCT case_id AS v FROM cells WHERE case_id != ''"),
       models: colDistinct("SELECT DISTINCT model_group AS v FROM cells WHERE model_group != ''"),
+      harnesses: colDistinct("SELECT DISTINCT harness AS v FROM cells WHERE harness != ''"),
       flows: colDistinct("SELECT DISTINCT flow_label AS v FROM cells WHERE flow_label != ''"),
       judgingSchemes: colDistinct("SELECT DISTINCT judging_scheme AS v FROM cells WHERE judging_scheme != ''"),
       riskIds: colDistinct("SELECT DISTINCT risk_id AS v FROM cell_risks WHERE status = 'triggered'"),

@@ -145,6 +145,7 @@ interface CatalogResponse {
     tiers: string[];
     cases: string[];
     models: string[];
+    harnesses?: string[];
     flows: string[];
     judgingSchemes: string[];
     riskIds?: string[];
@@ -391,6 +392,7 @@ const state = {
   filterTier: "",
   filterCase: "",
   filterModels: new Set<string>(),
+  filterHarnesses: new Set<string>(),
   filterFlows: new Set<string>(),
   filterScheme: "",
   filterRiskId: "",
@@ -752,9 +754,11 @@ function getFilteredCatalogCells(): CatalogCellSummary[] {
     if (state.filterCase && c.caseId !== state.filterCase) return false;
     if (state.filterScheme && c.judgingScheme !== state.filterScheme) return false;
     if (state.filterModels.size > 0 && !state.filterModels.has(shortModel(c))) return false;
+    if (state.filterHarnesses.size > 0 && !state.filterHarnesses.has(c.harness)) return false;
     if (state.filterFlows.size > 0 && !state.filterFlows.has(shortFlow(c))) return false;
     if (q) {
-      const hay = `${c.evalId} ${c.cellId} ${c.caseId} ${c.label} ${c.model ?? ""} ${c.profileName ?? ""} ${c.flow} ${c.judgingScheme}`.toLowerCase();
+      const flowTok = c.flowVersion ? `${c.flow}@${c.flowVersion}` : c.flow;
+      const hay = `${c.evalId} ${c.cellId} ${c.caseId} ${c.label} ${c.model ?? ""} ${c.profileName ?? ""} ${c.harness} ${flowTok} ${c.judgingScheme}`.toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
@@ -1004,6 +1008,17 @@ function renderSidebar(): HTMLElement {
     flowRow.appendChild(chip);
   }
 
+  const harnessRow = el("div", { className: "filter-row" });
+  for (const h of facets?.harnesses ?? []) {
+    const chip = el("button", { className: `chip-filter ${state.filterHarnesses.has(h) ? "selected" : ""}`, type: "button", text: h });
+    chip.addEventListener("click", () => {
+      if (state.filterHarnesses.has(h)) state.filterHarnesses.delete(h);
+      else state.filterHarnesses.add(h);
+      render();
+    });
+    harnessRow.appendChild(chip);
+  }
+
   const sameCaseCheck = el("input", { type: "checkbox", checked: state.sameCaseAsBaseline }) as HTMLInputElement;
   sameCaseCheck.addEventListener("change", () => {
     state.sameCaseAsBaseline = sameCaseCheck.checked;
@@ -1025,6 +1040,7 @@ function renderSidebar(): HTMLElement {
       el("div", { className: "filter-row" }, schemeSelect, sortSelect),
       facets?.riskIds && facets.riskIds.length > 0 ? el("div", { className: "filter-row" }, riskSelect) : null,
       facets && facets.models.length > 0 ? modelRow : null,
+      facets?.harnesses && facets.harnesses.length > 0 ? harnessRow : null,
       facets && facets.flows.length > 0 ? flowRow : null,
       state.selectedKeys.length > 0
         ? el("label", { className: "check-label" }, sameCaseCheck, "Same case as baseline")
@@ -1226,6 +1242,26 @@ function renderOverviewTab(comp: ComparisonResponse): HTMLElement {
             )
           : el("span", { className: "muted", text: "No audit" }),
     },
+    {
+      label: "Eval ID",
+      render: (c) => el("span", { className: "mono small muted", text: c.evalId }),
+    },
+    {
+      label: "Harness",
+      render: (c) => el("span", { className: "pill info", text: c.harness }),
+    },
+    {
+      label: "Flow / Commit",
+      render: (c) => el("span", { className: "mono small", text: `${shortFlow(c)}${c.flowCommit ? ` (${c.flowCommit})` : ""}` }),
+    },
+    {
+      label: "Scheme & Auditor",
+      render: (c) => el("span", { className: "mono small", text: `${c.judgingScheme}${c.auditor ? ` · ${c.auditor}` : ""}` }),
+    },
+    {
+      label: "Created",
+      render: (c) => el("span", { className: "small muted num", text: c.createdAt ? `${c.createdAt.slice(0, 16).replace("T", " ")} UTC` : "—" }),
+    },
   ];
 
   const kpiTable = el(
@@ -1290,6 +1326,68 @@ function renderOverviewTab(comp: ComparisonResponse): HTMLElement {
         { className: "panel" },
         el("div", { className: "panel-header" }, el("div", { className: "panel-title", text: "Per-Judge Scores" })),
         el("div", { className: "table-wrap" }, judgeTable),
+      ),
+    );
+  }
+
+  // Critical Defects
+  const defectCount = comp.cells.reduce(
+    (acc, cell) =>
+      acc +
+      Object.values(cell.stageJudgments).reduce(
+        (sAcc, jMap) => sAcc + Object.values(jMap).reduce((jAcc, sj) => jAcc + (sj.criticalDefects?.length ?? 0), 0),
+        0,
+      ),
+    0,
+  );
+  if (defectCount > 0) {
+    const defectCards = comp.cells.map((cell, idx) => {
+      const items: Array<{ stage: string; judge: string; severity: string; attribution: string; message: string; evidence?: string }> = [];
+      for (const [stage, jMap] of Object.entries(cell.stageJudgments)) {
+        for (const [judge, sj] of Object.entries(jMap)) {
+          for (const def of sj.criticalDefects ?? []) {
+            items.push({ stage: def.stage || stage, judge, severity: def.severity, attribution: def.attribution, message: def.message, evidence: def.evidence });
+          }
+        }
+      }
+      return el(
+        "div",
+        { className: "detail-card" },
+        el(
+          "div",
+          { className: "detail-card-head" },
+          el("span", { text: `${idx === 0 ? "BASE" : `#${idx + 1}`} ${shortModel(cell.summary)}` }),
+          el("span", { className: `pill ${items.length > 0 ? "bad" : "ok"}`, text: `${items.length} defects` }),
+        ),
+        ...(items.length === 0
+          ? [el("div", { className: "muted small", text: "No critical defects recorded." })]
+          : items.slice(0, 30).map((def) =>
+              el(
+                "div",
+                { style: "border-top: 1px solid var(--border-subtle); padding-top: 6px;" },
+                el(
+                  "div",
+                  { style: "display: flex; gap: 5px; flex-wrap: wrap; align-items: center; margin-bottom: 3px;" },
+                  el("span", { className: `pill ${def.severity === "critical" ? "bad" : "warn"}`, text: def.severity }),
+                  el("span", { className: "pill", text: def.stage }),
+                  el("span", { className: "pill", text: def.attribution }),
+                  el("span", { className: "mono small muted", text: def.judge }),
+                ),
+                el("div", { className: "evidence-text", text: def.message }),
+                def.evidence ? el("div", { className: "small muted mono", style: "margin-top: 2px;", text: def.evidence }) : null,
+              ),
+            )),
+        items.length > 30
+          ? el("div", { className: "small muted", text: `(+${items.length - 30} more defects)` })
+          : null,
+      );
+    });
+    wrap.appendChild(
+      el(
+        "section",
+        { className: "panel" },
+        el("div", { className: "panel-header" }, el("div", { className: "panel-title", text: `Critical Defects (${defectCount})` })),
+        el("div", { className: "panel-body" }, el("div", { className: "side-grid" }, ...defectCards)),
       ),
     );
   }
