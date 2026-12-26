@@ -3,8 +3,9 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { deriveCellJudgingScheme } from "../archive.js";
 import { loadAssessmentFile } from "../case-loader.js";
+import { readRecentEvalEvents } from "../events.js";
 import { inspectHostSlots } from "../host-slots.js";
-import { inspectEvalStatus } from "../job.js";
+import { inspectEvalStatus, isPidAlive, readContainedLogTail, readJobRecord, readLogTail, resolveContainedLogPath } from "../job.js";
 import { getEffectiveFindingSeverity, loadRiskCatalog } from "../risk-catalog.js";
 import type {
   AssessmentSpec,
@@ -54,6 +55,8 @@ import {
   ExplorerError,
   type ExplorerServiceOptions,
   type IndexSyncResult,
+  type LiveCellDetailResponse,
+  type LiveCellDetailSummary,
   type LiveEvalItem,
   type LiveSnapshotResponse,
 } from "./types.js";
@@ -122,7 +125,8 @@ function listCellArtifacts(cellDir: string): ArtifactEntry[] {
   pushFile(path.join(cellDir, "risk-audit.json"));
 
   const runsDir = path.join(cellDir, "flow-home", "runs");
-  if (fs.existsSync(runsDir)) {
+  const flowHomeDir = path.join(cellDir, "flow-home");
+  if (isContainedRealDir(cellDir, flowHomeDir) && isContainedRealDir(cellDir, runsDir)) {
     const walk = (dir: string, depth: number): void => {
       if (depth > 5 || results.length >= MAX_ARTIFACTS_LIST) return;
       let entries: fs.Dirent[];
@@ -434,6 +438,142 @@ function buildAlignedRisks(
   return { alignedRisks, riskDomains };
 }
 
+function isContainedRealDir(baseDir: string, candidateDir: string): boolean {
+  const rel = path.relative(baseDir, candidateDir);
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return false;
+  try {
+    if (!fs.existsSync(candidateDir)) return false;
+    const lstat = fs.lstatSync(candidateDir);
+    if (!lstat.isDirectory() || lstat.isSymbolicLink()) return false;
+    const realBase = fs.realpathSync(baseDir);
+    const realTarget = fs.realpathSync(candidateDir);
+    const realRel = path.relative(realBase, realTarget);
+    return realRel !== "" && !realRel.startsWith("..") && !path.isAbsolute(realRel);
+  } catch {
+    return false;
+  }
+}
+
+function isContainedRealFile(baseDir: string, candidateFile: string): boolean {
+  const rel = path.relative(baseDir, candidateFile);
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return false;
+  try {
+    const lstat = fs.lstatSync(candidateFile);
+    if (!lstat.isFile() || lstat.isSymbolicLink()) return false;
+    const realBase = fs.realpathSync(baseDir);
+    const realFile = fs.realpathSync(candidateFile);
+    const realRel = path.relative(realBase, realFile);
+    return realRel !== "" && !realRel.startsWith("..") && !path.isAbsolute(realRel);
+  } catch {
+    return false;
+  }
+}
+
+function assertSafeSingleSegment(raw: string, fieldName: string): void {
+  if (
+    !raw ||
+    raw === "." ||
+    raw === ".." ||
+    raw.includes("/") ||
+    raw.includes("\\") ||
+    raw.includes("\0") ||
+    path.isAbsolute(raw)
+  ) {
+    throw new ExplorerError(`Invalid ${fieldName}: "${raw}"`, 400);
+  }
+}
+
+function resolveContainedLiveDir(evalDirOrId: string, resultsDir: string, slotsFile?: string): string {
+  const raw = evalDirOrId.trim();
+  if (!raw || raw.includes("\0")) {
+    throw new ExplorerError("Live eval identifier is required", 400);
+  }
+
+  // 1. Exact match against active host-slot holders
+  const hostSlots = inspectHostSlots(slotsFile);
+  const resolvedCandidate = path.resolve(raw);
+  const resultsBase = path.resolve(resultsDir);
+  for (const holder of hostSlots.holders) {
+    const holderDir = path.resolve(holder.evalDir);
+    const holderRel = path.relative(resultsBase, holderDir);
+    const holderInResults = holderRel !== "" && !holderRel.startsWith("..") && !path.isAbsolute(holderRel);
+    const matches =
+      holderDir === resolvedCandidate ||
+      holder.evalId === raw ||
+      (holderInResults && path.basename(holderDir) === raw);
+    if (matches) {
+      try {
+        const st = fs.lstatSync(holderDir);
+        if (st.isDirectory() && !st.isSymbolicLink()) return holderDir;
+      } catch {
+        // continue checking
+      }
+    }
+  }
+
+  // 2. Direct non-symlink child directory inside resultsDir containing job.json or eval-state.json
+  const hasPathSep = raw.includes("/") || raw.includes("\\") || path.isAbsolute(raw);
+  if (hasPathSep) {
+    let candidatePath = resolvedCandidate;
+    if (!path.isAbsolute(raw)) {
+      const normalizedParts = raw.replace(/\\/g, "/").split("/").filter(Boolean);
+      const resultsName = path.basename(resultsBase);
+      if (normalizedParts.length === 2 && normalizedParts[0] === resultsName) {
+        candidatePath = path.resolve(path.dirname(resultsBase), normalizedParts[0]!, normalizedParts[1]!);
+      }
+    }
+    const rel = path.relative(resultsBase, candidatePath);
+    if (!rel || rel.startsWith("..") || path.isAbsolute(rel) || rel.includes(path.sep)) {
+      throw new ExplorerError("Live eval directory escapes results root", 403);
+    }
+    if (!fs.existsSync(candidatePath)) {
+      throw new ExplorerError(`Live eval directory not found: ${raw}`, 404);
+    }
+    const st = fs.lstatSync(candidatePath);
+    if (!st.isDirectory() || st.isSymbolicLink()) {
+      throw new ExplorerError("Live eval directory must be a non-symlink directory", 403);
+    }
+    if (
+      !fs.existsSync(path.join(candidatePath, "job.json")) &&
+      !fs.existsSync(path.join(candidatePath, "eval-state.json"))
+    ) {
+      throw new ExplorerError(`Directory does not contain job.json or eval-state.json: ${raw}`, 404);
+    }
+    return candidatePath;
+  }
+
+  assertSafeSingleSegment(raw, "evalDir");
+  const direct = path.join(resultsDir, raw);
+  if (fs.existsSync(direct)) {
+    const st = fs.lstatSync(direct);
+    if (st.isDirectory() && !st.isSymbolicLink()) {
+      if (
+        fs.existsSync(path.join(direct, "job.json")) ||
+        fs.existsSync(path.join(direct, "eval-state.json"))
+      ) {
+        return direct;
+      }
+    }
+  }
+
+  // 3. Match by evalId inside direct child dirs of resultsDir
+  if (fs.existsSync(resultsDir)) {
+    for (const entry of fs.readdirSync(resultsDir, { withFileTypes: true })) {
+      if (!entry.isDirectory() || entry.name === "archives") continue;
+      const full = path.join(resultsDir, entry.name);
+      try {
+        if (fs.lstatSync(full).isSymbolicLink()) continue;
+      } catch {
+        continue;
+      }
+      const evState = readJsonSafe<{ evalId?: string }>(path.join(full, "eval-state.json"));
+      if (evState?.evalId === raw) return path.resolve(full);
+    }
+  }
+
+  throw new ExplorerError(`Live eval not found: ${raw}`, 404);
+}
+
 export interface EvalExplorerService {
   readonly resultsDir: string;
   readonly casesDir: string;
@@ -443,6 +583,8 @@ export interface EvalExplorerService {
   getCatalog(opts?: { rescan?: boolean; rebuild?: boolean } & CatalogQueryFilter): CatalogResponse;
   getAnalytics(filter?: { tier?: string; caseId?: string; judgingScheme?: string; rebuild?: boolean }): AnalyticsResponse;
   getLiveSnapshot(): LiveSnapshotResponse;
+  getLiveEvalDetail(evalDirOrId: string, cellId?: string): LiveCellDetailResponse;
+  readLiveArtifact(evalDirOrId: string, relPath: string, cellId?: string, maxBytes?: number): ArtifactReadResult;
   compareCells(cellKeys: string[]): Promise<ComparisonResponse>;
   readCellArtifact(cellKey: string, relPath: string, maxBytes?: number): Promise<ArtifactReadResult>;
 }
@@ -650,6 +792,7 @@ export function createEvalExplorerService(opts?: ExplorerServiceOptions): EvalEx
     },
 
     getLiveSnapshot() {
+      const nowMs = Date.now();
       const hostSlots = inspectHostSlots(slotsFile);
       const warnings: string[] = [];
       const activeByDir = new Map<string, { evalId: string; pids: Set<number> }>();
@@ -661,14 +804,45 @@ export function createEvalExplorerService(opts?: ExplorerServiceOptions): EvalEx
         activeByDir.set(dir, cur);
       }
 
+      // Also discover active detached run/resume/audit/rejudge jobs via job.json
+      if (fs.existsSync(resultsDir)) {
+        try {
+          for (const entry of fs.readdirSync(resultsDir, { withFileTypes: true })) {
+            if (!entry.isDirectory() || entry.name === "archives") continue;
+            const full = path.join(resultsDir, entry.name);
+            try {
+              if (fs.lstatSync(full).isSymbolicLink()) continue;
+            } catch {
+              continue;
+            }
+            const job = readJobRecord(full);
+            if (!job || job.status !== "running") continue;
+            if (job.pid !== process.pid && !isPidAlive(job.pid)) continue;
+            const resolved = path.resolve(full);
+            const cur = activeByDir.get(resolved) ?? { evalId: path.basename(resolved), pids: new Set<number>() };
+            cur.pids.add(job.pid);
+            activeByDir.set(resolved, cur);
+          }
+        } catch (err) {
+          warnings.push(`Unable to scan live jobs in ${resultsDir}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+
       const activeEvals: LiveEvalItem[] = [];
       for (const [evalDir, info] of activeByDir.entries()) {
         try {
+          const status = inspectEvalStatus(evalDir, { slotsFile });
+          const startedAt = status.job?.startedAt ?? null;
+          const startedMs = startedAt ? Date.parse(startedAt) : NaN;
+          const elapsedSec = Number.isFinite(startedMs) ? Math.max(0, (nowMs - startedMs) / 1000) : null;
           activeEvals.push({
-            evalId: info.evalId,
+            evalId: status.evalId ?? info.evalId,
             evalDir,
             pids: Array.from(info.pids).sort((a, b) => a - b),
-            status: inspectEvalStatus(evalDir),
+            command: status.job?.command ?? null,
+            startedAt,
+            elapsedSec,
+            status,
           });
         } catch (err) {
           warnings.push(
@@ -677,11 +851,222 @@ export function createEvalExplorerService(opts?: ExplorerServiceOptions): EvalEx
         }
       }
 
+      activeEvals.sort((a, b) => (b.startedAt ?? "").localeCompare(a.startedAt ?? "") || a.evalDir.localeCompare(b.evalDir));
+
       return {
-        updatedAt: new Date().toISOString(),
+        updatedAt: new Date(nowMs).toISOString(),
         hostSlots,
         activeEvals,
         warnings,
+      };
+    },
+
+    getLiveEvalDetail(evalDirOrId, cellId) {
+      const target = resolveContainedLiveDir(evalDirOrId, resultsDir, slotsFile);
+      const nowMs = Date.now();
+      const status = inspectEvalStatus(target, { slotsFile });
+      const warnings: string[] = [];
+      const evalState = readJsonSafe<{
+        evalId?: string;
+        caseId?: string;
+        caseTier?: string | null;
+        createdAt?: string;
+        artifacts?: CellEvalArtifact[];
+      }>(path.join(target, "eval-state.json"));
+
+      const command = status.job?.command ?? null;
+      const startedAt = status.job?.startedAt ?? evalState?.createdAt ?? null;
+      const startedMs = startedAt ? Date.parse(startedAt) : NaN;
+      const elapsedSec = Number.isFinite(startedMs) ? Math.max(0, (nowMs - startedMs) / 1000) : null;
+      const pidSet = new Set<number>();
+      if (status.job && status.job.status === "running" && isPidAlive(status.job.pid)) {
+        pidSet.add(status.job.pid);
+      }
+      let matchingHolderEvalId: string | null = null;
+      for (const h of status.hostSlots.holders) {
+        if (path.resolve(h.evalDir) === target) {
+          pidSet.add(h.pid);
+          if (!matchingHolderEvalId && h.evalId) matchingHolderEvalId = h.evalId;
+        }
+      }
+
+      const trimmedCellId = cellId?.trim() || "";
+      if (trimmedCellId) {
+        assertSafeSingleSegment(trimmedCellId, "cellId");
+      }
+      const selectedCellMeta = trimmedCellId
+        ? status.cells.find((c) => c.cellId === trimmedCellId) ?? null
+        : command === "audit" || command === "rejudge"
+          ? null
+          : status.cells[0] ?? null;
+
+      if (trimmedCellId && !selectedCellMeta) {
+        throw new ExplorerError(`Unknown live cell "${trimmedCellId}" in ${target}`, 404);
+      }
+      const selectedCellId = selectedCellMeta?.cellId ?? null;
+
+      let stages: LiveCellDetailResponse["stages"] = [];
+      let activeWorks: LiveCellDetailResponse["activeWorks"] = [];
+      let checks: CheckResult[] = [];
+      const artifacts: ArtifactEntry[] = [];
+      let cellSummary: LiveCellDetailSummary | null = null;
+
+      const safeLogPath = resolveContainedLogPath(target, status.job?.logPath);
+      if (status.job?.logPath && !safeLogPath) {
+        warnings.push("Eval log path escapes eval directory and was omitted.");
+      }
+      if (safeLogPath && fs.existsSync(safeLogPath)) {
+        try {
+          const st = fs.lstatSync(safeLogPath);
+          if (st.isFile() && !st.isSymbolicLink()) {
+            artifacts.push({ relPath: "__eval__/eval.log", kind: "other", label: "eval.log", sizeBytes: st.size });
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      if (selectedCellMeta && selectedCellId) {
+        assertSafeSingleSegment(selectedCellId, "cellId");
+        const cellDir = path.join(target, "cells", selectedCellId);
+        const cellDirSafe = isContainedRealDir(target, cellDir);
+
+        if (cellDirSafe) {
+          const flowHomeDir = path.join(cellDir, "flow-home");
+          const dbPath = path.join(flowHomeDir, "coordinator.sqlite");
+          if (isContainedRealDir(cellDir, flowHomeDir) && isContainedRealFile(cellDir, dbPath)) {
+            try {
+              const isCellRunning = status.evalStatus === "running" && selectedCellMeta.runStatus === "running";
+              stages = readCellStageBreakdown(dbPath, isCellRunning ? { liveNowMs: nowMs } : undefined).stages;
+              activeWorks = stages
+                .flatMap((s) => s.works)
+                .filter((w) => w.status === "running" || w.status === "waiting_children")
+                .sort((a, b) => a.seq - b.seq);
+            } catch (err) {
+              warnings.push(
+                `Failed reading coordinator.sqlite for ${selectedCellId}: ${err instanceof Error ? err.message : String(err)}`,
+              );
+            }
+          }
+          artifacts.push(...listCellArtifacts(cellDir));
+        }
+
+        const stateArt = evalState?.artifacts?.find((a) => a.cell?.id === selectedCellId);
+        if (stateArt && Array.isArray(stateArt.checks)) {
+          checks = stateArt.checks;
+        }
+
+        let tokensTotal: number | null = null;
+        let tokensInput: number | null = null;
+        let tokensCached: number | null = null;
+        let tokensUncached: number | null = null;
+        let tokensOutput: number | null = null;
+        let repairRounds = 0;
+        let stageDurMs = 0;
+        for (const st of stages) {
+          stageDurMs += st.durationMs;
+          repairRounds += st.repairRounds;
+          if (st.tokensTotal !== null) tokensTotal = (tokensTotal ?? 0) + st.tokensTotal;
+          if (st.tokensInput !== null) tokensInput = (tokensInput ?? 0) + st.tokensInput;
+          if (st.tokensCached !== null) tokensCached = (tokensCached ?? 0) + st.tokensCached;
+          if (st.tokensUncached !== null) tokensUncached = (tokensUncached ?? 0) + st.tokensUncached;
+          if (st.tokensOutput !== null) tokensOutput = (tokensOutput ?? 0) + st.tokensOutput;
+        }
+        const cacheHitPct =
+          tokensInput !== null && tokensInput > 0 && tokensCached !== null
+            ? round1((tokensCached / tokensInput) * 100)
+            : null;
+        const durationSec = stageDurMs > 0 ? round1(stageDurMs / 1000) : null;
+
+        cellSummary = {
+          cellId: selectedCellMeta.cellId,
+          label: selectedCellMeta.label,
+          harness: selectedCellMeta.harness ?? null,
+          model: selectedCellMeta.model ?? null,
+          effort: selectedCellMeta.effort ?? null,
+          modelRevision: selectedCellMeta.modelRevision ?? null,
+          profileName: selectedCellMeta.profileName ?? null,
+          flow: selectedCellMeta.flow ?? null,
+          stage: selectedCellMeta.stage,
+          runStatus: selectedCellMeta.runStatus,
+          worksDone: selectedCellMeta.worksDone,
+          worksRunning: selectedCellMeta.worksRunning,
+          worksPending: selectedCellMeta.worksPending,
+          worksFailed: selectedCellMeta.worksFailed,
+          repairRounds,
+          checksPassed: selectedCellMeta.checksPassed,
+          checksTotal: selectedCellMeta.checksTotal,
+          durationSec,
+          tokensTotal,
+          tokensInput,
+          tokensCached,
+          tokensUncached,
+          tokensOutput,
+          cacheHitPct,
+          ...(selectedCellMeta.error ? { error: selectedCellMeta.error } : {}),
+        };
+      }
+
+      return {
+        updatedAt: new Date(nowMs).toISOString(),
+        evalId: status.evalId ?? evalState?.evalId ?? matchingHolderEvalId ?? null,
+        evalDir: target,
+        command,
+        evalStatus: status.evalStatus,
+        caseId: status.caseId ?? evalState?.caseId ?? null,
+        tier: evalState?.caseTier ?? null,
+        pids: Array.from(pidSet).sort((a, b) => a - b),
+        startedAt,
+        elapsedSec: elapsedSec !== null ? round1(elapsedSec) : null,
+        expectedCells: status.expectedCells,
+        completedCells: status.completedCells,
+        cellId: selectedCellId,
+        cell: cellSummary,
+        allCells: status.cells,
+        stages,
+        activeWorks,
+        checks,
+        judging: status.judging,
+        recentEvents: readRecentEvalEvents(target, 30),
+        artifacts,
+        logTail: safeLogPath ? readLogTail(safeLogPath, 80) : [],
+        warnings,
+      };
+    },
+
+    readLiveArtifact(evalDirOrId, relPath, cellId, maxBytes = 64 * 1024) {
+      const target = resolveContainedLiveDir(evalDirOrId, resultsDir, slotsFile);
+      if (relPath === "__eval__/eval.log") {
+        const job = readJobRecord(target);
+        const logPath = resolveContainedLogPath(target, job?.logPath);
+        if (!logPath) {
+          throw new ExplorerError("Eval log path escapes eval directory", 403);
+        }
+        const read = readContainedLogTail(logPath, maxBytes);
+        return {
+          cellKey: `live::${path.basename(target)}`,
+          relPath: "__eval__/eval.log",
+          sizeBytes: read.sizeBytes,
+          truncated: read.truncated,
+          content: read.content,
+        };
+      }
+      const trimmedCellId = cellId?.trim() ?? "";
+      if (!trimmedCellId) {
+        throw new ExplorerError("cellId is required for cell artifacts", 400);
+      }
+      assertSafeSingleSegment(trimmedCellId, "cellId");
+      const cellDir = path.join(target, "cells", trimmedCellId);
+      if (!isContainedRealDir(target, cellDir)) {
+        throw new ExplorerError(`Live cell artifacts unavailable for ${trimmedCellId}`, 404);
+      }
+      const read = readContainedTextFile(cellDir, relPath, maxBytes);
+      return {
+        cellKey: `live::${path.basename(target)}::${trimmedCellId}`,
+        relPath: read.relPath,
+        sizeBytes: read.sizeBytes,
+        truncated: read.truncated,
+        content: read.content,
       };
     },
 

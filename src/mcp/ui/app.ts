@@ -4,32 +4,118 @@ import {
   applyHostStyleVariables,
 } from "@modelcontextprotocol/ext-apps";
 
+interface EvalEventItem {
+  timestamp: string;
+  evalId?: string;
+  type: string;
+  cellId?: string;
+  judge?: string;
+  message?: string;
+}
+
+interface JudgeProgressItem {
+  judgeSlug: string;
+  cachedCells: number;
+  expectedCells: number;
+  reportReady: boolean;
+}
+
+interface LiveCellItem {
+  cellId: string;
+  label: string;
+  harness?: string | null;
+  model?: string | null;
+  effort?: string | null;
+  modelRevision?: string | null;
+  profileName?: string | null;
+  flow?: string | null;
+  stage: string | null;
+  runStatus: string;
+  worksDone: number;
+  worksRunning: number;
+  worksPending: number;
+  worksFailed: number;
+  activeWorkSlugs?: string[];
+  checksPassed: number;
+  checksTotal: number;
+  error?: string;
+}
+
 interface LivePayload {
   updatedAt: string;
   hostSlots: { activeCellSlots: number; activeJudgeSlots: number };
   activeEvals: Array<{
     evalId: string;
+    evalDir: string;
     pids: number[];
+    command?: string | null;
+    startedAt?: string | null;
+    elapsedSec?: number | null;
     status: {
       evalStatus: string;
       caseId: string | null;
       expectedCells: number;
       completedCells: number;
-      cells: Array<{
-        cellId: string;
-        label: string;
-        stage: string | null;
-        runStatus: string;
-        worksDone: number;
-        worksRunning: number;
-        worksPending: number;
-        worksFailed: number;
-        checksPassed: number;
-        checksTotal: number;
-      }>;
+      cells: LiveCellItem[];
+      judging?: JudgeProgressItem[];
+      recentEvents?: EvalEventItem[];
       logTail: string[];
     };
   }>;
+  warnings: string[];
+}
+
+interface LiveCellDetailSummary {
+  cellId: string;
+  label: string;
+  harness: string | null;
+  model: string | null;
+  effort: string | null;
+  modelRevision: string | null;
+  profileName: string | null;
+  flow: string | null;
+  stage: string | null;
+  runStatus: string;
+  worksDone: number;
+  worksRunning: number;
+  worksPending: number;
+  worksFailed: number;
+  repairRounds: number;
+  checksPassed: number;
+  checksTotal: number;
+  durationSec: number | null;
+  tokensTotal: number | null;
+  tokensInput: number | null;
+  tokensCached: number | null;
+  tokensUncached: number | null;
+  tokensOutput: number | null;
+  cacheHitPct: number | null;
+  error?: string;
+}
+
+interface LiveCellDetailPayload {
+  updatedAt: string;
+  evalId: string | null;
+  evalDir: string;
+  command: string | null;
+  evalStatus: string;
+  caseId: string | null;
+  tier: string | null;
+  pids: number[];
+  startedAt: string | null;
+  elapsedSec: number | null;
+  expectedCells: number;
+  completedCells: number;
+  cellId: string | null;
+  cell: LiveCellDetailSummary | null;
+  allCells: LiveCellItem[];
+  stages: StageItem[];
+  activeWorks: WorkItem[];
+  checks: DetailCheck[];
+  judging: JudgeProgressItem[];
+  recentEvents: EvalEventItem[];
+  artifacts: ArtifactEntry[];
+  logTail: string[];
   warnings: string[];
 }
 
@@ -100,6 +186,7 @@ interface CatalogPayload {
 interface WorkItem {
   seq: number;
   slug: string;
+  stageId?: string;
   status: string;
   outcome: string | null;
   repairRound: number;
@@ -214,6 +301,7 @@ interface ArtifactReadResult {
 
 interface ToolSnapshot {
   live?: LivePayload;
+  liveDetail?: LiveCellDetailPayload;
   catalog?: CatalogPayload;
   comparison?: CompactComparison;
   detail?: CellDetailPayload;
@@ -223,9 +311,20 @@ interface ToolSnapshot {
 }
 
 const state = {
-  tab: "live" as "live" | "results" | "detail" | "compare",
+  tab: "live" as "live" | "live-detail" | "results" | "detail" | "compare",
   detailSubtab: "summary" as "summary" | "stages" | "risks" | "files",
+  liveSubtab: "overview" as "overview" | "stages" | "files" | "logs",
+  initialTabChosen: false,
   live: null as LivePayload | null,
+  liveDetail: null as LiveCellDetailPayload | null,
+  liveEvalDir: "",
+  liveCellId: "",
+  loadingLiveDetail: false,
+  expandedLiveStages: new Set<string>(),
+  expandedLiveChecks: new Set<string>(),
+  liveArtifactPath: "",
+  liveArtifactData: null as ArtifactReadResult | { error: string } | null,
+  loadingLiveArtifact: false,
   catalog: null as CatalogPayload | null,
   comparison: null as CompactComparison | null,
   detail: null as CellDetailPayload | null,
@@ -256,6 +355,9 @@ const state = {
   statusMsg: "",
   errorMsg: "",
   pollSeq: 0,
+  liveDetailSeq: 0,
+  liveArtifactSeq: 0,
+  livePollPaused: false,
   compareSeq: 0,
   detailSeq: 0,
   artifactSeq: 0,
@@ -364,8 +466,11 @@ function ingestSnapshot(data: ToolSnapshot | undefined): void {
     state.selectedKeys = data.selectedKeys.slice(0, 4);
   }
   if (data.browserUrl) state.browserUrl = data.browserUrl;
-  if (data.live && data.live.activeEvals.length === 0 && !data.comparison && state.tab === "live") {
-    state.tab = "results";
+  if (!state.initialTabChosen && data.live) {
+    state.initialTabChosen = true;
+    if (data.live.activeEvals.length === 0 && !data.comparison && state.tab === "live") {
+      state.tab = "results";
+    }
   }
   render();
 }
@@ -413,6 +518,124 @@ async function pollNow(rescan = false): Promise<void> {
     if (seq !== state.pollSeq) return;
     state.errorMsg = err instanceof Error ? err.message : String(err);
     render();
+  }
+}
+
+async function openLiveDetail(evalDir: string, cellId?: string): Promise<void> {
+  if (!state.connected) return;
+  const targetCell = cellId ?? "";
+  if (state.tab === "live-detail" && state.liveEvalDir === evalDir && state.liveCellId === targetCell && state.liveDetail) {
+    return;
+  }
+  const changingEval = state.liveEvalDir !== evalDir;
+  const changingCell = changingEval || targetCell !== state.liveCellId;
+  state.navSeq += 1;
+  state.liveArtifactSeq += 1;
+  state.loadingLiveArtifact = false;
+  state.livePollPaused = false;
+  state.liveEvalDir = evalDir;
+  state.liveCellId = targetCell;
+  state.tab = "live-detail";
+  if (changingCell) {
+    if (changingEval) state.liveSubtab = "overview";
+    state.liveDetail = null;
+    state.expandedLiveStages.clear();
+    state.expandedLiveChecks.clear();
+    state.liveArtifactPath = "";
+    state.liveArtifactData = null;
+  }
+  state.loadingLiveDetail = true;
+  state.errorMsg = "";
+  render();
+  await fetchLiveDetail(true);
+}
+
+function fmtTimeSafe(raw?: string | null): string {
+  if (!raw) return "—";
+  const d = new Date(raw);
+  return Number.isNaN(d.getTime()) ? "—" : d.toLocaleTimeString();
+}
+
+async function fetchLiveDetail(autoExpandActive: boolean): Promise<void> {
+  if (!state.connected || !state.liveEvalDir || state.tab !== "live-detail") return;
+  const seq = ++state.liveDetailSeq;
+  try {
+    const args: Record<string, string> = { evalDir: state.liveEvalDir };
+    if (state.liveCellId) args.cellId = state.liveCellId;
+    const res = await app.callServerTool({
+      name: "dd_eval_ui_live_detail",
+      arguments: args,
+    });
+    if (seq !== state.liveDetailSeq || state.tab !== "live-detail") return;
+    const errText = extractToolErrorText(res, "Failed loading live eval detail");
+    if (errText) {
+      state.errorMsg = errText;
+      if (/\b(403|404)\b|not found|escapes|symlink|Invalid/i.test(errText)) {
+        state.livePollPaused = true;
+      }
+      return;
+    }
+    state.livePollPaused = false;
+    const sc = res.structuredContent as unknown as ToolSnapshot | undefined;
+    if (sc?.liveDetail) {
+      state.liveDetail = sc.liveDetail;
+      if (sc.liveDetail.cellId) state.liveCellId = sc.liveDetail.cellId;
+      if (autoExpandActive && state.expandedLiveStages.size === 0) {
+        const activeStage = sc.liveDetail.cell?.stage;
+        if (activeStage && sc.liveDetail.stages.some((st) => st.stageId === activeStage)) {
+          state.expandedLiveStages.add(activeStage);
+        } else if (sc.liveDetail.stages.length > 0) {
+          state.expandedLiveStages.add(sc.liveDetail.stages[sc.liveDetail.stages.length - 1]!.stageId);
+        }
+      }
+    }
+    if (sc?.browserUrl) state.browserUrl = sc.browserUrl;
+    state.errorMsg = "";
+  } catch (err) {
+    if (seq !== state.liveDetailSeq || state.tab !== "live-detail") return;
+    const msg = err instanceof Error ? err.message : String(err);
+    state.errorMsg = msg;
+    if (/\b(403|404)\b|not found|escapes|symlink|Invalid/i.test(msg)) {
+      state.livePollPaused = true;
+    }
+  } finally {
+    if (seq === state.liveDetailSeq && state.tab === "live-detail") {
+      state.loadingLiveDetail = false;
+      render();
+    }
+  }
+}
+
+async function loadLiveArtifact(relPath: string): Promise<void> {
+  if (!state.connected || !state.liveEvalDir || !relPath) return;
+  state.liveArtifactPath = relPath;
+  state.liveArtifactData = null;
+  state.loadingLiveArtifact = true;
+  render();
+
+  const seq = ++state.liveArtifactSeq;
+  try {
+    const args: Record<string, string> = { evalDir: state.liveEvalDir, relPath };
+    if (relPath !== "__eval__/eval.log" && state.liveCellId) args.cellId = state.liveCellId;
+    const res = await app.callServerTool({
+      name: "dd_eval_ui_read_live_artifact",
+      arguments: args,
+    });
+    if (seq !== state.liveArtifactSeq) return;
+    if (res.isError) {
+      const msg = res.content?.find((b) => b.type === "text")?.text ?? "Failed reading live artifact";
+      state.liveArtifactData = { error: msg };
+    } else if (res.structuredContent) {
+      state.liveArtifactData = res.structuredContent as unknown as ArtifactReadResult;
+    }
+  } catch (err) {
+    if (seq !== state.liveArtifactSeq) return;
+    state.liveArtifactData = { error: err instanceof Error ? err.message : String(err) };
+  } finally {
+    if (seq === state.liveArtifactSeq) {
+      state.loadingLiveArtifact = false;
+      render();
+    }
   }
 }
 
@@ -540,17 +763,20 @@ function isSafeLocalBrowserUrl(raw: string): boolean {
   }
 }
 
-async function openFullBrowser(keys?: string[], tab?: string): Promise<void> {
+async function openFullBrowser(keys?: string[], tab?: string, liveEval?: string, liveCell?: string): Promise<void> {
   if (!state.connected) return;
   state.statusMsg = "Starting browser…";
   render();
   try {
+    const args: Record<string, unknown> = {
+      cellKeys: keys ?? (state.tab === "detail" && state.detailKey ? [state.detailKey] : state.selectedKeys),
+      tab: tab ?? (state.tab === "live" || state.tab === "live-detail" ? "live" : "overview"),
+    };
+    if (liveEval) args.liveEval = liveEval;
+    if (liveCell) args.liveCell = liveCell;
     const res = await app.callServerTool({
       name: "dd_eval_ui_open_browser",
-      arguments: {
-        cellKeys: keys ?? (state.tab === "detail" && state.detailKey ? [state.detailKey] : state.selectedKeys),
-        tab: tab ?? (state.tab === "live" ? "live" : "overview"),
-      },
+      arguments: args,
     });
     const errText = extractToolErrorText(res, "Failed starting local browser");
     if (errText) {
@@ -615,6 +841,27 @@ function riskStatusBadge(status: string, sev: string | null, effSev: string | nu
   return el("span", { className: "pill warn", text: status === "missing" ? "—" : "N/E" });
 }
 
+function runStatusPill(status: string): HTMLElement {
+  const cls =
+    status === "completed" || status === "done"
+      ? "ok"
+      : status === "running" || status === "waiting_children"
+        ? "info"
+        : status === "failed" || status === "interrupted"
+          ? "bad"
+          : "warn";
+  return el("span", { className: `pill ${cls}`, text: status });
+}
+
+function formatLiveCellModel(c: { profileName?: string | null; model?: string | null; effort?: string | null; modelRevision?: string | null; harness?: string | null }): string {
+  const parts: string[] = [];
+  const head = c.profileName || c.model || c.harness || "";
+  if (c.model && c.model !== head) parts.push(c.model);
+  if (c.modelRevision) parts.push(`rev ${c.modelRevision}`);
+  if (c.effort) parts.push(`effort: ${c.effort}`);
+  return parts.join(" · ");
+}
+
 function renderLive(): HTMLElement {
   const live = state.live;
   if (!live) return el("div", { className: "card empty", text: "Waiting for host slot snapshot…" });
@@ -626,15 +873,28 @@ function renderLive(): HTMLElement {
       el(
         "div",
         { className: "card-head" },
-        el("span", { text: `Host Slots: ${hs.activeCellSlots} cell · ${hs.activeJudgeSlots} judge` }),
+        el(
+          "div",
+          { className: "row", style: "gap: 6px;" },
+          el("span", { text: `Host Slots: ${hs.activeCellSlots} cell · ${hs.activeJudgeSlots} judge` }),
+          el("span", { className: "pill info", text: "auto 6s" }),
+        ),
         el("span", { className: "muted num", text: new Date(live.updatedAt).toLocaleTimeString() }),
       ),
     ),
   ];
+  for (const w of live.warnings) nodes.push(el("div", { className: "banner", text: w }));
   if (live.activeEvals.length === 0) {
     nodes.push(el("div", { className: "card empty", text: "No active dd-eval runs right now. Switch to Results to browse completed evals." }));
   } else {
     for (const ev of live.activeEvals) {
+      const viewEvalBtn = el("button", { className: "btn primary sm", type: "button", text: "View Eval" });
+      viewEvalBtn.addEventListener("click", () => void openLiveDetail(ev.evalDir));
+      const metaParts = [
+        ev.elapsedSec != null ? fmtDur(ev.elapsedSec) : null,
+        ev.pids.length > 0 ? `pid ${ev.pids.join(",")}` : null,
+        ev.evalId,
+      ].filter(Boolean);
       nodes.push(
         el(
           "div",
@@ -642,37 +902,513 @@ function renderLive(): HTMLElement {
           el(
             "div",
             { className: "card-head" },
-            el("span", { className: "mono", text: `${ev.status.caseId ?? ev.evalId}` }),
-            el("span", { className: "pill info", text: `${ev.status.evalStatus} (${ev.status.completedCells}/${ev.status.expectedCells})` }),
-          ),
-          el(
-            "div",
-            { className: "table-wrap" },
             el(
-              "table",
-              {},
-              el("thead", {}, el("tr", {}, el("th", { text: "Cell" }), el("th", { text: "Stage" }), el("th", { text: "Works" }), el("th", { text: "Checks" }))),
-              el(
-                "tbody",
-                {},
-                ...ev.status.cells.map((c) =>
+              "div",
+              { className: "row", style: "gap: 4px; flex-wrap: wrap;" },
+              ev.command ? el("span", { className: "pill info", text: ev.command }) : null,
+              el("span", { className: "mono", style: "font-weight: 700;", text: ev.status.caseId ?? ev.evalId }),
+              el("span", { className: `pill ${ev.status.evalStatus === "running" ? "info" : ev.status.evalStatus === "completed" ? "ok" : "warn"}`, text: `${ev.status.evalStatus} (${ev.status.completedCells}/${ev.status.expectedCells})` }),
+            ),
+            viewEvalBtn,
+          ),
+          el("div", { className: "muted mono", text: metaParts.join(" · ") }),
+          ev.status.cells.length > 0
+            ? el(
+                "div",
+                { className: "table-wrap" },
+                el(
+                  "table",
+                  {},
+                  el("thead", {}, el("tr", {}, el("th", { text: "Cell" }), el("th", { text: "Stage" }), el("th", { text: "Works" }), el("th", { text: "Checks" }), el("th", { text: "" }))),
                   el(
-                    "tr",
+                    "tbody",
                     {},
-                    el("td", { className: "mono", text: c.label }),
-                    el("td", { className: "mono", text: c.stage ?? "—" }),
-                    el("td", { className: "num", text: `${c.worksDone}/${c.worksRunning}/${c.worksPending}/${c.worksFailed}` }),
-                    el("td", { className: "num", text: c.checksTotal > 0 ? `${c.checksPassed}/${c.checksTotal}` : "—" }),
+                    ...ev.status.cells.map((c) => {
+                      const btn = el("button", { className: "btn sm", type: "button", text: "View" });
+                      btn.addEventListener("click", (e) => {
+                        e.stopPropagation();
+                        void openLiveDetail(ev.evalDir, c.cellId);
+                      });
+                      const modelLine = formatLiveCellModel(c);
+                      const tr = el(
+                        "tr",
+                        { className: "clickable" },
+                        el(
+                          "td",
+                          {},
+                          el(
+                            "div",
+                            { className: "row", style: "gap: 4px;" },
+                            el("span", { style: "font-weight: 600;", text: c.profileName || c.label }),
+                            c.flow ? el("span", { className: "pill", text: c.flow }) : null,
+                            runStatusPill(c.runStatus),
+                          ),
+                          modelLine ? el("div", { className: "muted mono", text: modelLine }) : null,
+                          c.activeWorkSlugs && c.activeWorkSlugs.length > 0
+                            ? el("div", { className: "muted mono", style: "font-size: 10px;", text: `▶ ${c.activeWorkSlugs.join(", ")}` })
+                            : null,
+                        ),
+                        el("td", { className: "mono", text: c.stage ?? "—" }),
+                        el("td", { className: "num", text: `${c.worksDone}/${c.worksRunning}/${c.worksPending}/${c.worksFailed}` }),
+                        el("td", { className: "num", text: c.checksTotal > 0 ? `${c.checksPassed}/${c.checksTotal}` : "—" }),
+                        el("td", {}, btn),
+                      );
+                      tr.addEventListener("click", () => void openLiveDetail(ev.evalDir, c.cellId));
+                      return tr;
+                    }),
                   ),
                 ),
-              ),
-            ),
-          ),
-          ev.status.logTail.length > 0 ? el("pre", { className: "log", text: ev.status.logTail.join("\n") }) : null,
+              )
+            : null,
+          ev.status.judging && ev.status.judging.length > 0
+            ? el(
+                "div",
+                { className: "row", style: "gap: 4px; flex-wrap: wrap;" },
+                el("span", { className: "muted", text: "Judges:" }),
+                ...ev.status.judging.map((j) =>
+                  el("span", {
+                    className: `pill ${j.reportReady ? "ok" : "info"}`,
+                    text: `${j.judgeSlug}: ${j.reportReady ? "ready" : `${j.cachedCells}/${j.expectedCells}`}`,
+                  }),
+                ),
+              )
+            : null,
+          ev.status.logTail.length > 0 ? el("pre", { className: "log", style: "max-height: 110px;", text: ev.status.logTail.slice(-6).join("\n") }) : null,
         ),
       );
     }
   }
+  return el("div", { style: "display: flex; flex-direction: column; gap: 8px;" }, ...nodes);
+}
+
+function renderArtifactPreview(
+  loading: boolean,
+  data: ArtifactReadResult | { error: string } | null,
+  emptyText: string,
+): HTMLElement {
+  if (loading) return el("div", { className: "muted", text: "Loading artifact preview…" });
+  if (!data) return el("div", { className: "muted", text: emptyText });
+  if ("error" in data) return el("div", { className: "banner", text: data.error });
+
+  const art = data;
+  const isDiff = art.relPath.endsWith(".patch") || art.relPath.endsWith(".diff");
+  let contentNode: HTMLElement;
+  if (isDiff) {
+    const allLines = art.content.split("\n");
+    const box = el("div", { className: "log", style: "max-height: 340px; overflow: auto; background: var(--bg-tertiary); border: 1px solid var(--border-secondary); border-radius: 6px; padding: 4px 0;" });
+    for (const line of allLines.slice(0, 1200)) {
+      const cls = line.startsWith("+") && !line.startsWith("+++")
+        ? "diff-line add"
+        : line.startsWith("-") && !line.startsWith("---")
+          ? "diff-line del"
+          : line.startsWith("@@")
+            ? "diff-line hunk"
+            : "diff-line";
+      box.appendChild(el("div", { className: cls, text: line || " " }));
+    }
+    contentNode =
+      allLines.length > 1200
+        ? el("div", { style: "display: flex; flex-direction: column; gap: 4px;" }, el("div", { className: "banner", text: `Diff preview truncated at 1200 of ${allLines.length} lines. Open Full Browser for more.` }), box)
+        : box;
+  } else {
+    contentNode = el("pre", { className: "log", style: "max-height: 340px;", text: art.content });
+  }
+  return el(
+    "div",
+    { style: "display: flex; flex-direction: column; gap: 5px;" },
+    el("div", { className: "muted mono", text: `${art.relPath} (${art.sizeBytes.toLocaleString()} bytes${art.truncated ? ", truncated at 64 KiB" : ""})` }),
+    contentNode,
+  );
+}
+
+function renderLiveDetail(): HTMLElement {
+  if (state.loadingLiveDetail && !state.liveDetail) {
+    return el("div", { className: "card empty", text: "Loading live eval details…" });
+  }
+  const d = state.liveDetail;
+  if (!d) return el("div", { className: "card empty", text: "Select an active eval from Live to inspect its progress." });
+
+  const backBtn = el("button", { className: "btn sm", type: "button", text: "← Live" });
+  backBtn.addEventListener("click", () => {
+    state.navSeq += 1;
+    state.liveDetailSeq += 1;
+    state.liveArtifactSeq += 1;
+    state.loadingLiveDetail = false;
+    state.loadingLiveArtifact = false;
+    state.errorMsg = "";
+    state.tab = "live";
+    render();
+    void pollNow(false);
+  });
+
+  const refreshLiveBtn = el("button", { className: "btn sm", type: "button", text: "Refresh" });
+  refreshLiveBtn.addEventListener("click", () => {
+    state.livePollPaused = false;
+    void fetchLiveDetail(false);
+  });
+
+  const openFullBtn = el("button", { className: "btn sm", type: "button", text: "Full Browser" });
+  openFullBtn.addEventListener("click", () => void openFullBrowser([], "live", d.evalDir, d.cellId ?? undefined));
+
+  const c = d.cell;
+  const headerCard = el(
+    "div",
+    { className: "card" },
+    el(
+      "div",
+      { className: "card-head" },
+      el(
+        "div",
+        { className: "row", style: "gap: 4px; flex-wrap: wrap;" },
+        backBtn,
+        d.command ? el("span", { className: "pill info", text: d.command }) : null,
+        el("span", { style: "font-size: 13px; font-weight: 700;", text: c?.profileName || c?.label || d.caseId || d.evalId || "Live Eval" }),
+        el("span", { className: `pill ${d.evalStatus === "running" ? "info" : d.evalStatus === "completed" ? "ok" : "bad"}`, text: d.evalStatus === "running" ? "LIVE · auto 6s" : d.evalStatus }),
+        d.tier ? el("span", { className: "pill", text: d.tier }) : null,
+      ),
+      el("div", { className: "row" }, refreshLiveBtn, openFullBtn),
+    ),
+    c
+      ? el(
+          "div",
+          { className: "row", style: "gap: 4px; flex-wrap: wrap;" },
+          c.harness ? el("span", { className: "pill info", text: c.harness }) : null,
+          el("span", { className: "mono", style: "font-size: 11px;", text: `model: ${c.model ?? "(default)"}` }),
+          c.modelRevision ? el("span", { className: "pill info", text: `rev ${c.modelRevision}` }) : null,
+          c.effort ? el("span", { className: "pill", text: `effort: ${c.effort}` }) : null,
+          c.flow ? el("span", { className: "pill", text: c.flow }) : null,
+        )
+      : null,
+    el("div", {
+      className: "muted mono",
+      text: `${d.caseId ?? "—"} · ${d.evalId ?? d.evalDir} · ${d.completedCells}/${d.expectedCells} cells${d.pids.length > 0 ? ` · pid ${d.pids.join(",")}` : ""} · updated ${new Date(d.updatedAt).toLocaleTimeString()}`,
+    }),
+    d.allCells.length > 1
+      ? el(
+          "div",
+          { className: "row", style: "gap: 4px; flex-wrap: wrap; margin-top: 2px;" },
+          ...d.allCells.map((cell) => {
+            const active = cell.cellId === d.cellId;
+            const sw = el("button", {
+              className: `btn sm ${active ? "primary" : ""}`,
+              type: "button",
+              text: `${cell.flow || cell.profileName || cell.cellId} (${cell.stage ?? cell.runStatus})`,
+            });
+            sw.addEventListener("click", () => void openLiveDetail(d.evalDir, cell.cellId));
+            return sw;
+          }),
+        )
+      : null,
+  );
+
+  const subtabs = el(
+    "div",
+    { className: "subtabs" },
+    ...([
+      ["overview", `Overview (${d.activeWorks.length} active)`],
+      ["stages", `Stages (${d.stages.length})`],
+      ["files", `Checks (${d.checks.filter((ch) => ch.ok).length}/${d.checks.length}) & Files (${d.artifacts.length})`],
+      ["logs", `Logs (${d.logTail.length})`],
+    ] as const).map(([id, lbl]) => {
+      const b = el("button", { className: `tab ${state.liveSubtab === id ? "active" : ""}`, type: "button", text: lbl });
+      b.addEventListener("click", () => {
+        state.liveSubtab = id;
+        render();
+      });
+      return b;
+    }),
+  );
+
+  const nodes: HTMLElement[] = [headerCard, subtabs];
+  for (const w of d.warnings) nodes.push(el("div", { className: "banner", text: w }));
+
+  if (state.liveSubtab === "overview") {
+    nodes.push(
+      el(
+        "div",
+        { className: "kpi-grid" },
+        el(
+          "div",
+          { className: "kpi-box" },
+          el("div", { className: "kpi-label", text: "Stage / Status" }),
+          el("div", { className: "kpi-val mono", text: c?.stage ?? d.evalStatus }),
+          el("div", { className: "kpi-sub", text: c?.runStatus ?? `${d.completedCells}/${d.expectedCells} done` }),
+        ),
+        el(
+          "div",
+          { className: "kpi-box" },
+          el("div", { className: "kpi-label", text: "Works (D/R/P/F)" }),
+          el("div", { className: "kpi-val", text: c ? `${c.worksDone}/${c.worksRunning}/${c.worksPending}/${c.worksFailed}` : `${d.completedCells}/${d.expectedCells}` }),
+          el("div", { className: "kpi-sub", text: c ? `${c.repairRounds} repair(s)` : d.command ?? "job" }),
+        ),
+        el(
+          "div",
+          { className: "kpi-box" },
+          el("div", { className: "kpi-label", text: "Uncached / Total" }),
+          el("div", { className: "kpi-val", text: fmtTok(c?.tokensUncached) }),
+          el("div", { className: "kpi-sub", text: `tot ${fmtTok(c?.tokensTotal)}${c?.cacheHitPct != null ? ` · ${c.cacheHitPct.toFixed(1)}% hit` : ""}` }),
+        ),
+        el(
+          "div",
+          { className: "kpi-box" },
+          el("div", { className: "kpi-label", text: "Elapsed" }),
+          el("div", { className: "kpi-val", text: fmtDur(c?.durationSec ?? d.elapsedSec) }),
+          el("div", { className: "kpi-sub", text: c && c.checksTotal > 0 ? `checks ${c.checksPassed}/${c.checksTotal}` : d.evalStatus }),
+        ),
+      ),
+    );
+
+    if (d.activeWorks.length > 0) {
+      nodes.push(
+        el(
+          "div",
+          { className: "card" },
+          el("div", { className: "card-head" }, el("span", { text: `Running Now (${d.activeWorks.length})` })),
+          ...d.activeWorks.map((w) =>
+            el(
+              "div",
+              { className: "detail-item" },
+              el(
+                "div",
+                { className: "card-head" },
+                el("span", { className: "mono", style: "font-weight: 600;", text: `#${w.seq} ${w.slug}` }),
+                el("span", { className: "pill info", text: `${w.stageId ?? "—"} · ${fmtDur(w.durationMs / 1000)}` }),
+              ),
+              el("div", { className: "muted num", text: `${w.status}${w.repairRound > 0 ? ` · repair ${w.repairRound}` : ""}${w.tokensUncached != null ? ` · unc ${fmtTok(w.tokensUncached)}` : ""}${w.model ? ` · ${w.model}` : ""}${w.effort ? ` @${w.effort}` : ""}` }),
+            ),
+          ),
+        ),
+      );
+    }
+
+    if (d.judging.length > 0) {
+      nodes.push(
+        el(
+          "div",
+          { className: "card" },
+          el("div", { className: "card-head" }, el("span", { text: `Judging Progress (${d.judging.filter((j) => j.reportReady).length}/${d.judging.length})` })),
+          el(
+            "div",
+            { className: "row", style: "gap: 4px; flex-wrap: wrap;" },
+            ...d.judging.map((j) =>
+              el("span", {
+                className: `pill ${j.reportReady ? "ok" : "info"}`,
+                text: `${j.judgeSlug}: ${j.reportReady ? "ready" : j.expectedCells > 0 ? `${j.cachedCells}/${j.expectedCells}` : `${j.cachedCells}`}`,
+              }),
+            ),
+          ),
+        ),
+      );
+    }
+
+    const stageModels = d.stages.filter((st) => st.models && st.models.length > 0);
+    if (stageModels.length > 0) {
+      nodes.push(
+        el(
+          "div",
+          { className: "card" },
+          el("div", { className: "card-head" }, el("span", { text: "Models by Stage" })),
+          ...stageModels.map((st) =>
+            el(
+              "div",
+              { className: "row", style: "justify-content: space-between; gap: 6px;" },
+              el("span", { className: "mono", style: "font-weight: 600;", text: st.stageId }),
+              el("span", { className: "muted mono", text: (st.models ?? []).join(", ") }),
+            ),
+          ),
+        ),
+      );
+    }
+
+    if (d.recentEvents.length > 0) {
+      nodes.push(
+        el(
+          "div",
+          { className: "card" },
+          el("div", { className: "card-head" }, el("span", { text: `Recent Events (${d.recentEvents.length})` })),
+          ...[...d.recentEvents].reverse().slice(0, 12).map((ev) =>
+            el(
+              "div",
+              { className: "detail-item" },
+              el(
+                "div",
+                { className: "row", style: "justify-content: space-between; gap: 6px;" },
+                el("span", { className: "mono", style: "font-weight: 600;", text: ev.type }),
+                el("span", { className: "muted num", text: fmtTimeSafe(ev.timestamp) }),
+              ),
+              el("div", { className: "muted mono", text: [ev.cellId, ev.judge ? `[${ev.judge}]` : null, ev.message].filter(Boolean).join(" · ") }),
+            ),
+          ),
+        ),
+      );
+    }
+  } else if (state.liveSubtab === "stages") {
+    const tbody = el("tbody");
+    for (const st of d.stages) {
+      const exp = state.expandedLiveStages.has(st.stageId);
+      const hasRunning = (st.works ?? []).some((w) => w.status === "running" || w.status === "waiting_children");
+      const tr = el(
+        "tr",
+        { className: "clickable" },
+        el(
+          "td",
+          {},
+          el(
+            "div",
+            { className: "row", style: "gap: 4px;" },
+            el("span", { className: "mono", style: "font-weight: 600;", text: `${exp ? "▾" : "▸"} ${st.stageId}${st.visits > 1 ? ` ×${st.visits}` : ""}` }),
+            hasRunning ? el("span", { className: "pill info", text: "LIVE" }) : null,
+          ),
+          st.models && st.models.length > 0
+            ? el("div", { className: "muted mono", style: "font-size: 10px;", text: st.models.join(", ") })
+            : null,
+        ),
+        el("td", { className: "num", text: fmtDur(st.durationMs / 1000) }),
+        el("td", { className: "num", text: `${fmtTok(st.tokensUncached)} / ${fmtTok(st.tokensTotal)}${st.cacheHitPct != null ? ` (${st.cacheHitPct.toFixed(0)}%)` : ""}` }),
+        el("td", { className: "num", text: `${st.worksDone ?? st.workCount}/${st.workCount}${st.repairRounds > 0 ? ` · ${st.repairRounds}r` : ""}` }),
+      );
+      tr.addEventListener("click", () => {
+        if (state.expandedLiveStages.has(st.stageId)) state.expandedLiveStages.delete(st.stageId);
+        else state.expandedLiveStages.add(st.stageId);
+        render();
+      });
+      tbody.appendChild(tr);
+
+      if (exp) {
+        const works = st.works ?? [];
+        tbody.appendChild(
+          el(
+            "tr",
+            { className: "expanded-row" },
+            el(
+              "td",
+              { colspan: "4" },
+              ...(works.length === 0
+                ? [el("div", { className: "muted", text: "No work rows yet." })]
+                : works.map((w) =>
+                    el(
+                      "div",
+                      { className: "detail-item" },
+                      el(
+                        "div",
+                        { className: "card-head" },
+                        el("span", { className: "mono", text: `#${w.seq} ${w.slug}` }),
+                        runStatusPill(w.outcome || w.status),
+                      ),
+                      el("div", { className: "muted num", text: `${fmtDur(w.durationMs / 1000)} · unc ${fmtTok(w.tokensUncached)}${w.repairRound > 0 ? ` · repair ${w.repairRound}` : ""}${w.model ? ` · ${w.model}` : ""}${w.effort ? ` @${w.effort}` : ""}` }),
+                      w.error ? el("div", { className: "ev-text", style: "color: var(--text-danger);", text: w.error }) : null,
+                    ),
+                  )),
+            ),
+          ),
+        );
+      }
+    }
+    nodes.push(
+      el(
+        "div",
+        { className: "card" },
+        el("div", { className: "card-head" }, el("span", { text: "Stages (click row for works)" })),
+        d.stages.length === 0
+          ? el("div", { className: "muted", text: "No stage data yet for this live eval." })
+          : el(
+              "div",
+              { className: "table-wrap" },
+              el("table", {}, el("thead", {}, el("tr", {}, el("th", { text: "Stage" }), el("th", { text: "Dur" }), el("th", { text: "Unc / Tot (Hit)" }), el("th", { text: "Works" }))), tbody),
+            ),
+      ),
+    );
+  } else if (state.liveSubtab === "files") {
+    if (d.checks.length > 0) {
+      nodes.push(
+        el(
+          "div",
+          { className: "card" },
+          el("div", { className: "card-head" }, el("span", { text: `Checks (${d.checks.filter((ch) => ch.ok).length}/${d.checks.length})` })),
+          ...d.checks.map((ch, idx) => {
+            const checkKey = `${idx}:${ch.name}`;
+            const exp = state.expandedLiveChecks.has(checkKey);
+            const row = el(
+              "div",
+              { className: "detail-item", style: "cursor: pointer;" },
+              el(
+                "div",
+                { className: "card-head" },
+                el("span", { className: "mono", text: `${exp ? "▾" : "▸"} ${ch.name}` }),
+                el("span", { className: `pill ${ch.ok ? "ok" : "bad"}`, text: `${ch.ok ? "PASS" : "FAIL"} (${ch.exitCode}) · ${fmtDur(ch.durationMs / 1000)}` }),
+              ),
+              exp ? el("div", { className: "muted mono", text: ch.command }) : null,
+              exp && ch.outputTail ? el("pre", { className: "log", style: "max-height: 160px;", text: ch.outputTail }) : null,
+            );
+            row.addEventListener("click", () => {
+              if (state.expandedLiveChecks.has(checkKey)) state.expandedLiveChecks.delete(checkKey);
+              else state.expandedLiveChecks.add(checkKey);
+              render();
+            });
+            return row;
+          }),
+        ),
+      );
+    }
+
+    const quickFiles = ["spec.md", "plan.json", "review-summary.json", "diff.patch", "eval.log"];
+    const quickBtns = quickFiles.map((qf) => {
+      const found = d.artifacts.find((a) => a.relPath === qf || a.relPath.endsWith(`/${qf}`));
+      const b = el("button", { className: `btn sm ${found && state.liveArtifactPath === found.relPath ? "primary" : ""}`, type: "button", disabled: !found, text: qf });
+      b.addEventListener("click", () => found && void loadLiveArtifact(found.relPath));
+      return b;
+    });
+    const artSel = el("select", { style: "max-width: 100%;" }, el("option", { value: "", text: "Choose any live artifact…" })) as HTMLSelectElement;
+    for (const a of d.artifacts) {
+      const o = el("option", { value: a.relPath, text: `${a.kind}: ${a.label} (${fmtTok(a.sizeBytes)}B)` }) as HTMLOptionElement;
+      if (a.relPath === state.liveArtifactPath) o.selected = true;
+      artSel.appendChild(o);
+    }
+    artSel.addEventListener("change", () => artSel.value && void loadLiveArtifact(artSel.value));
+
+    nodes.push(
+      el(
+        "div",
+        { className: "card" },
+        el("div", { className: "card-head" }, el("span", { text: "Live Artifacts (read-only)" }), artSel),
+        el("div", { className: "row" }, ...quickBtns),
+        renderArtifactPreview(
+          state.loadingLiveArtifact,
+          state.liveArtifactData,
+          "Pick a file above to preview its live contents (read-only, up to 64 KiB).",
+        ),
+      ),
+    );
+  } else {
+    nodes.push(
+      el(
+        "div",
+        { className: "card" },
+        el("div", { className: "card-head" }, el("span", { text: "eval.log (tail)" }), el("span", { className: "muted num", text: `${d.logTail.length} lines` })),
+        d.logTail.length === 0
+          ? el("div", { className: "muted", text: "eval.log is empty so far (output appears when cells finish or emit progress)." })
+          : el("pre", { className: "log", style: "max-height: 360px;", text: d.logTail.join("\n") }),
+      ),
+    );
+    if (d.recentEvents.length > 0) {
+      nodes.push(
+        el(
+          "div",
+          { className: "card" },
+          el("div", { className: "card-head" }, el("span", { text: `events.jsonl (${d.recentEvents.length})` })),
+          el(
+            "pre",
+            { className: "log", style: "max-height: 220px;" },
+            [...d.recentEvents]
+              .reverse()
+              .map((ev) => `${ev.timestamp} ${ev.type}${ev.cellId ? ` ${ev.cellId}` : ""}${ev.judge ? ` [${ev.judge}]` : ""}${ev.message ? ` — ${ev.message}` : ""}`)
+              .join("\n"),
+          ),
+        ),
+      );
+    }
+  }
+
   return el("div", { style: "display: flex; flex-direction: column; gap: 8px;" }, ...nodes);
 }
 
@@ -841,38 +1577,10 @@ function renderResults(): HTMLElement {
 }
 
 function renderArtifactBody(): HTMLElement {
-  if (state.loadingArtifact) return el("div", { className: "muted", text: "Loading artifact preview…" });
-  if (!state.artifactData) return el("div", { className: "muted", text: "Pick a file above to preview its contents (read-only, up to 64 KiB)." });
-  if ("error" in state.artifactData) return el("div", { className: "banner", text: state.artifactData.error });
-
-  const art = state.artifactData;
-  const isDiff = art.relPath.endsWith(".patch") || art.relPath.endsWith(".diff");
-  let contentNode: HTMLElement;
-  if (isDiff) {
-    const allLines = art.content.split("\n");
-    const box = el("div", { className: "log", style: "max-height: 340px; overflow: auto; background: var(--bg-tertiary); border: 1px solid var(--border-secondary); border-radius: 6px; padding: 4px 0;" });
-    for (const line of allLines.slice(0, 1200)) {
-      const cls = line.startsWith("+") && !line.startsWith("+++")
-        ? "diff-line add"
-        : line.startsWith("-") && !line.startsWith("---")
-          ? "diff-line del"
-          : line.startsWith("@@")
-            ? "diff-line hunk"
-            : "diff-line";
-      box.appendChild(el("div", { className: cls, text: line || " " }));
-    }
-    contentNode =
-      allLines.length > 1200
-        ? el("div", { style: "display: flex; flex-direction: column; gap: 4px;" }, el("div", { className: "banner", text: `Diff preview truncated at 1200 of ${allLines.length} lines. Open Full Browser for more.` }), box)
-        : box;
-  } else {
-    contentNode = el("pre", { className: "log", style: "max-height: 340px;", text: art.content });
-  }
-  return el(
-    "div",
-    { style: "display: flex; flex-direction: column; gap: 5px;" },
-    el("div", { className: "muted mono", text: `${art.relPath} (${art.sizeBytes.toLocaleString()} bytes${art.truncated ? ", truncated at 64 KiB" : ""})` }),
-    contentNode,
+  return renderArtifactPreview(
+    state.loadingArtifact,
+    state.artifactData,
+    "Pick a file above to preview its contents (read-only, up to 64 KiB).",
   );
 }
 
@@ -1416,9 +2124,15 @@ function render(): void {
   const selEnd = activeFocusId ? activeInput!.selectionEnd : null;
 
   const openBtn = el("button", { className: "btn primary sm", type: "button", text: "Full Browser" });
-  openBtn.addEventListener("click", () => void openFullBrowser());
+  openBtn.addEventListener("click", () =>
+    state.tab === "live-detail" && state.liveDetail
+      ? void openFullBrowser([], "live", state.liveDetail.evalDir, state.liveDetail.cellId ?? undefined)
+      : void openFullBrowser(),
+  );
   const refreshBtn = el("button", { className: "btn sm", type: "button", text: "Refresh" });
-  refreshBtn.addEventListener("click", () => void pollNow(true));
+  refreshBtn.addEventListener("click", () =>
+    state.tab === "live-detail" ? void fetchLiveDetail(false) : void pollNow(true),
+  );
 
   const tabs = el(
     "div",
@@ -1434,11 +2148,21 @@ function render(): void {
                 ? `Detail: ${shortLabel(state.detail.summary).slice(0, 14)}`
                 : "Detail"
               : `Compare (${state.selectedKeys.length})`;
-      const b = el("button", { className: `tab ${state.tab === t ? "active" : ""}`, type: "button", text: lbl });
+      const isActive = state.tab === t || (t === "live" && state.tab === "live-detail");
+      const b = el("button", { className: `tab ${isActive ? "active" : ""}`, type: "button", text: lbl });
       b.addEventListener("click", () => {
+        const leavingLiveDetail = state.tab === "live-detail";
         state.navSeq += 1;
+        if (leavingLiveDetail) {
+          state.liveDetailSeq += 1;
+          state.liveArtifactSeq += 1;
+          state.loadingLiveDetail = false;
+          state.loadingLiveArtifact = false;
+          state.errorMsg = "";
+        }
         state.tab = t;
         render();
+        if (t === "live" && leavingLiveDetail) void pollNow(false);
       });
       return b;
     }),
@@ -1451,6 +2175,7 @@ function render(): void {
     body.appendChild(el("div", { className: "muted mono", text: `Browser URL: ${state.browserUrl}` }));
   }
   if (state.tab === "live") body.appendChild(renderLive());
+  else if (state.tab === "live-detail") body.appendChild(renderLiveDetail());
   else if (state.tab === "results") body.appendChild(renderResults());
   else if (state.tab === "detail") body.appendChild(renderDetail());
   else body.appendChild(renderCompare());
@@ -1513,7 +2238,9 @@ void app
     if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
     stopPolling();
     state.pollTimer = window.setInterval(() => {
+      if (document.hidden) return;
       if (state.tab === "live") void pollNow(false);
+      else if (state.tab === "live-detail" && !state.livePollPaused) void fetchLiveDetail(false);
     }, 6000);
   })
   .catch((err) => {

@@ -327,6 +327,42 @@ interface ArtifactReadResult {
   content: string;
 }
 
+interface LiveCellItem {
+  cellId: string;
+  label: string;
+  harness?: string | null;
+  model?: string | null;
+  effort?: string | null;
+  modelRevision?: string | null;
+  profileName?: string | null;
+  flow?: string | null;
+  stage: string | null;
+  runStatus: string;
+  worksDone: number;
+  worksRunning: number;
+  worksPending: number;
+  worksFailed: number;
+  activeWorkSlugs?: string[];
+  checksPassed: number;
+  checksTotal: number;
+  error?: string;
+}
+
+interface LiveEventItem {
+  timestamp: string;
+  type: string;
+  cellId?: string;
+  judge?: string;
+  message?: string;
+}
+
+interface LiveJudgeItem {
+  judgeSlug: string;
+  cachedCells: number;
+  expectedCells: number;
+  reportReady: boolean;
+}
+
 interface LiveSnapshotResponse {
   updatedAt: string;
   hostSlots: {
@@ -345,29 +381,70 @@ interface LiveSnapshotResponse {
     evalId: string;
     evalDir: string;
     pids: number[];
+    command?: string | null;
+    startedAt?: string | null;
+    elapsedSec?: number | null;
     status: {
       evalStatus: string;
       caseId: string | null;
       expectedCells: number;
       completedCells: number;
-      cells: Array<{
-        cellId: string;
-        label: string;
-        stage: string | null;
-        runStatus: string;
-        worksDone: number;
-        worksRunning: number;
-        worksPending: number;
-        worksFailed: number;
-        checksPassed: number;
-        checksTotal: number;
-        error?: string;
-      }>;
-      judging: Array<{ judgeSlug: string; cachedCells: number; expectedCells: number; reportReady: boolean }>;
-      recentEvents: Array<{ timestamp: string; type: string; cellId?: string; message?: string }>;
+      cells: LiveCellItem[];
+      judging: LiveJudgeItem[];
+      recentEvents: LiveEventItem[];
       logTail: string[];
     };
   }>;
+  warnings: string[];
+}
+
+interface LiveCellDetailResponse {
+  updatedAt: string;
+  evalId: string | null;
+  evalDir: string;
+  command: string | null;
+  evalStatus: string;
+  caseId: string | null;
+  tier: string | null;
+  pids: number[];
+  startedAt: string | null;
+  elapsedSec: number | null;
+  expectedCells: number;
+  completedCells: number;
+  cellId: string | null;
+  cell: {
+    cellId: string;
+    label: string;
+    harness: string | null;
+    model: string | null;
+    effort: string | null;
+    modelRevision: string | null;
+    profileName: string | null;
+    flow: string | null;
+    stage: string | null;
+    runStatus: string;
+    worksDone: number;
+    worksRunning: number;
+    worksPending: number;
+    worksFailed: number;
+    repairRounds: number;
+    checksPassed: number;
+    checksTotal: number;
+    durationSec: number | null;
+    tokensTotal: number | null;
+    tokensUncached: number | null;
+    tokensCached: number | null;
+    cacheHitPct: number | null;
+    error?: string;
+  } | null;
+  allCells: LiveCellItem[];
+  stages: StageBreakdown[];
+  activeWorks: WorkStageDetail[];
+  checks: CheckResult[];
+  judging: LiveJudgeItem[];
+  recentEvents: LiveEventItem[];
+  artifacts: ArtifactEntry[];
+  logTail: string[];
   warnings: string[];
 }
 
@@ -392,6 +469,20 @@ const state = {
   liveError: null as string | null,
   liveSeq: 0,
   liveTimer: null as number | null,
+  liveEvalDir: "",
+  liveCellId: "",
+  liveDetail: null as LiveCellDetailResponse | null,
+  liveDetailError: null as string | null,
+  liveDetailSeq: 0,
+  loadingLiveDetail: false,
+  liveSubtab: "overview" as "overview" | "stages" | "files" | "logs",
+  expandedLiveStages: new Set<string>(),
+  expandedLiveChecks: new Set<string>(),
+  liveArtifactPath: "",
+  liveArtifactData: null as ArtifactReadResult | null,
+  liveArtifactError: null as string | null,
+  liveArtifactSeq: 0,
+  loadingLiveArtifact: false,
   // Catalog filters
   filterTier: "",
   filterCase: "",
@@ -526,20 +617,43 @@ function deltaBadge(
   });
 }
 
+function fmtTimeSafe(raw?: string | null): string {
+  if (!raw) return "—";
+  const d = new Date(raw);
+  return Number.isNaN(d.getTime()) ? "—" : d.toLocaleTimeString();
+}
+
 function readHashState(): void {
   const raw = window.location.hash.replace(/^#/, "");
-  if (!raw) return;
+  if (!raw) {
+    state.liveEvalDir = "";
+    state.liveCellId = "";
+    return;
+  }
   const params = new URLSearchParams(raw);
   const tab = params.get("tab") as TabId | null;
   if (tab && VALID_TABS.has(tab)) state.tab = tab;
   const ids = params.getAll("id").filter(Boolean);
   if (ids.length > 0) state.selectedKeys = ids.slice(0, 6);
+  const liveEval = params.get("liveEval")?.trim() ?? "";
+  const liveCell = params.get("liveCell")?.trim() ?? "";
+  if (liveEval) {
+    state.liveEvalDir = liveEval;
+    state.liveCellId = liveCell;
+  } else {
+    state.liveEvalDir = "";
+    state.liveCellId = "";
+  }
 }
 
 function writeHashState(): void {
   const params = new URLSearchParams();
   params.set("tab", state.tab);
   for (const k of state.selectedKeys) params.append("id", k);
+  if (state.liveEvalDir) {
+    params.set("liveEval", state.liveEvalDir);
+    if (state.liveCellId) params.set("liveCell", state.liveCellId);
+  }
   const next = `#${params.toString()}`;
   if (window.location.hash !== next) {
     window.history.replaceState(null, "", next);
@@ -638,14 +752,100 @@ async function loadLive(): Promise<void> {
   }
 }
 
+async function openLiveDetail(evalDir: string, cellId?: string): Promise<void> {
+  const targetCell = cellId ?? "";
+  if (state.liveEvalDir === evalDir && state.liveCellId === targetCell && state.liveDetail) {
+    return;
+  }
+  const changingEval = state.liveEvalDir !== evalDir;
+  const changed = changingEval || targetCell !== state.liveCellId;
+  state.liveEvalDir = evalDir;
+  state.liveCellId = targetCell;
+  state.liveArtifactSeq += 1;
+  state.loadingLiveArtifact = false;
+  if (changed) {
+    state.liveDetail = null;
+    if (changingEval) state.liveSubtab = "overview";
+    state.expandedLiveStages.clear();
+    state.expandedLiveChecks.clear();
+    state.liveArtifactPath = "";
+    state.liveArtifactData = null;
+    state.liveArtifactError = null;
+  }
+  state.liveDetailError = null;
+  state.loadingLiveDetail = true;
+  writeHashState();
+  render();
+  await loadLiveDetail(true);
+}
+
+async function loadLiveDetail(autoExpandActive = false): Promise<void> {
+  if (!state.liveEvalDir) return;
+  const seq = ++state.liveDetailSeq;
+  try {
+    const params = new URLSearchParams({ eval: state.liveEvalDir });
+    if (state.liveCellId) params.set("cell", state.liveCellId);
+    const data = await fetchJson<LiveCellDetailResponse>(`/api/live-detail?${params.toString()}`);
+    if (seq !== state.liveDetailSeq) return;
+    state.liveDetail = data;
+    state.liveDetailError = null;
+    if (data.cellId) state.liveCellId = data.cellId;
+    if (autoExpandActive && state.expandedLiveStages.size === 0) {
+      const activeStage = data.cell?.stage;
+      if (activeStage && data.stages.some((st) => st.stageId === activeStage)) {
+        state.expandedLiveStages.add(activeStage);
+      } else if (data.stages.length > 0) {
+        state.expandedLiveStages.add(data.stages[data.stages.length - 1]!.stageId);
+      }
+    }
+  } catch (err) {
+    if (seq !== state.liveDetailSeq) return;
+    state.liveDetailError = err instanceof Error ? err.message : String(err);
+  } finally {
+    if (seq === state.liveDetailSeq) {
+      state.loadingLiveDetail = false;
+      render();
+    }
+  }
+}
+
+async function loadLiveArtifact(relPath: string): Promise<void> {
+  if (!state.liveEvalDir || !relPath) return;
+  state.liveArtifactPath = relPath;
+  state.liveArtifactData = null;
+  state.liveArtifactError = null;
+  state.loadingLiveArtifact = true;
+  render();
+  const seq = ++state.liveArtifactSeq;
+  try {
+    const params = new URLSearchParams({ eval: state.liveEvalDir, path: relPath });
+    if (relPath !== "__eval__/eval.log" && state.liveCellId) params.set("cell", state.liveCellId);
+    const data = await fetchJson<ArtifactReadResult>(`/api/live-artifact?${params.toString()}`);
+    if (seq !== state.liveArtifactSeq) return;
+    state.liveArtifactData = data;
+  } catch (err) {
+    if (seq !== state.liveArtifactSeq) return;
+    state.liveArtifactError = err instanceof Error ? err.message : String(err);
+  } finally {
+    if (seq === state.liveArtifactSeq) {
+      state.loadingLiveArtifact = false;
+      render();
+    }
+  }
+}
+
 function syncLivePolling(): void {
   if (state.liveTimer !== null) {
     window.clearInterval(state.liveTimer);
     state.liveTimer = null;
   }
-  const intervalMs = state.tab === "live" ? 5000 : 15000;
+  const intervalMs = state.tab === "live" ? 6000 : 15000;
   state.liveTimer = window.setInterval(() => {
-    if (!document.hidden) void loadLive();
+    if (document.hidden) return;
+    void loadLive();
+    if (state.tab === "live" && state.liveEvalDir) {
+      void loadLiveDetail(false);
+    }
   }, intervalMs);
 }
 
@@ -2042,6 +2242,291 @@ function renderArtifactsTab(comp: ComparisonResponse): HTMLElement {
   );
 }
 
+function renderLiveDetailPanel(): HTMLElement {
+  const panel = el("section", { className: "panel" });
+  const closeBtn = el("button", { className: "btn sm", type: "button", text: "Close detail" });
+  closeBtn.addEventListener("click", () => {
+    state.liveDetailSeq += 1;
+    state.liveArtifactSeq += 1;
+    state.loadingLiveDetail = false;
+    state.loadingLiveArtifact = false;
+    state.liveEvalDir = "";
+    state.liveCellId = "";
+    state.liveDetail = null;
+    state.liveDetailError = null;
+    state.liveArtifactPath = "";
+    state.liveArtifactData = null;
+    state.liveArtifactError = null;
+    writeHashState();
+    render();
+  });
+  const refreshBtn = el("button", { className: "btn sm", type: "button", text: "Refresh" });
+  refreshBtn.addEventListener("click", () => void loadLiveDetail(false));
+
+  if (state.loadingLiveDetail && !state.liveDetail) {
+    panel.appendChild(el("div", { className: "panel-header" }, el("div", { className: "panel-title", text: "Live Eval Detail" }), closeBtn));
+    panel.appendChild(el("div", { className: "panel-body muted", text: "Loading live eval details…" }));
+    return panel;
+  }
+  const d = state.liveDetail;
+  if (!d) {
+    if (state.liveDetailError) {
+      panel.appendChild(el("div", { className: "panel-header" }, el("div", { className: "panel-title", text: "Live Eval Detail" }), el("div", { style: "display:flex;gap:6px;" }, refreshBtn, closeBtn)));
+      panel.appendChild(el("div", { className: "panel-body" }, el("div", { className: "warning-banner", text: state.liveDetailError })));
+    }
+    return panel;
+  }
+  const c = d.cell;
+
+  panel.appendChild(
+    el(
+      "div",
+      { className: "panel-header" },
+      el(
+        "div",
+        { style: "display:flex;align-items:center;gap:8px;flex-wrap:wrap;" },
+        d.command ? el("span", { className: "pill info", text: d.command }) : null,
+        el("div", { className: "panel-title", text: `${c?.profileName || c?.label || d.caseId || d.evalId || "Live Eval"}` }),
+        el("span", { className: `pill ${d.evalStatus === "running" ? "info" : d.evalStatus === "completed" ? "ok" : "bad"}`, text: d.evalStatus === "running" ? "LIVE · auto 6s" : d.evalStatus }),
+        d.tier ? el("span", { className: "pill", text: d.tier }) : null,
+      ),
+      el("div", { style: "display:flex;gap:6px;" }, refreshBtn, closeBtn),
+    ),
+  );
+
+  const body = el("div", { className: "panel-body", style: "display:flex;flex-direction:column;gap:12px;" });
+  body.appendChild(
+    el(
+      "div",
+      { className: "small muted mono" },
+      [
+        c?.model ? `model: ${c.model}` : null,
+        c?.effort ? `effort: ${c.effort}` : null,
+        c?.flow ? `flow: ${c.flow}` : null,
+        d.caseId ? `case: ${d.caseId}` : null,
+        d.evalId ? `eval: ${d.evalId}` : null,
+        d.pids.length > 0 ? `pid ${d.pids.join(",")}` : null,
+      ]
+        .filter(Boolean)
+        .join(" · "),
+    ),
+  );
+
+  if (d.allCells.length > 1) {
+    body.appendChild(
+      el(
+        "div",
+        { style: "display:flex;gap:6px;flex-wrap:wrap;" },
+        ...d.allCells.map((cell) => {
+          const btn = el("button", {
+            className: `btn sm ${cell.cellId === d.cellId ? "primary" : ""}`,
+            type: "button",
+            text: `${cell.flow || cell.profileName || cell.cellId} (${cell.stage ?? cell.runStatus})`,
+          });
+          btn.addEventListener("click", () => void openLiveDetail(d.evalDir, cell.cellId));
+          return btn;
+        }),
+      ),
+    );
+  }
+
+  body.appendChild(
+    el(
+      "div",
+      { style: "display:flex;gap:6px;flex-wrap:wrap;" },
+      ...([
+        ["overview", `Overview (${d.activeWorks.length} active)`],
+        ["stages", `Stages (${d.stages.length})`],
+        ["files", `Checks (${d.checks.filter((ch) => ch.ok).length}/${d.checks.length}) & Files (${d.artifacts.length})`],
+        ["logs", `Logs (${d.logTail.length})`],
+      ] as const).map(([id, label]) => {
+        const b = el("button", {
+          className: `btn sm ${state.liveSubtab === id ? "primary" : ""}`,
+          type: "button",
+          text: label,
+        });
+        b.addEventListener("click", () => {
+          state.liveSubtab = id;
+          render();
+        });
+        return b;
+      }),
+    ),
+  );
+
+  if (state.liveDetailError) body.appendChild(el("div", { className: "warning-banner", text: `Live refresh error: ${state.liveDetailError}` }));
+  for (const w of d.warnings) body.appendChild(el("div", { className: "warning-banner", text: w }));
+
+  if (state.liveSubtab === "overview") {
+    body.appendChild(
+      el(
+        "div",
+        { style: "display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;" },
+        el("div", { className: "detail-card" }, el("div", { className: "small muted", text: "Stage / Status" }), el("div", { className: "mono", style: "font-size:16px;font-weight:700;", text: c?.stage ?? d.evalStatus }), el("div", { className: "small muted", text: c?.runStatus ?? `${d.completedCells}/${d.expectedCells} done` })),
+        el("div", { className: "detail-card" }, el("div", { className: "small muted", text: "Works (D/R/P/F)" }), el("div", { className: "num", style: "font-size:16px;font-weight:700;", text: c ? `${c.worksDone}/${c.worksRunning}/${c.worksPending}/${c.worksFailed}` : `${d.completedCells}/${d.expectedCells}` }), el("div", { className: "small muted", text: c ? `${c.repairRounds} repair(s)` : d.command ?? "" })),
+        el("div", { className: "detail-card" }, el("div", { className: "small muted", text: "Uncached / Total" }), el("div", { className: "num", style: "font-size:16px;font-weight:700;", text: fmtTokens(c?.tokensUncached) }), el("div", { className: "small muted", text: `tot ${fmtTokens(c?.tokensTotal)}${c?.cacheHitPct != null ? ` · ${c.cacheHitPct.toFixed(1)}% hit` : ""}` })),
+        el("div", { className: "detail-card" }, el("div", { className: "small muted", text: "Elapsed" }), el("div", { className: "num", style: "font-size:16px;font-weight:700;", text: fmtDurationSec(c?.durationSec ?? d.elapsedSec) }), el("div", { className: "small muted", text: c && c.checksTotal > 0 ? `checks ${c.checksPassed}/${c.checksTotal}` : d.evalStatus })),
+      ),
+    );
+    if (d.activeWorks.length > 0) {
+      body.appendChild(
+        el(
+          "div",
+          { className: "detail-card" },
+          el("div", { className: "detail-card-head" }, el("strong", { text: `Running Now (${d.activeWorks.length})` })),
+          ...d.activeWorks.map((w) =>
+            el(
+              "div",
+              { className: "small mono", style: "display:flex;justify-content:space-between;gap:8px;padding:4px 0;" },
+              el("span", { text: `#${w.seq} ${w.slug}` }),
+              el("span", { className: "pill info", text: `${w.stageId} · ${fmtDurationSec(w.durationMs / 1000)}${w.tokensUncached != null ? ` · unc ${fmtTokens(w.tokensUncached)}` : ""}` }),
+            ),
+          ),
+        ),
+      );
+    }
+    if (d.judging.length > 0) {
+      body.appendChild(
+        el(
+          "div",
+          { className: "detail-card" },
+          el("div", { className: "detail-card-head" }, el("strong", { text: "Judging Progress" })),
+          el(
+            "div",
+            { style: "display:flex;gap:6px;flex-wrap:wrap;" },
+            ...d.judging.map((j) =>
+              el("span", {
+                className: `pill ${j.reportReady ? "ok" : "info"}`,
+                text: `${j.judgeSlug}: ${j.reportReady ? "ready" : j.expectedCells > 0 ? `${j.cachedCells}/${j.expectedCells}` : `${j.cachedCells}`}`,
+              }),
+            ),
+          ),
+        ),
+      );
+    }
+    if (d.recentEvents.length > 0) {
+      body.appendChild(
+        el(
+          "div",
+          { className: "detail-card" },
+          el("div", { className: "detail-card-head" }, el("strong", { text: `Recent Events (${d.recentEvents.length})` })),
+          el(
+            "pre",
+            { className: "code-box plain-code", style: "max-height:200px;" },
+            [...d.recentEvents]
+              .reverse()
+              .slice(0, 20)
+              .map((ev) => `${fmtTimeSafe(ev.timestamp)} ${ev.type}${ev.cellId ? ` ${ev.cellId}` : ""}${ev.judge ? ` [${ev.judge}]` : ""}${ev.message ? ` — ${ev.message}` : ""}`)
+              .join("\n"),
+          ),
+        ),
+      );
+    }
+  } else if (state.liveSubtab === "stages") {
+    const tbody = el("tbody");
+    for (const st of d.stages) {
+      const exp = state.expandedLiveStages.has(st.stageId);
+      const hasRunning = st.works.some((w) => w.status === "running" || w.status === "waiting_children");
+      const tr = el(
+        "tr",
+        { style: "cursor:pointer;" },
+        el("td", { className: "mono small" }, el("strong", { text: `${exp ? "▾" : "▸"} ${st.stageId}${st.visits > 1 ? ` ×${st.visits}` : ""}` }), hasRunning ? el("span", { className: "pill info", style: "margin-left:6px;", text: "LIVE" }) : null),
+        el("td", { className: "num small", text: fmtDurationSec(st.durationMs / 1000) }),
+        el("td", { className: "num small", text: `${fmtTokens(st.tokensUncached)} / ${fmtTokens(st.tokensTotal)}${st.cacheHitPct != null ? ` (${st.cacheHitPct.toFixed(0)}%)` : ""}` }),
+        el("td", { className: "num small", text: `${st.worksDone}/${st.workCount}${st.repairRounds > 0 ? ` · ${st.repairRounds}r` : ""}` }),
+      );
+      tr.addEventListener("click", () => {
+        if (state.expandedLiveStages.has(st.stageId)) state.expandedLiveStages.delete(st.stageId);
+        else state.expandedLiveStages.add(st.stageId);
+        render();
+      });
+      tbody.appendChild(tr);
+      if (exp) {
+        tbody.appendChild(
+          el(
+            "tr",
+            {},
+            el(
+              "td",
+              { colspan: "4" },
+              ...st.works.map((w) =>
+                el(
+                  "div",
+                  { className: "small", style: "padding:4px 0;display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;" },
+                  el("span", { className: "mono", text: `#${w.seq} ${w.slug}` }),
+                  el(
+                    "span",
+                    { className: "num muted" },
+                    `${fmtDurationSec(w.durationMs / 1000)} · unc ${fmtTokens(w.tokensUncached)}${w.repairRound > 0 ? ` · repair ${w.repairRound}` : ""}${w.model ? ` · ${w.model}` : ""} `,
+                    el("span", { className: `pill ${w.status === "done" ? "ok" : w.status === "running" ? "info" : w.status === "failed" ? "bad" : "warn"}`, text: w.outcome || w.status }),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+      }
+    }
+    body.appendChild(
+      d.stages.length === 0
+        ? el("div", { className: "muted", text: "No stage data yet." })
+        : el("table", { className: "grid" }, el("thead", {}, el("tr", {}, el("th", { text: "Stage" }), el("th", { text: "Duration" }), el("th", { text: "Uncached / Total (Hit)" }), el("th", { text: "Works" }))), tbody),
+    );
+  } else if (state.liveSubtab === "files") {
+    if (d.checks.length > 0) {
+      body.appendChild(
+        el(
+          "div",
+          { className: "detail-card" },
+          el("div", { className: "detail-card-head" }, el("strong", { text: `Checks (${d.checks.filter((ch) => ch.ok).length}/${d.checks.length})` })),
+          ...d.checks.map((ch, idx) => {
+            const k = `${idx}:${ch.name}`;
+            const exp = state.expandedLiveChecks.has(k);
+            const row = el(
+              "div",
+              { style: "padding:4px 0;cursor:pointer;" },
+              el("div", { style: "display:flex;justify-content:space-between;gap:8px;" }, el("span", { className: "mono small", text: `${exp ? "▾" : "▸"} ${ch.name}` }), el("span", { className: `pill ${ch.ok ? "ok" : "bad"}`, text: `${ch.ok ? "PASS" : "FAIL"} (${ch.exitCode}) · ${fmtDurationSec(ch.durationMs / 1000)}` })),
+              exp && ch.outputTail ? el("pre", { className: "code-box plain-code", style: "max-height:180px;", text: ch.outputTail }) : null,
+            );
+            row.addEventListener("click", () => {
+              if (state.expandedLiveChecks.has(k)) state.expandedLiveChecks.delete(k);
+              else state.expandedLiveChecks.add(k);
+              render();
+            });
+            return row;
+          }),
+        ),
+      );
+    }
+    const artSel = el("select", {}, el("option", { value: "", text: "Choose live artifact…" })) as HTMLSelectElement;
+    for (const a of d.artifacts) {
+      const opt = el("option", { value: a.relPath, text: `${a.kind}: ${a.label} (${a.sizeBytes.toLocaleString()}B)` }) as HTMLOptionElement;
+      if (a.relPath === state.liveArtifactPath) opt.selected = true;
+      artSel.appendChild(opt);
+    }
+    artSel.addEventListener("change", () => artSel.value && void loadLiveArtifact(artSel.value));
+    const quickBtns = ["spec.md", "plan.json", "review-summary.json", "diff.patch", "eval.log"].map((qf) => {
+      const found = d.artifacts.find((a) => a.relPath === qf || a.relPath.endsWith(`/${qf}`));
+      const b = el("button", { className: `btn sm ${found && state.liveArtifactPath === found.relPath ? "primary" : ""}`, type: "button", disabled: !found, text: qf });
+      b.addEventListener("click", () => found && void loadLiveArtifact(found.relPath));
+      return b;
+    });
+    body.appendChild(el("div", { style: "display:flex;gap:6px;flex-wrap:wrap;align-items:center;" }, ...quickBtns, artSel));
+    if (state.loadingLiveArtifact) body.appendChild(el("div", { className: "muted", text: "Loading artifact…" }));
+    else if (state.liveArtifactError) body.appendChild(el("div", { className: "warning-banner", text: state.liveArtifactError }));
+    else if (state.liveArtifactData) body.appendChild(el("pre", { className: "code-box plain-code", style: "max-height:420px;", text: state.liveArtifactData.content }));
+  } else {
+    body.appendChild(
+      d.logTail.length === 0
+        ? el("div", { className: "muted", text: "eval.log is empty so far." })
+        : el("pre", { className: "code-box plain-code", style: "max-height:420px;", text: d.logTail.join("\n") }),
+    );
+  }
+
+  panel.appendChild(body);
+  return panel;
+}
+
 function renderLiveTab(): HTMLElement {
   const wrap = el("div", { style: "display: flex; flex-direction: column; gap: 12px;" });
   if (state.liveError) wrap.appendChild(el("div", { className: "warning-banner", text: state.liveError }));
@@ -2059,51 +2544,88 @@ function renderLiveTab(): HTMLElement {
         "div",
         { className: "panel-header" },
         el("div", { className: "panel-title", text: `Host Slots — cells: ${hs.activeCellSlots}, judges: ${hs.activeJudgeSlots}` }),
-        el("span", { className: "small muted num", text: `Updated ${new Date(live.updatedAt).toLocaleTimeString()}` }),
+        el("span", { className: "small muted num", text: `Updated ${new Date(live.updatedAt).toLocaleTimeString()} · auto 6s` }),
       ),
-      hs.holders.length === 0
+      live.activeEvals.length === 0
         ? el("div", { className: "panel-body muted", text: "No active dd-eval runs on this host." })
         : el(
             "div",
             { className: "panel-body", style: "display: flex; flex-direction: column; gap: 10px;" },
-            ...live.activeEvals.map((ev) =>
-              el(
+            ...live.activeEvals.map((ev) => {
+              const viewEvalBtn = el("button", { className: "btn sm primary", type: "button", text: "View Eval" });
+              viewEvalBtn.addEventListener("click", () => void openLiveDetail(ev.evalDir));
+              return el(
                 "div",
                 { className: "detail-card" },
                 el(
                   "div",
                   { className: "detail-card-head" },
-                  el("span", { className: "mono", text: `${ev.evalId} (${ev.status.caseId ?? "-"})` }),
-                  el("span", { className: "pill info", text: `${ev.status.evalStatus} · pid ${ev.pids.join(",")}` }),
-                ),
-                el(
-                  "table",
-                  { className: "grid" },
-                  el("thead", {}, el("tr", {}, el("th", { text: "Cell" }), el("th", { text: "Status" }), el("th", { text: "Stage" }), el("th", { text: "Works (done/run/pend/fail)" }), el("th", { text: "Checks" }))),
                   el(
-                    "tbody",
-                    {},
-                    ...ev.status.cells.map((c) =>
-                      el(
-                        "tr",
-                        {},
-                        el("td", { className: "mono small", text: c.label }),
-                        el("td", {}, el("span", { className: `pill ${c.runStatus === "completed" ? "ok" : c.runStatus === "running" ? "info" : c.runStatus === "failed" ? "bad" : ""}`, text: c.runStatus })),
-                        el("td", { className: "mono small", text: c.stage ?? "—" }),
-                        el("td", { className: "num small", text: `${c.worksDone}/${c.worksRunning}/${c.worksPending}/${c.worksFailed}` }),
-                        el("td", { className: "num small", text: c.checksTotal > 0 ? `${c.checksPassed}/${c.checksTotal}` : "—" }),
-                      ),
-                    ),
+                    "div",
+                    { style: "display:flex;align-items:center;gap:6px;flex-wrap:wrap;" },
+                    ev.command ? el("span", { className: "pill info", text: ev.command }) : null,
+                    el("span", { className: "mono", text: `${ev.evalId} (${ev.status.caseId ?? "-"})` }),
+                    el("span", { className: "pill info", text: `${ev.status.evalStatus} (${ev.status.completedCells}/${ev.status.expectedCells})${ev.pids.length > 0 ? ` · pid ${ev.pids.join(",")}` : ""}${ev.elapsedSec != null ? ` · ${fmtDurationSec(ev.elapsedSec)}` : ""}` }),
                   ),
+                  viewEvalBtn,
                 ),
-                ev.status.logTail.length > 0
-                  ? el("pre", { className: "code-box plain-code", style: "max-height: 160px;", text: ev.status.logTail.join("\n") })
+                ev.status.cells.length > 0
+                  ? el(
+                      "table",
+                      { className: "grid" },
+                      el("thead", {}, el("tr", {}, el("th", { text: "Cell" }), el("th", { text: "Status" }), el("th", { text: "Stage" }), el("th", { text: "Works (done/run/pend/fail)" }), el("th", { text: "Checks" }), el("th", { text: "" }))),
+                      el(
+                        "tbody",
+                        {},
+                        ...ev.status.cells.map((c) => {
+                          const btn = el("button", { className: "btn sm", type: "button", text: "View" });
+                          btn.addEventListener("click", (e) => {
+                            e.stopPropagation();
+                            void openLiveDetail(ev.evalDir, c.cellId);
+                          });
+                          const tr = el(
+                            "tr",
+                            { style: "cursor:pointer;" },
+                            el(
+                              "td",
+                              { className: "mono small" },
+                              el("div", { text: c.label }),
+                              c.activeWorkSlugs && c.activeWorkSlugs.length > 0
+                                ? el("div", { className: "muted", style: "font-size:11px;", text: `▶ ${c.activeWorkSlugs.join(", ")}` })
+                                : null,
+                            ),
+                            el("td", {}, el("span", { className: `pill ${c.runStatus === "completed" ? "ok" : c.runStatus === "running" ? "info" : c.runStatus === "failed" ? "bad" : ""}`, text: c.runStatus })),
+                            el("td", { className: "mono small", text: c.stage ?? "—" }),
+                            el("td", { className: "num small", text: `${c.worksDone}/${c.worksRunning}/${c.worksPending}/${c.worksFailed}` }),
+                            el("td", { className: "num small", text: c.checksTotal > 0 ? `${c.checksPassed}/${c.checksTotal}` : "—" }),
+                            el("td", {}, btn),
+                          );
+                          tr.addEventListener("click", () => void openLiveDetail(ev.evalDir, c.cellId));
+                          return tr;
+                        }),
+                      ),
+                    )
                   : null,
-              ),
-            ),
+                ev.status.judging.length > 0
+                  ? el(
+                      "div",
+                      { style: "display:flex;gap:6px;flex-wrap:wrap;margin-top:6px;" },
+                      ...ev.status.judging.map((j) =>
+                        el("span", { className: `pill ${j.reportReady ? "ok" : "info"}`, text: `${j.judgeSlug}: ${j.reportReady ? "ready" : `${j.cachedCells}/${j.expectedCells}`}` }),
+                      ),
+                    )
+                  : null,
+                ev.status.logTail.length > 0
+                  ? el("pre", { className: "code-box plain-code", style: "max-height: 140px;", text: ev.status.logTail.slice(-8).join("\n") })
+                  : null,
+              );
+            }),
           ),
     ),
   );
+  if (state.liveEvalDir) {
+    wrap.appendChild(renderLiveDetailPanel());
+  }
   return wrap;
 }
 
@@ -2425,10 +2947,39 @@ syncLivePolling();
 void loadLive();
 void loadCatalog(false);
 if (state.tab === "analytics") void loadAnalytics(false);
+if (state.tab === "live" && state.liveEvalDir) void loadLiveDetail(true);
+window.addEventListener("pagehide", () => {
+  if (state.liveTimer !== null) {
+    window.clearInterval(state.liveTimer);
+    state.liveTimer = null;
+  }
+});
 window.addEventListener("hashchange", () => {
   const prev = state.selectedKeys.join("|");
+  const prevLiveEval = state.liveEvalDir;
+  const prevLiveCell = state.liveCellId;
   readHashState();
+  syncLivePolling();
   if (state.tab === "analytics") void loadAnalytics(false);
+  if (state.tab === "live") {
+    if (!state.liveEvalDir && prevLiveEval) {
+      state.liveDetailSeq += 1;
+      state.liveArtifactSeq += 1;
+      state.loadingLiveDetail = false;
+      state.loadingLiveArtifact = false;
+      state.liveDetail = null;
+      state.liveDetailError = null;
+      state.liveArtifactPath = "";
+      state.liveArtifactData = null;
+      state.liveArtifactError = null;
+    } else if (state.liveEvalDir && (state.liveEvalDir !== prevLiveEval || state.liveCellId !== prevLiveCell)) {
+      const nextEval = state.liveEvalDir;
+      const nextCell = state.liveCellId;
+      state.liveEvalDir = prevLiveEval;
+      state.liveCellId = prevLiveCell;
+      void openLiveDetail(nextEval, nextCell || undefined);
+    }
+  }
   if (state.selectedKeys.join("|") !== prev) void loadComparison();
   else render();
 });

@@ -200,6 +200,27 @@ export async function startEvalUiServer(opts?: EvalUiServerOptions): Promise<Eva
           sendJson(res, 200, explorer.getLiveSnapshot(), isHead);
           return;
         }
+        if (pathname === "/api/live-detail") {
+          const evalParam = parsedUrl.searchParams.get("eval")?.trim() ?? "";
+          const cellParam = parsedUrl.searchParams.get("cell")?.trim() || undefined;
+          if (!evalParam) {
+            sendJson(res, 400, { error: "Query parameter `eval` is required" }, isHead);
+            return;
+          }
+          sendJson(res, 200, explorer.getLiveEvalDetail(evalParam, cellParam), isHead);
+          return;
+        }
+        if (pathname === "/api/live-artifact") {
+          const evalParam = parsedUrl.searchParams.get("eval")?.trim() ?? "";
+          const cellParam = parsedUrl.searchParams.get("cell")?.trim() || undefined;
+          const relPath = parsedUrl.searchParams.get("path") ?? "";
+          if (!evalParam || !relPath) {
+            sendJson(res, 400, { error: "Query parameters `eval` and `path` are required" }, isHead);
+            return;
+          }
+          sendJson(res, 200, explorer.readLiveArtifact(evalParam, relPath, cellParam), isHead);
+          return;
+        }
         if (pathname === "/api/compare") {
           const repeatedIds = parsedUrl.searchParams.getAll("id").map((s) => s.trim()).filter(Boolean);
           const ids =

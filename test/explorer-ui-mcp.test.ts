@@ -920,7 +920,15 @@ describe("dd-eval setup & stdio MCP server", () => {
       const consoleTool = toolsResp.result.tools.find((t) => t.name === "dd_eval_console")!;
       const agyUi = consoleTool._meta?.["com.google.antigravity/ui"] as { entrypoints?: Array<{ type: string }> } | undefined;
       expect(agyUi?.entrypoints?.map((e) => e.type)).toEqual(["aux_pane", "global"]);
-      for (const appOnlyName of ["dd_eval_ui_poll", "dd_eval_ui_compare", "dd_eval_ui_cell_detail", "dd_eval_ui_read_artifact", "dd_eval_ui_open_browser"]) {
+      for (const appOnlyName of [
+        "dd_eval_ui_poll",
+        "dd_eval_ui_compare",
+        "dd_eval_ui_cell_detail",
+        "dd_eval_ui_read_artifact",
+        "dd_eval_ui_live_detail",
+        "dd_eval_ui_read_live_artifact",
+        "dd_eval_ui_open_browser",
+      ]) {
         const t = toolsResp.result.tools.find((tool) => tool.name === appOnlyName);
         expect(t, appOnlyName).toBeTruthy();
         expect((t!._meta?.ui as { visibility?: string[] } | undefined)?.visibility, appOnlyName).toEqual(["app"]);
@@ -1683,5 +1691,622 @@ describe("dd-eval setup & stdio MCP server", () => {
     ]);
     const ov = queryAnalyticsOverview(gdb, { tier: "L3" });
     expect(ov.leaderboard).toHaveLength(3);
+  });
+});
+
+describe("dd-eval Live Eval Viewer", () => {
+  function setupLiveFixture() {
+    const root = makeTmpDir("dd-eval-live-");
+    const resultsDir = path.join(root, "results");
+    const casesDir = path.join(root, "cases");
+    const cacheDir = path.join(root, "cache");
+    const slotsFile = path.join(root, "host-slots.json");
+    fs.mkdirSync(resultsDir, { recursive: true });
+    fs.mkdirSync(casesDir, { recursive: true });
+    fs.mkdirSync(cacheDir, { recursive: true });
+
+    // 1. Live run dir with job.json (running, self PID), eval-state.json, coordinator.sqlite, events, artifact, eval.log
+    const runDir = path.join(resultsDir, "live-run");
+    const cellA = path.join(runDir, "cells", "cell_a");
+    const cellADb = path.join(cellA, "flow-home", "coordinator.sqlite");
+    fs.mkdirSync(path.dirname(cellADb), { recursive: true });
+    const db = new DatabaseSync(cellADb);
+    try {
+      db.exec(`
+        CREATE TABLE runs (run_id TEXT PRIMARY KEY, status TEXT, current_stage_id TEXT, created_at TEXT, updated_at TEXT);
+        CREATE TABLE sessions (id TEXT PRIMARY KEY, run_id TEXT, harness TEXT, model TEXT);
+        CREATE TABLE works (run_id TEXT, work_id TEXT, seq INTEGER, slug TEXT, stage_id TEXT, stage_seq INTEGER, parent_work_id TEXT, status TEXT, outcome TEXT, repair_round INTEGER, harness TEXT, model TEXT, effort TEXT, session_id TEXT, error TEXT, created_at TEXT, updated_at TEXT);
+        CREATE TABLE events (run_id TEXT, work_id TEXT, type TEXT, payload_json TEXT, created_at TEXT);
+      `);
+      db.prepare("INSERT INTO runs VALUES ('r_live', 'running', 'code', '2026-12-26T01:00:00Z', '2026-12-26T01:02:00Z')").run();
+      db.prepare("INSERT INTO sessions VALUES ('s1', 'r_live', 'opencode', 'opencode-go/hy4-flash')").run();
+      db.prepare("INSERT INTO works VALUES ('r_live', 'w1', 1, 'specify-core', 'specify', 1, NULL, 'done', 'ok', 0, 'opencode', 'opencode-go/hy4-flash', 'high', 's1', NULL, '2026-12-26T01:00:00Z', '2026-12-26T01:01:00Z')").run();
+      db.prepare("INSERT INTO works VALUES ('r_live', 'w2', 2, 'code-api', 'code', 1, NULL, 'running', NULL, 0, 'opencode', 'opencode-go/hy4-flash', 'high', 's1', NULL, '2026-12-26T01:01:00Z', '2026-12-26T01:01:30Z')").run();
+      db.prepare("INSERT INTO works VALUES ('r_live', 'w3', 3, 'code-wait', 'code', 2, 'w2', 'waiting_children', NULL, 0, 'opencode', 'opencode-go/hy4-flash', 'high', 's1', NULL, '2026-12-26T01:01:20Z', '2026-12-26T01:01:40Z')").run();
+    } finally {
+      db.close();
+    }
+    fs.mkdirSync(path.join(cellA, "flow-home", "runs", "r_live", "shared"), { recursive: true });
+    fs.writeFileSync(path.join(cellA, "flow-home", "runs", "r_live", "shared", "spec.md"), "# Live Spec\n\nWork in progress.\n", "utf8");
+    const runLog = path.join(runDir, "eval.log");
+    fs.writeFileSync(runLog, "line 1\nline 2 running code-api\n", "utf8");
+    fs.writeFileSync(
+      path.join(runDir, "events.jsonl"),
+      `${JSON.stringify({ timestamp: "2026-12-26T01:01:05Z", evalId: "ev_live_run", type: "work.started", cellId: "cell_a", message: "Started code-api" })}\n`,
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(runDir, "eval-state.json"),
+      JSON.stringify({
+        evalId: "ev_live_run",
+        caseId: "workspace-webhooks-outbox-v3",
+        caseTier: "L5",
+        status: "running",
+        createdAt: "2026-12-26T01:00:00.000Z",
+        expectedCells: [
+          { id: "cell_a", label: "hy41:bal", harness: "opencode", model: "opencode-go/hy4-flash", effort: "high", profileName: "opencode-go-hy41-flash-high", flow: "sdlc-balanced" },
+          { id: "cell_b", label: "hy41:free", harness: "opencode", model: "opencode-go/hy4-flash", effort: "high", profileName: "opencode-go-hy41-flash-high", flow: "sdlc-free" },
+        ],
+        artifacts: [
+          {
+            cell: { id: "cell_a", label: "hy41:bal", harness: "opencode", model: "opencode-go/hy4-flash", effort: "high", flow: "sdlc-balanced" },
+            checks: [{ name: "unit", command: "pnpm test", ok: true, exitCode: 0, durationMs: 1200, outputTail: "ok" }],
+          },
+        ],
+      }),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(runDir, "job.json"),
+      JSON.stringify({
+        pid: process.pid,
+        command: "run",
+        outDir: runDir,
+        logPath: runLog,
+        startedAt: "2026-12-26T01:00:00.000Z",
+        status: "running",
+        args: ["run", "--case", "workspace-webhooks-outbox-v3"],
+      }),
+      "utf8",
+    );
+
+    // 2. Live audit dir
+    const auditDir = path.join(resultsDir, "live-audit");
+    fs.mkdirSync(path.join(auditDir, "cells", "cell_a"), { recursive: true });
+    fs.writeFileSync(path.join(auditDir, "cells", "cell_a", "risk-audit.json"), JSON.stringify({ cellId: "cell_a" }), "utf8");
+    fs.writeFileSync(
+      path.join(auditDir, "risk-audit-summary.json"),
+      JSON.stringify({
+        evalId: "ev_live_audit",
+        caseId: "workspace-invitations-v3",
+        cells: [
+          { cellId: "cell_a", label: "cell_a", errors: 0 },
+          { cellId: "cell_b", label: "cell_b", errors: 0 },
+        ],
+      }),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(auditDir, "job.json"),
+      JSON.stringify({
+        pid: process.pid,
+        command: "audit",
+        outDir: auditDir,
+        logPath: path.join(auditDir, "eval.log"),
+        startedAt: "2026-12-26T01:05:00.000Z",
+        status: "running",
+        args: ["audit"],
+      }),
+      "utf8",
+    );
+
+    // 3. Live batch rejudge dir with --judges arg and one completed judge report.json
+    const rejudgeDir = path.join(resultsDir, "live-rejudge");
+    fs.mkdirSync(path.join(rejudgeDir, "claude"), { recursive: true });
+    fs.writeFileSync(path.join(rejudgeDir, "claude", "report.json"), JSON.stringify({ ok: true }), "utf8");
+    fs.writeFileSync(
+      path.join(rejudgeDir, "job.json"),
+      JSON.stringify({
+        pid: process.pid,
+        command: "rejudge",
+        outDir: rejudgeDir,
+        logPath: path.join(rejudgeDir, "eval.log"),
+        startedAt: "2026-12-26T01:06:00.000Z",
+        status: "running",
+        args: ["rejudge", "archive.tar.zst", "--judges", "claude,codex:gpt-6.2-sol@xhigh"],
+      }),
+      "utf8",
+    );
+
+    // 4. Stale/dead PID job (must be ignored by getLiveSnapshot)
+    const deadDir = path.join(resultsDir, "dead-job");
+    fs.mkdirSync(deadDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(deadDir, "job.json"),
+      JSON.stringify({
+        pid: 999999,
+        command: "run",
+        outDir: deadDir,
+        logPath: path.join(deadDir, "eval.log"),
+        startedAt: "2026-12-26T00:00:00.000Z",
+        status: "running",
+        args: ["run"],
+      }),
+      "utf8",
+    );
+
+    // 5. Symlink dir inside resultsDir pointing outside (must be ignored & rejected)
+    const outsideDir = makeTmpDir("dd-eval-outside-");
+    fs.writeFileSync(
+      path.join(outsideDir, "job.json"),
+      JSON.stringify({
+        pid: process.pid,
+        command: "run",
+        outDir: outsideDir,
+        logPath: path.join(outsideDir, "eval.log"),
+        startedAt: "2026-12-26T01:10:00.000Z",
+        status: "running",
+        args: ["run"],
+      }),
+      "utf8",
+    );
+    fs.symlinkSync(outsideDir, path.join(resultsDir, "symlink-job"));
+
+    // 6. Eval dir whose job.log points outside evalDir (must reject __eval__/eval.log read)
+    const escapedLogDir = path.join(resultsDir, "escaped-log");
+    fs.mkdirSync(escapedLogDir, { recursive: true });
+    const secretFile = path.join(outsideDir, "secret.txt");
+    fs.writeFileSync(secretFile, "TOP_SECRET", "utf8");
+    fs.writeFileSync(
+      path.join(escapedLogDir, "job.json"),
+      JSON.stringify({
+        pid: process.pid,
+        command: "run",
+        outDir: escapedLogDir,
+        logPath: secretFile,
+        startedAt: "2026-12-26T01:02:00.000Z",
+        status: "running",
+        args: ["run"],
+      }),
+      "utf8",
+    );
+
+    // 7. Host-slot holder directory (no job.json, only eval-state.json)
+    const slotDir = path.join(resultsDir, "slot-holder");
+    fs.mkdirSync(slotDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(slotDir, "eval-state.json"),
+      JSON.stringify({ evalId: "ev_slot_holder", caseId: "demo-case", status: "running", expectedCells: [] }),
+      "utf8",
+    );
+    fs.writeFileSync(
+      slotsFile,
+      JSON.stringify({
+        version: 1,
+        updatedAt: "2026-12-26T01:03:00.000Z",
+        slots: [
+          {
+            slotId: "slot_0",
+            pid: process.pid,
+            evalId: "ev_slot_holder",
+            evalDir: slotDir,
+            kind: "cell",
+            cellId: "cell_slot",
+            acquiredAt: "2026-12-26T01:03:00.000Z",
+            heartbeatAt: "2026-12-26T01:03:00.000Z",
+          },
+        ],
+      }),
+      "utf8",
+    );
+
+    return { root, resultsDir, casesDir, cacheDir, slotsFile, runDir, auditDir, rejudgeDir, escapedLogDir, slotDir, outsideDir, cellADb };
+  }
+
+  it("discovers slot holders and live job.json runs/audits/rejudges while ignoring dead PIDs and symlinks", () => {
+    const fx = setupLiveFixture();
+    const explorer = createEvalExplorerService({
+      resultsDir: fx.resultsDir,
+      casesDir: fx.casesDir,
+      cacheDir: fx.cacheDir,
+      slotsFile: fx.slotsFile,
+    });
+
+    const snap = explorer.getLiveSnapshot();
+    const dirs = snap.activeEvals.map((e) => path.basename(e.evalDir)).sort();
+    expect(dirs).toEqual(["escaped-log", "live-audit", "live-rejudge", "live-run", "slot-holder"]);
+
+    const auditItem = snap.activeEvals.find((e) => e.evalDir === fx.auditDir)!;
+    expect(auditItem.command).toBe("audit");
+    expect(auditItem.status.completedCells).toBe(1);
+    expect(auditItem.status.expectedCells).toBe(2);
+    expect(auditItem.status.cells.find((c) => c.cellId === "cell_a")?.runStatus).toBe("completed");
+    expect(auditItem.status.cells.find((c) => c.cellId === "cell_b")?.runStatus).toBe("running");
+
+    const rejudgeItem = snap.activeEvals.find((e) => e.evalDir === fx.rejudgeDir)!;
+    expect(rejudgeItem.command).toBe("rejudge");
+    expect(rejudgeItem.status.judging.map((j) => `${j.judgeSlug}:${j.reportReady}`)).toEqual(
+      expect.arrayContaining(["claude:true", "codex_gpt-6.2-sol_xhigh:false"]),
+    );
+
+    const runItem = snap.activeEvals.find((e) => e.evalDir === fx.runDir)!;
+    expect(runItem.status.cells.find((c) => c.cellId === "cell_a")?.activeWorkSlugs).toEqual([
+      "#2 code-api",
+      "#3 code-wait",
+    ]);
+  });
+
+  it("computes live stage elapsed durations, activeWorks, events, checks, and artifacts safely", () => {
+    const fx = setupLiveFixture();
+    const liveNowMs = Date.parse("2026-12-26T01:03:00Z");
+
+    // Direct sqlite-stages check: done work frozen at 60s, running work expanded to 120s, waiting_children to 100s
+    const liveStages = readCellStageBreakdown(fx.cellADb, { liveNowMs });
+    const specWork = liveStages.stages.find((s) => s.stageId === "specify")!.works[0]!;
+    const codeWorks = liveStages.stages.find((s) => s.stageId === "code")!.works;
+    expect(specWork.durationMs).toBe(60_000);
+    expect(codeWorks.find((w) => w.slug === "code-api")!.durationMs).toBe(120_000);
+    expect(codeWorks.find((w) => w.slug === "code-wait")!.durationMs).toBe(100_000);
+
+    const explorer = createEvalExplorerService({
+      resultsDir: fx.resultsDir,
+      casesDir: fx.casesDir,
+      cacheDir: fx.cacheDir,
+      slotsFile: fx.slotsFile,
+    });
+
+    const detail = explorer.getLiveEvalDetail(fx.runDir, "cell_a");
+    expect(detail.evalId).toBe("ev_live_run");
+    expect(detail.tier).toBe("L5");
+    expect(detail.cell?.profileName).toBe("opencode-go-hy41-flash-high");
+    expect(detail.activeWorks.map((w) => w.slug)).toEqual(["code-api", "code-wait"]);
+    expect(detail.checks).toHaveLength(1);
+    expect(detail.recentEvents.some((e) => e.message === "Started code-api")).toBe(true);
+    expect(detail.artifacts.some((a) => a.relPath === "__eval__/eval.log")).toBe(true);
+    expect(detail.artifacts.some((a) => a.relPath === "flow-home/runs/r_live/shared/spec.md")).toBe(true);
+    expect(detail.logTail).toEqual(["line 1", "line 2 running code-api"]);
+
+    const logArt = explorer.readLiveArtifact(fx.runDir, "__eval__/eval.log");
+    expect(logArt.content).toContain("line 2 running code-api");
+    const specArt = explorer.readLiveArtifact(fx.runDir, "flow-home/runs/r_live/shared/spec.md", "cell_a");
+    expect(specArt.content).toContain("# Live Spec");
+
+    // Security containment checks
+    expect(() => explorer.getLiveEvalDetail(fx.outsideDir)).toThrow(/escapes/i);
+    expect(() => explorer.getLiveEvalDetail(path.join(fx.resultsDir, "symlink-job"))).toThrow(/symlink/i);
+    expect(() => explorer.getLiveEvalDetail(fx.runDir, "../cell_b")).toThrow(/Invalid cellId/i);
+    expect(() => explorer.readLiveArtifact(fx.runDir, "../../outside.txt", "cell_a")).toThrow();
+    expect(() => explorer.readLiveArtifact(fx.runDir, "flow-home/runs/r_live/shared/spec.md", "a/b")).toThrow(/Invalid cellId/i);
+    expect(() => explorer.readLiveArtifact(fx.escapedLogDir, "__eval__/eval.log")).toThrow(/escapes/i);
+    const escapedDetail = explorer.getLiveEvalDetail(fx.escapedLogDir);
+    expect(escapedDetail.logTail).toEqual([]);
+    expect(escapedDetail.artifacts.some((a) => a.relPath === "__eval__/eval.log")).toBe(false);
+  });
+
+  it("serves /api/live-detail, /api/live-artifact, and MCP live tools with containment", async () => {
+    const fx = setupLiveFixture();
+    const server = await startEvalUiServer({
+      resultsDir: fx.resultsDir,
+      casesDir: fx.casesDir,
+      cacheDir: fx.cacheDir,
+      slotsFile: fx.slotsFile,
+    });
+    try {
+      const badParams = await fetch(`${server.url}/api/live-detail`);
+      expect(badParams.status).toBe(400);
+
+      const escaped = await fetch(`${server.url}/api/live-detail?eval=${encodeURIComponent(fx.outsideDir)}`);
+      expect(escaped.status).toBe(403);
+
+      const okDetail = await fetch(`${server.url}/api/live-detail?eval=live-run&cell=cell_a`);
+      expect(okDetail.status).toBe(200);
+      const detailJson = (await okDetail.json()) as { evalId: string; activeWorks: Array<{ slug: string }> };
+      expect(detailJson.evalId).toBe("ev_live_run");
+      expect(detailJson.activeWorks.map((w) => w.slug)).toEqual(["code-api", "code-wait"]);
+
+      const badArt = await fetch(`${server.url}/api/live-artifact?eval=live-run&cell=cell_a&path=${encodeURIComponent("../../etc/passwd")}`);
+      expect([400, 403, 404]).toContain(badArt.status);
+
+      const okArt = await fetch(`${server.url}/api/live-artifact?eval=live-run&cell=cell_a&path=${encodeURIComponent("flow-home/runs/r_live/shared/spec.md")}`);
+      expect(okArt.status).toBe(200);
+      expect(((await okArt.json()) as { content: string }).content).toContain("# Live Spec");
+    } finally {
+      await server.close();
+    }
+
+    // Stdio MCP live tool smoke test
+    const child = spawn(
+      process.execPath,
+      [path.join(repoRoot, "dist", "cli.js"), "mcp-server", "--results-dir", fx.resultsDir, "--cases-dir", fx.casesDir, "--cache-dir", fx.cacheDir],
+      { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, DD_EVAL_SLOTS_FILE: fx.slotsFile } },
+    );
+    let buf = "";
+    const pending = new Map<number, (msg: Record<string, unknown>) => void>();
+    child.stdout.on("data", (chunk: Buffer) => {
+      buf += chunk.toString("utf8");
+      while (true) {
+        const nl = buf.indexOf("\n");
+        if (nl < 0) break;
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        const msg = JSON.parse(line) as { id?: number } & Record<string, unknown>;
+        if (typeof msg.id === "number" && pending.has(msg.id)) {
+          const resolve = pending.get(msg.id)!;
+          pending.delete(msg.id);
+          resolve(msg);
+        }
+      }
+    });
+    const send = (id: number, method: string, params?: Record<string, unknown>) =>
+      new Promise<Record<string, unknown>>((resolve) => {
+        pending.set(id, resolve);
+        child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, ...(params ? { params } : {}) })}\n`);
+      });
+
+    try {
+      await send(1, "initialize", {
+        protocolVersion: "2024-11-05",
+        capabilities: {},
+        clientInfo: { name: "test-live", version: "1.0.0" },
+      });
+      child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`);
+
+      const detailCall = (await send(2, "tools/call", {
+        name: "dd_eval_ui_live_detail",
+        arguments: { evalDir: "live-run", cellId: "cell_a" },
+      })) as {
+        result: { isError?: boolean; structuredContent: { liveDetail: { evalId: string; activeWorks: Array<{ slug: string }> } } };
+      };
+      expect(detailCall.result.isError).toBeFalsy();
+      expect(detailCall.result.structuredContent.liveDetail.evalId).toBe("ev_live_run");
+      expect(detailCall.result.structuredContent.liveDetail.activeWorks.map((w) => w.slug)).toEqual(["code-api", "code-wait"]);
+
+      const artOk = (await send(3, "tools/call", {
+        name: "dd_eval_ui_read_live_artifact",
+        arguments: { evalDir: "live-run", cellId: "cell_a", relPath: "flow-home/runs/r_live/shared/spec.md" },
+      })) as { result: { isError?: boolean; structuredContent: { content: string } } };
+      expect(artOk.result.isError).toBeFalsy();
+      expect(artOk.result.structuredContent.content).toContain("# Live Spec");
+
+      const artBad = (await send(4, "tools/call", {
+        name: "dd_eval_ui_read_live_artifact",
+        arguments: { evalDir: "live-run", cellId: "cell_a", relPath: "../../etc/passwd" },
+      })) as { result: { isError?: boolean } };
+      expect(artBad.result.isError).toBe(true);
+
+      const openLive = (await send(5, "tools/call", {
+        name: "dd_eval_ui_open_browser",
+        arguments: { tab: "live", liveEval: "live-run", liveCell: "cell_a" },
+      })) as { result: { structuredContent: { url: string } } };
+      expect(openLive.result.structuredContent.url).toContain("tab=live");
+      expect(openLive.result.structuredContent.url).toContain("liveEval=live-run");
+      expect(openLive.result.structuredContent.url).toContain("liveCell=cell_a");
+    } finally {
+      child.stdin.end();
+      await new Promise<void>((resolve) => {
+        child.once("exit", () => resolve());
+        setTimeout(() => {
+          child.kill("SIGTERM");
+          resolve();
+        }, 2000);
+      });
+    }
+  });
+
+  it("covers review regressions: symlink escapes, log tail, audit errors, rejudge layouts, and evalId parity", () => {
+    const fx = setupLiveFixture();
+    const explorer = createEvalExplorerService({
+      resultsDir: fx.resultsDir,
+      casesDir: fx.casesDir,
+      cacheDir: fx.cacheDir,
+      slotsFile: fx.slotsFile,
+    });
+
+    // 1. Relative slash path resolved against resultsDir parent regardless of cwd
+    const relDetail = explorer.getLiveEvalDetail("results/live-run", "cell_a");
+    expect(relDetail.evalId).toBe("ev_live_run");
+
+    // 2. Host-slot evalId parity under custom slotsFile (no eval-state.json)
+    const slotRejudgeDir = path.join(fx.resultsDir, "slot-rejudge");
+    fs.mkdirSync(slotRejudgeDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(slotRejudgeDir, "job.json"),
+      JSON.stringify({
+        pid: process.pid,
+        command: "rejudge",
+        outDir: slotRejudgeDir,
+        logPath: path.join(slotRejudgeDir, "eval.log"),
+        startedAt: "2026-12-26T01:07:00.000Z",
+        status: "running",
+        args: ["rejudge", "archive.tar.zst", "--judge", "codex:gpt-6.2-sol", "--effort", "xhigh"],
+      }),
+      "utf8",
+    );
+    fs.mkdirSync(path.join(slotRejudgeDir, "target_a"), { recursive: true });
+    fs.writeFileSync(path.join(slotRejudgeDir, "target_a", "report.json"), "{}", "utf8");
+    const customSlots = path.join(fx.root, "custom-slots.json");
+    fs.writeFileSync(
+      customSlots,
+      JSON.stringify({
+        version: 1,
+        updatedAt: "2026-12-26T01:07:00.000Z",
+        slots: [
+          {
+            slotId: "s_rj",
+            pid: process.pid,
+            evalId: "rejudge_batch_custom",
+            evalDir: slotRejudgeDir,
+            kind: "judge",
+            provider: "codex",
+            acquiredAt: "2026-12-26T01:07:00.000Z",
+            heartbeatAt: "2026-12-26T01:07:00.000Z",
+          },
+        ],
+      }),
+      "utf8",
+    );
+    const customExplorer = createEvalExplorerService({
+      resultsDir: fx.resultsDir,
+      casesDir: fx.casesDir,
+      cacheDir: fx.cacheDir,
+      slotsFile: customSlots,
+    });
+    const rjDetail = customExplorer.getLiveEvalDetail(slotRejudgeDir);
+    expect(rjDetail.evalId).toBe("rejudge_batch_custom");
+    expect(rjDetail.pids).toContain(process.pid);
+    expect(rjDetail.judging).toEqual([
+      { judgeSlug: "codex_gpt-6.2-sol_xhigh", cachedCells: 1, expectedCells: 0, reportReady: true },
+    ]);
+
+    // 3. Multi-target nested <judgeSlug>/<targetSlug>/report.json
+    const nestedDir = path.join(fx.resultsDir, "nested-rejudge");
+    fs.mkdirSync(path.join(nestedDir, "claude", "t1"), { recursive: true });
+    fs.writeFileSync(path.join(nestedDir, "claude", "t1", "report.json"), "{}", "utf8");
+    fs.writeFileSync(
+      path.join(nestedDir, "job.json"),
+      JSON.stringify({
+        pid: process.pid,
+        command: "rejudge",
+        outDir: nestedDir,
+        logPath: path.join(nestedDir, "eval.log"),
+        startedAt: "2026-12-26T01:08:00.000Z",
+        status: "running",
+        args: ["rejudge", "a.tar.zst", "--judges", "claude,agy:gemini-4-neon-xhigh"],
+      }),
+      "utf8",
+    );
+    const nestedSt = inspectEvalStatus(nestedDir, { slotsFile: customSlots });
+    expect(nestedSt.judging.find((j) => j.judgeSlug === "claude")?.reportReady).toBe(true);
+    expect(nestedSt.judging.find((j) => j.judgeSlug === "agy_gemini-4-neon-xhigh")?.reportReady).toBe(false);
+
+    // 4. Tail read on eval.log > 64 KiB
+    const bigLogDir = path.join(fx.resultsDir, "big-log");
+    fs.mkdirSync(bigLogDir, { recursive: true });
+    const bigLogPath = path.join(bigLogDir, "eval.log");
+    fs.writeFileSync(bigLogPath, `HEAD_MARKER\n${"x".repeat(80 * 1024)}\nTAIL_MARKER\n`, "utf8");
+    fs.writeFileSync(
+      path.join(bigLogDir, "job.json"),
+      JSON.stringify({
+        pid: process.pid,
+        command: "run",
+        outDir: bigLogDir,
+        logPath: bigLogPath,
+        startedAt: "2026-12-26T01:08:00.000Z",
+        status: "running",
+        args: ["run"],
+      }),
+      "utf8",
+    );
+    const bigArt = explorer.readLiveArtifact(bigLogDir, "__eval__/eval.log", undefined, 64 * 1024);
+    expect(bigArt.truncated).toBe(true);
+    expect(bigArt.content).toContain("TAIL_MARKER");
+    expect(bigArt.content).not.toContain("HEAD_MARKER");
+
+    // 5. Reject job.logPath pointing to job.json & dangling symlink eval.log
+    const jsonLogDir = path.join(fx.resultsDir, "json-log");
+    fs.mkdirSync(jsonLogDir, { recursive: true });
+    const jsonLogPath = path.join(jsonLogDir, "job.json");
+    fs.writeFileSync(
+      jsonLogPath,
+      JSON.stringify({
+        pid: process.pid,
+        token: "secret-tok",
+        command: "run",
+        outDir: jsonLogDir,
+        logPath: jsonLogPath,
+        startedAt: "2026-12-26T01:08:00.000Z",
+        status: "running",
+        args: ["run"],
+      }),
+      "utf8",
+    );
+    expect(() => explorer.readLiveArtifact(jsonLogDir, "__eval__/eval.log")).toThrow(/escapes/i);
+    const jsonDetail = explorer.getLiveEvalDetail(jsonLogDir);
+    expect(jsonDetail.logTail).toEqual([]);
+
+    const dangDir = path.join(fx.resultsDir, "dangling-log");
+    fs.mkdirSync(dangDir, { recursive: true });
+    fs.symlinkSync(path.join(fx.outsideDir, "does-not-exist.log"), path.join(dangDir, "eval.log"));
+    fs.writeFileSync(
+      path.join(dangDir, "job.json"),
+      JSON.stringify({
+        pid: process.pid,
+        command: "run",
+        outDir: dangDir,
+        logPath: path.join(dangDir, "eval.log"),
+        startedAt: "2026-12-26T01:08:00.000Z",
+        status: "running",
+        args: ["run"],
+      }),
+      "utf8",
+    );
+    expect(() => explorer.readLiveArtifact(dangDir, "__eval__/eval.log")).toThrow(/escapes/i);
+
+    // 6. Symlinked flow-home & events.jsonl must be ignored
+    const symCellDir = path.join(fx.resultsDir, "sym-cell");
+    fs.mkdirSync(path.join(symCellDir, "cells", "c1"), { recursive: true });
+    const extHome = path.join(fx.outsideDir, "ext-flow-home");
+    fs.mkdirSync(extHome, { recursive: true });
+    fs.writeFileSync(path.join(extHome, "coordinator.sqlite"), "not-a-db", "utf8");
+    fs.symlinkSync(extHome, path.join(symCellDir, "cells", "c1", "flow-home"));
+    const extEvents = path.join(fx.outsideDir, "secret-events.jsonl");
+    fs.writeFileSync(extEvents, `${JSON.stringify({ timestamp: "2026-12-26T01:00:00Z", evalId: "x", type: "run.started", message: "LEAK" })}\n`, "utf8");
+    fs.symlinkSync(extEvents, path.join(symCellDir, "events.jsonl"));
+    fs.writeFileSync(
+      path.join(symCellDir, "eval-state.json"),
+      JSON.stringify({ evalId: "ev_sym", caseId: "demo", status: "running", expectedCells: [{ id: "c1", label: "c1" }, { id: "../escape", label: "bad" }] }),
+      "utf8",
+    );
+    const symDetail = explorer.getLiveEvalDetail(symCellDir, "c1");
+    expect(symDetail.allCells.map((c) => c.cellId)).toEqual(["c1"]);
+    expect(symDetail.stages).toEqual([]);
+    expect(symDetail.recentEvents).toEqual([]);
+
+    // 7. Audit errors > 0 surface as failed, and normal eval dir containing risk-audit-summary.json stays in SQLite mode
+    const errAuditDir = path.join(fx.resultsDir, "err-audit");
+    fs.mkdirSync(path.join(errAuditDir, "cells", "c1"), { recursive: true });
+    fs.writeFileSync(path.join(errAuditDir, "cells", "c1", "risk-audit.json"), "{}", "utf8");
+    fs.writeFileSync(
+      path.join(errAuditDir, "risk-audit-summary.json"),
+      JSON.stringify({ evalId: "ev_ea", caseId: "demo", cells: [{ cellId: "c1", label: "c1", errors: 2 }, { cellId: "../bad", label: "bad", errors: 1 }] }),
+      "utf8",
+    );
+    const errAuditSt = inspectEvalStatus(errAuditDir, { slotsFile: customSlots });
+    expect(errAuditSt.evalStatus).toBe("failed");
+    expect(errAuditSt.cells.map((c) => c.cellId)).toEqual(["c1"]);
+    expect(errAuditSt.cells[0]?.runStatus).toBe("failed");
+    expect(errAuditSt.cells[0]?.worksFailed).toBe(2);
+
+    fs.writeFileSync(path.join(fx.runDir, "risk-audit-summary.json"), JSON.stringify({ evalId: "ev_live_run", cells: [] }), "utf8");
+    const runWithAudit = explorer.getLiveEvalDetail(fx.runDir, "cell_a");
+    expect(runWithAudit.stages.length).toBeGreaterThan(0);
+
+    // 8. Interrupted job with SQLite runs.status='running' stops advancing durationMs
+    const deadRunDir = path.join(fx.resultsDir, "interrupted-run");
+    const deadDb = path.join(deadRunDir, "cells", "c1", "flow-home", "coordinator.sqlite");
+    fs.mkdirSync(path.dirname(deadDb), { recursive: true });
+    fs.copyFileSync(fx.cellADb, deadDb);
+    fs.writeFileSync(
+      path.join(deadRunDir, "job.json"),
+      JSON.stringify({
+        pid: 999999,
+        command: "run",
+        outDir: deadRunDir,
+        logPath: path.join(deadRunDir, "eval.log"),
+        startedAt: "2026-12-26T01:00:00.000Z",
+        status: "interrupted",
+        args: ["run"],
+      }),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(deadRunDir, "eval-state.json"),
+      JSON.stringify({ evalId: "ev_int", caseId: "demo", status: "interrupted", expectedCells: [{ id: "c1", label: "c1" }] }),
+      "utf8",
+    );
+    const intDetail = explorer.getLiveEvalDetail(deadRunDir, "c1");
+    expect(intDetail.evalStatus).toBe("interrupted");
+    expect(intDetail.activeWorks.find((w) => w.slug === "code-api")?.durationMs).toBe(30_000);
   });
 });

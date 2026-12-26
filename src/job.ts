@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { EffortLevel } from "@deksden-com/dd-harness";
+import { formatJudgeSlug, parseJudgeSpec } from "./eval-shared.js";
 import { type EvalEvent, readRecentEvalEvents } from "./events.js";
 import { withFileLock } from "./file-lock.js";
 import { atomicWriteJsonFile, isPidAlive } from "./fs-utils.js";
@@ -51,12 +52,19 @@ export interface EvalJobRecord {
 export interface CellLiveStatus {
   cellId: string;
   label: string;
+  harness?: string | null;
+  model?: string | null;
+  effort?: string | null;
+  modelRevision?: string | null;
+  profileName?: string | null;
+  flow?: string | null;
   stage: string | null;
   runStatus: string;
   worksDone: number;
   worksRunning: number;
   worksPending: number;
   worksFailed: number;
+  activeWorkSlugs?: string[];
   checksPassed: number;
   checksTotal: number;
   error?: string;
@@ -86,12 +94,83 @@ export interface EvalStatusSummary {
   logTail: string[];
 }
 
-function readJudgingProgress(outDir: string, expectedCells: number, primaryReportReady: boolean): JudgeProgressStatus[] {
+function isSafeSingleSegment(raw: string): boolean {
+  return (
+    Boolean(raw) &&
+    raw !== "." &&
+    raw !== ".." &&
+    !raw.includes("/") &&
+    !raw.includes("\\") &&
+    !raw.includes("\0") &&
+    !path.isAbsolute(raw)
+  );
+}
+
+function parseExpectedJudgeSlugsFromArgs(args: string[] | undefined): string[] {
+  if (!args || args.length === 0) return [];
+  let fallbackEffort: EffortLevel | undefined;
+  for (let i = 0; i < args.length; i += 1) {
+    const a = args[i]!;
+    if (a === "--effort") {
+      const next = args[i + 1];
+      if (next && !next.startsWith("--")) {
+        fallbackEffort = next as EffortLevel;
+        i += 1;
+      }
+    } else if (a.startsWith("--effort=")) {
+      fallbackEffort = a.slice("--effort=".length) as EffortLevel;
+    }
+  }
+  const slugs = new Set<string>();
+  for (let i = 0; i < args.length; i += 1) {
+    const a = args[i]!;
+    let raw: string | null = null;
+    if (a === "--judges" || a === "--judge") {
+      const next = args[i + 1];
+      if (next && !next.startsWith("--")) {
+        raw = next;
+        i += 1;
+      }
+    } else if (a.startsWith("--judges=")) {
+      raw = a.slice("--judges=".length);
+    } else if (a.startsWith("--judge=")) {
+      raw = a.slice("--judge=".length);
+    }
+    if (!raw) continue;
+    for (const part of raw.split(",")) {
+      const trimmed = part.trim();
+      if (!trimmed) continue;
+      try {
+        slugs.add(formatJudgeSlug(parseJudgeSpec(trimmed, fallbackEffort)));
+      } catch {
+        // fallback for partial/unrecognized specs
+      }
+    }
+  }
+  return Array.from(slugs);
+}
+
+function readJudgingProgress(
+  outDir: string,
+  expectedCells: number,
+  primaryReportReady: boolean,
+  jobArgs?: string[],
+): JudgeProgressStatus[] {
   const results = new Map<string, JudgeProgressStatus>();
+  const expectedSlugs = parseExpectedJudgeSlugsFromArgs(jobArgs);
+  const expectedSlugSet = new Set(expectedSlugs);
+  for (const slug of expectedSlugs) {
+    results.set(slug, {
+      judgeSlug: slug,
+      cachedCells: 0,
+      expectedCells,
+      reportReady: false,
+    });
+  }
   const judgmentsRoot = path.join(outDir, "judgments");
   if (fs.existsSync(judgmentsRoot)) {
     for (const entry of fs.readdirSync(judgmentsRoot, { withFileTypes: true })) {
-      if (!entry.isDirectory()) continue;
+      if (!entry.isDirectory() || entry.isSymbolicLink() || !isSafeSingleSegment(entry.name)) continue;
       const files = fs.readdirSync(path.join(judgmentsRoot, entry.name)).filter((f) => f.endsWith(".json"));
       results.set(entry.name, {
         judgeSlug: entry.name,
@@ -104,7 +183,7 @@ function readJudgingProgress(outDir: string, expectedCells: number, primaryRepor
   const reportsRoot = path.join(outDir, "reports");
   if (fs.existsSync(reportsRoot)) {
     for (const entry of fs.readdirSync(reportsRoot, { withFileTypes: true })) {
-      if (!entry.isDirectory()) continue;
+      if (!entry.isDirectory() || entry.isSymbolicLink() || !isSafeSingleSegment(entry.name)) continue;
       const hasReport = fs.existsSync(path.join(reportsRoot, entry.name, "report.json"));
       if (!hasReport) continue;
       const cur = results.get(entry.name) ?? {
@@ -116,6 +195,64 @@ function readJudgingProgress(outDir: string, expectedCells: number, primaryRepor
       cur.reportReady = true;
       results.set(entry.name, cur);
     }
+  }
+  // Batch rejudge writes `<outDir>/<judgeSlug>/report.json` or `<outDir>/<judgeSlug>/<targetSlug>/report.json`
+  const ignoredTopDirs = new Set(["cells", "judgments", "reports", "archives", "rejudge-cells"]);
+  try {
+    for (const entry of fs.readdirSync(outDir, { withFileTypes: true })) {
+      if (!entry.isDirectory() || entry.isSymbolicLink() || ignoredTopDirs.has(entry.name) || !isSafeSingleSegment(entry.name)) continue;
+      const entryDir = path.join(outDir, entry.name);
+      const hasDirectReport = fs.existsSync(path.join(entryDir, "report.json"));
+      if (hasDirectReport) {
+        if (expectedSlugSet.size === 1 && !expectedSlugSet.has(entry.name)) {
+          const onlySlug = expectedSlugs[0]!;
+          const cur = results.get(onlySlug) ?? {
+            judgeSlug: onlySlug,
+            cachedCells: 0,
+            expectedCells,
+            reportReady: false,
+          };
+          cur.cachedCells += 1;
+          cur.reportReady = expectedCells > 0 ? cur.cachedCells >= expectedCells : true;
+          results.set(onlySlug, cur);
+          continue;
+        }
+        const cur = results.get(entry.name) ?? {
+          judgeSlug: entry.name,
+          cachedCells: expectedCells,
+          expectedCells,
+          reportReady: true,
+        };
+        cur.cachedCells = Math.max(cur.cachedCells, expectedCells);
+        cur.reportReady = true;
+        results.set(entry.name, cur);
+      } else {
+        let subReports = 0;
+        try {
+          for (const sub of fs.readdirSync(entryDir, { withFileTypes: true })) {
+            if (!sub.isDirectory() || sub.isSymbolicLink() || !isSafeSingleSegment(sub.name)) continue;
+            if (fs.existsSync(path.join(entryDir, sub.name, "report.json"))) {
+              subReports += 1;
+            }
+          }
+        } catch {
+          // ignore unreadable subdir
+        }
+        if (subReports > 0) {
+          const cur = results.get(entry.name) ?? {
+            judgeSlug: entry.name,
+            cachedCells: 0,
+            expectedCells,
+            reportReady: false,
+          };
+          cur.cachedCells = Math.max(cur.cachedCells, subReports);
+          cur.reportReady = expectedCells > 0 ? cur.cachedCells >= expectedCells : true;
+          results.set(entry.name, cur);
+        }
+      }
+    }
+  } catch {
+    // ignore unreadable dir
   }
   if (primaryReportReady) {
     try {
@@ -281,12 +418,18 @@ function readLiveSqliteStatus(flowHome: string): {
   running: number;
   pending: number;
   failed: number;
+  activeWorkSlugs: string[];
 } | null {
   const dbPath = path.join(flowHome, "coordinator.sqlite");
   if (!fs.existsSync(dbPath)) return null;
   let db: DatabaseSync | null = null;
   try {
     db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      db.exec("PRAGMA busy_timeout = 2000;");
+    } catch {
+      // ignore if pragma unavailable
+    }
     const cols = db.prepare("PRAGMA table_info(runs)").all() as Array<{ name?: string }>;
     const colNames = new Set(cols.map((c) => c.name));
     const stageCol = colNames.has("current_stage_id")
@@ -313,6 +456,14 @@ function readLiveSqliteStatus(flowHome: string): {
       else if (row.status === "pending" || row.status === "ready") pending += n;
       else if (row.status === "failed") failed += n;
     }
+    const activeRows = db
+      .prepare(
+        "SELECT seq, slug, stage_id FROM works WHERE run_id = ? AND status IN ('running', 'waiting_children') ORDER BY seq ASC LIMIT 6",
+      )
+      .all(run.run_id) as Array<{ seq?: number; slug?: string; stage_id?: string }>;
+    const activeWorkSlugs = activeRows
+      .filter((r) => typeof r.slug === "string" && r.slug.length > 0)
+      .map((r) => `#${Number(r.seq ?? 0)} ${r.slug}`);
     return {
       stage: run.current_stage ? String(run.current_stage) : null,
       runStatus: run.status ? String(run.status) : null,
@@ -320,6 +471,7 @@ function readLiveSqliteStatus(flowHome: string): {
       running,
       pending,
       failed,
+      activeWorkSlugs,
     };
   } catch {
     return null;
@@ -332,29 +484,100 @@ function readLiveSqliteStatus(flowHome: string): {
   }
 }
 
+interface InspectableCellMeta {
+  id: string;
+  label: string;
+  harness?: string | null;
+  model?: string | null;
+  effort?: string | null;
+  modelRevision?: string | null;
+  profileName?: string | null;
+  flow?: string | null;
+}
+
 interface InspectableEvalState {
   evalId?: string;
   caseId?: string;
   status?: string;
-  expectedCells?: Array<{ id: string; label: string }>;
+  expectedCells?: InspectableCellMeta[];
   artifacts?: Array<{
-    cell: { id: string; label: string };
+    cell: InspectableCellMeta;
     flowMetrics?: { runStatus?: string; totalWorks?: number };
     checks?: Array<{ ok: boolean }>;
     error?: string;
   }>;
 }
 
-function readLogTail(logPath: string, maxLines = 15): string[] {
-  if (!fs.existsSync(logPath)) return [];
+const ALLOWED_LOG_EXTS = new Set([".log", ".txt"]);
+
+export function resolveContainedLogPath(outDir: string, candidate?: string | null): string | null {
+  const baseDir = path.resolve(outDir);
+  const resolved = candidate ? path.resolve(candidate) : path.join(baseDir, "eval.log");
+  const rel = path.relative(baseDir, resolved);
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return null;
+  const ext = path.extname(resolved).toLowerCase();
+  if (!ALLOWED_LOG_EXTS.has(ext) && path.basename(resolved) !== "eval.log") return null;
+  try {
+    const lstat = fs.lstatSync(resolved);
+    if (lstat.isSymbolicLink() || !lstat.isFile()) return null;
+    const realBase = fs.realpathSync(baseDir);
+    const realFile = fs.realpathSync(resolved);
+    const realRel = path.relative(realBase, realFile);
+    if (!realRel || realRel.startsWith("..") || path.isAbsolute(realRel)) return null;
+    return resolved;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT") return resolved;
+    return null;
+  }
+}
+
+export function readContainedLogTail(
+  logPath: string,
+  maxBytes = 64 * 1024,
+): { sizeBytes: number; truncated: boolean; content: string } {
   let fd: number | null = null;
   try {
-    const stat = fs.statSync(logPath);
-    if (stat.size <= 0) return [];
+    const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+    fd = fs.openSync(logPath, flags);
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) {
+      throw new Error("Log path is not a regular file");
+    }
+    if (stat.size <= 0) {
+      return { sizeBytes: 0, truncated: false, content: "" };
+    }
+    const offset = Math.max(0, stat.size - maxBytes);
+    const len = stat.size - offset;
+    const buf = Buffer.allocUnsafe(len);
+    fs.readSync(fd, buf, 0, len, offset);
+    let text = buf.toString("utf8");
+    if (offset > 0) {
+      const nl = text.indexOf("\n");
+      if (nl >= 0) text = text.slice(nl + 1);
+    }
+    return { sizeBytes: stat.size, truncated: offset > 0, content: text };
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+export function readLogTail(logPath: string, maxLines = 15): string[] {
+  let fd: number | null = null;
+  try {
+    const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+    fd = fs.openSync(logPath, flags);
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.size <= 0) return [];
     const maxBytes = 32 * 1024;
     const offset = Math.max(0, stat.size - maxBytes);
     const len = stat.size - offset;
-    fd = fs.openSync(logPath, "r");
     const buf = Buffer.allocUnsafe(len);
     fs.readSync(fd, buf, 0, len, offset);
     const text = buf.toString("utf8");
@@ -375,7 +598,7 @@ function readLogTail(logPath: string, maxLines = 15): string[] {
   }
 }
 
-export function inspectEvalStatus(evalDir: string): EvalStatusSummary {
+export function inspectEvalStatus(evalDir: string, opts?: { slotsFile?: string }): EvalStatusSummary {
   const outDir = path.resolve(evalDir);
   if (!fs.existsSync(outDir)) {
     throw new Error(`Eval directory not found: ${outDir}`);
@@ -393,19 +616,115 @@ export function inspectEvalStatus(evalDir: string): EvalStatusSummary {
 
   const reportReady = fs.existsSync(path.join(outDir, "report.json"));
   const artifactById = new Map((state?.artifacts ?? []).map((a) => [a.cell.id, a]));
-  const cellDefs: Array<{ id: string; label: string }> =
+  const rawCellDefs: InspectableCellMeta[] =
     Array.isArray(state?.expectedCells) && state.expectedCells.length > 0
       ? state.expectedCells
-      : (state?.artifacts ?? []).map((a) => ({ id: a.cell.id, label: a.cell.label }));
+      : (state?.artifacts ?? []).map((a) => a.cell);
+  const cellDefs: InspectableCellMeta[] = rawCellDefs.filter((c) => isSafeSingleSegment(c.id));
 
   // Discover active cells on disk before their first checkpoint completes
   const cellsRoot = path.join(outDir, "cells");
   if (cellDefs.length === 0 && fs.existsSync(cellsRoot)) {
     for (const entry of fs.readdirSync(cellsRoot, { withFileTypes: true })) {
-      if (entry.isDirectory()) {
+      if (entry.isDirectory() && !entry.isSymbolicLink() && isSafeSingleSegment(entry.name)) {
         cellDefs.push({ id: entry.name, label: entry.name });
       }
     }
+  }
+
+  let evalId: string | null = state?.evalId ?? null;
+  let caseId: string | null = state?.caseId ?? null;
+  let completedCells = (state?.artifacts ?? []).filter(
+    (a) => !a.error && a.flowMetrics?.runStatus === "completed",
+  ).length;
+
+  const auditSummaryPath = path.join(outDir, "risk-audit-summary.json");
+  const isAuditJob = job?.command === "audit" || (!state && !reportReady && fs.existsSync(auditSummaryPath));
+  if (isAuditJob) {
+    const auditErrorsByCell = new Map<string, number>();
+    if (fs.existsSync(auditSummaryPath)) {
+      try {
+        const auditSum = JSON.parse(fs.readFileSync(auditSummaryPath, "utf8")) as {
+          evalId?: string;
+          caseId?: string;
+          cells?: Array<{ cellId?: string; label?: string; errors?: number }>;
+        };
+        if (!evalId && auditSum.evalId) evalId = auditSum.evalId;
+        if (!caseId && auditSum.caseId) caseId = auditSum.caseId;
+        if (Array.isArray(auditSum.cells)) {
+          for (const ac of auditSum.cells) {
+            if (!ac.cellId || !isSafeSingleSegment(ac.cellId)) continue;
+            if (typeof ac.errors === "number" && ac.errors > 0) {
+              auditErrorsByCell.set(ac.cellId, ac.errors);
+            }
+            const existing = cellDefs.find((c) => c.id === ac.cellId);
+            if (!existing) {
+              cellDefs.push({ id: ac.cellId, label: ac.label ?? ac.cellId });
+            } else if (existing.label === existing.id && ac.label) {
+              existing.label = ac.label;
+            }
+          }
+        }
+      } catch {
+        // ignore corrupt summary
+      }
+    }
+    let auditDone = 0;
+    let auditFailed = 0;
+    const cells: CellLiveStatus[] = cellDefs.map((c) => {
+      const hasAuditFile = fs.existsSync(path.join(cellsRoot, c.id, "risk-audit.json"));
+      const errCount = auditErrorsByCell.get(c.id) ?? 0;
+      if (errCount > 0) auditFailed += 1;
+      else if (hasAuditFile) auditDone += 1;
+      return {
+        cellId: c.id,
+        label: c.label,
+        harness: c.harness ?? null,
+        model: c.model ?? null,
+        effort: c.effort ?? null,
+        modelRevision: c.modelRevision ?? null,
+        profileName: c.profileName ?? null,
+        flow: c.flow ?? null,
+        stage: "risk-audit",
+        runStatus: errCount > 0 ? "failed" : hasAuditFile ? "completed" : job?.status === "running" ? "running" : "pending",
+        worksDone: hasAuditFile && errCount === 0 ? 1 : 0,
+        worksRunning: !hasAuditFile && errCount === 0 && job?.status === "running" ? 1 : 0,
+        worksPending: 0,
+        worksFailed: errCount,
+        checksPassed: 0,
+        checksTotal: 0,
+        ...(errCount > 0 ? { error: `${errCount} audit domain error(s)` } : {}),
+      };
+    });
+    completedCells = auditDone;
+    let evalStatus =
+      job?.status ??
+      (auditFailed > 0
+        ? "failed"
+        : auditDone > 0 && auditDone === cellDefs.length
+          ? "completed"
+          : "unknown");
+    if (job?.status === "running") evalStatus = "running";
+    else if (job?.status === "interrupted") evalStatus = "interrupted";
+    else if (job?.status === "failed" || auditFailed > 0) evalStatus = "failed";
+
+    const safeLogPath = resolveContainedLogPath(outDir, job?.logPath);
+    return {
+      outDir,
+      job,
+      evalStatus,
+      evalId,
+      caseId,
+      expectedCells: cellDefs.length,
+      completedCells,
+      reportReady: fs.existsSync(auditSummaryPath),
+      executionSummaryReady: false,
+      cells,
+      judging: [],
+      recentEvents: readRecentEvalEvents(outDir, 8),
+      hostSlots: inspectHostSlots(opts?.slotsFile),
+      logTail: safeLogPath ? readLogTail(safeLogPath, 15) : [],
+    };
   }
 
   const cells: CellLiveStatus[] = cellDefs.map((c) => {
@@ -413,28 +732,38 @@ export function inspectEvalStatus(evalDir: string): EvalStatusSummary {
     const live = readLiveSqliteStatus(path.join(cellsRoot, c.id, "flow-home"));
     const checksTotal = art?.checks?.length ?? 0;
     const checksPassed = art?.checks?.filter((ch) => ch.ok).length ?? 0;
-    const isActivelyResuming = live?.runStatus === "running" && (!art || art.flowMetrics?.runStatus !== "completed");
+    const isActivelyResuming =
+      live?.runStatus === "running" &&
+      (!art || art.flowMetrics?.runStatus !== "completed") &&
+      (!job || job.status === "running");
     const runStatus = isActivelyResuming
       ? "running"
-      : (art?.flowMetrics?.runStatus ?? live?.runStatus ?? (art ? "completed" : "pending"));
+      : live?.runStatus === "running" && job && job.status !== "running"
+        ? job.status
+        : (art?.flowMetrics?.runStatus ?? live?.runStatus ?? (art ? "completed" : "pending"));
     return {
       cellId: c.id,
       label: c.label,
+      harness: c.harness ?? null,
+      model: c.model ?? null,
+      effort: c.effort ?? null,
+      modelRevision: c.modelRevision ?? null,
+      profileName: c.profileName ?? null,
+      flow: c.flow ?? null,
       stage: live?.stage ?? (art ? "done" : null),
       runStatus,
       worksDone: live?.done ?? (art?.flowMetrics?.totalWorks ?? 0),
       worksRunning: live?.running ?? 0,
       worksPending: live?.pending ?? 0,
       worksFailed: live?.failed ?? 0,
+      ...(live?.activeWorkSlugs && live.activeWorkSlugs.length > 0
+        ? { activeWorkSlugs: live.activeWorkSlugs }
+        : {}),
       checksPassed,
       checksTotal,
       ...(!isActivelyResuming && art?.error ? { error: art.error } : {}),
     };
   });
-
-  const completedCells = (state?.artifacts ?? []).filter(
-    (a) => !a.error && a.flowMetrics?.runStatus === "completed",
-  ).length;
 
   let evalStatus = state?.status ?? (reportReady ? "completed" : "unknown");
   if (job?.status === "running") {
@@ -445,20 +774,20 @@ export function inspectEvalStatus(evalDir: string): EvalStatusSummary {
     evalStatus = "failed";
   }
 
-  const logPath = job?.logPath ?? path.join(outDir, "eval.log");
-  const logTail = readLogTail(logPath, 15);
+  const safeLogPath = resolveContainedLogPath(outDir, job?.logPath);
+  const logTail = safeLogPath ? readLogTail(safeLogPath, 15) : [];
 
   const executionSummaryReady = fs.existsSync(path.join(outDir, "execution-summary.json"));
-  const judging = readJudgingProgress(outDir, cellDefs.length, reportReady);
+  const judging = readJudgingProgress(outDir, cellDefs.length, reportReady, job?.args);
   const recentEvents = readRecentEvalEvents(outDir, 8);
-  const hostSlots = inspectHostSlots();
+  const hostSlots = inspectHostSlots(opts?.slotsFile);
 
   return {
     outDir,
     job,
     evalStatus,
-    evalId: state?.evalId ?? null,
-    caseId: state?.caseId ?? null,
+    evalId,
+    caseId,
     expectedCells: cellDefs.length,
     completedCells,
     reportReady,

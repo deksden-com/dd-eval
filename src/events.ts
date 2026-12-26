@@ -45,16 +45,23 @@ export function appendEvalEvent(evalDir: string, event: Omit<EvalEvent, "timesta
 }
 
 export function readRecentEvalEvents(evalDir: string, maxLines = 10): EvalEvent[] {
-  const p = eventsFilePath(evalDir);
-  if (!fs.existsSync(p)) return [];
+  const baseDir = path.resolve(evalDir);
+  const p = eventsFilePath(baseDir);
   let fd: number | null = null;
   try {
-    const stat = fs.statSync(p);
-    if (stat.size <= 0) return [];
+    const lstat = fs.lstatSync(p);
+    if (!lstat.isFile() || lstat.isSymbolicLink()) return [];
+    const realBase = fs.realpathSync(baseDir);
+    const realFile = fs.realpathSync(p);
+    const realRel = path.relative(realBase, realFile);
+    if (!realRel || realRel.startsWith("..") || path.isAbsolute(realRel)) return [];
+    const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+    fd = fs.openSync(p, flags);
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.size <= 0) return [];
     const maxBytes = 64 * 1024;
     const offset = Math.max(0, stat.size - maxBytes);
     const len = stat.size - offset;
-    fd = fs.openSync(p, "r");
     const buf = Buffer.allocUnsafe(len);
     fs.readSync(fd, buf, 0, len, offset);
     const rawLines = buf.toString("utf8").split(/\r?\n/);

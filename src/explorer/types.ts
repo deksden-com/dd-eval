@@ -1,5 +1,6 @@
+import type { EvalEvent } from "../events.js";
 import type { HostSlotSnapshot } from "../host-slots.js";
-import type { EvalStatusSummary } from "../job.js";
+import type { CellLiveStatus, EvalStatusSummary, JudgeProgressStatus } from "../job.js";
 import type {
   CellRiskAuditReport,
   CheckResult,
@@ -204,7 +205,64 @@ export interface LiveEvalItem {
   evalId: string;
   evalDir: string;
   pids: number[];
+  command?: "run" | "rejudge" | "resume" | "audit" | null;
+  startedAt?: string | null;
+  elapsedSec?: number | null;
   status: EvalStatusSummary;
+}
+
+export interface LiveCellDetailSummary {
+  cellId: string;
+  label: string;
+  harness: string | null;
+  model: string | null;
+  effort: string | null;
+  modelRevision: string | null;
+  profileName: string | null;
+  flow: string | null;
+  stage: string | null;
+  runStatus: string;
+  worksDone: number;
+  worksRunning: number;
+  worksPending: number;
+  worksFailed: number;
+  repairRounds: number;
+  checksPassed: number;
+  checksTotal: number;
+  durationSec: number | null;
+  tokensTotal: number | null;
+  tokensInput: number | null;
+  tokensCached: number | null;
+  tokensUncached: number | null;
+  tokensOutput: number | null;
+  cacheHitPct: number | null;
+  error?: string;
+}
+
+export interface LiveCellDetailResponse {
+  updatedAt: string;
+  evalId: string | null;
+  evalDir: string;
+  command: "run" | "rejudge" | "resume" | "audit" | null;
+  evalStatus: string;
+  caseId: string | null;
+  tier: string | null;
+  pids: number[];
+  startedAt: string | null;
+  elapsedSec: number | null;
+  expectedCells: number;
+  completedCells: number;
+  cellId: string | null;
+  cell: LiveCellDetailSummary | null;
+  allCells: CellLiveStatus[];
+  stages: StageBreakdown[];
+  activeWorks: WorkStageDetail[];
+  checks: CheckResult[];
+  judging: JudgeProgressStatus[];
+  recentEvents: EvalEvent[];
+  artifacts: ArtifactEntry[];
+  logTail: string[];
+  warnings: string[];
 }
 
 export interface LiveSnapshotResponse {

@@ -92,7 +92,10 @@ function lastSessionField(
  * Reads per-stage and per-work breakdown from `coordinator.sqlite` strictly in read-only mode
  * (never instantiates `LocalCoordinator`, which runs write migrations).
  */
-export function readCellStageBreakdown(dbPath: string): {
+export function readCellStageBreakdown(
+  dbPath: string,
+  opts?: { liveNowMs?: number },
+): {
   runId: string | null;
   stages: StageBreakdown[];
   resolvedModels: string[];
@@ -104,6 +107,11 @@ export function readCellStageBreakdown(dbPath: string): {
   let db: DatabaseSync | null = null;
   try {
     db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      db.exec("PRAGMA busy_timeout = 2000;");
+    } catch {
+      // ignore if pragma unavailable
+    }
     const run = db
       .prepare("SELECT run_id FROM runs ORDER BY created_at DESC LIMIT 1")
       .get() as { run_id?: string } | undefined;
@@ -281,7 +289,16 @@ export function readCellStageBreakdown(dbPath: string): {
 
     for (const w of works) {
       const startMs = parseTimestampMs(w.created_at);
-      const endMs = parseTimestampMs(w.updated_at);
+      const rawEndMs = parseTimestampMs(w.updated_at);
+      const isLiveRunning =
+        opts?.liveNowMs !== undefined &&
+        (w.status === "running" || w.status === "waiting_children");
+      const endMs =
+        startMs !== null
+          ? isLiveRunning
+            ? Math.max(rawEndMs ?? startMs, opts.liveNowMs!)
+            : rawEndMs
+          : rawEndMs;
       const durationMs =
         startMs !== null && endMs !== null ? Math.max(0, endMs - startMs) : 0;
 

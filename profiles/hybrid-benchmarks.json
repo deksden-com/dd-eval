@@ -326,5 +326,11 @@
     "modelRevision": "1214",
     "effort": "max",
     "runtimeEnvMode": "inherit"
+  },
+  "opencode-go-hy41-flash-high": {
+    "harness": "opencode",
+    "model": "opencode-go/hy4-flash",
+    "effort": "high",
+    "runtimeEnvMode": "inherit"
   }
 }

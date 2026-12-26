@@ -12,6 +12,7 @@ import type {
   CatalogCellSummary,
   ComparisonResponse,
   ExplorerServiceOptions,
+  LiveCellDetailResponse,
   LiveSnapshotResponse,
 } from "../explorer/types.js";
 
@@ -115,6 +116,71 @@ function enforceToolPayloadCap(payload: Record<string, unknown>): Record<string,
     }
     while (detail.criticalDefects && detail.criticalDefects.length > 5 && size > MAX_TOOL_RESULT_BYTES) {
       detail.criticalDefects.length = Math.max(5, Math.floor(detail.criticalDefects.length * 0.7));
+      refreshSize();
+    }
+  }
+
+  const livePayload = trimmed.live as {
+    activeEvals?: Array<{
+      status?: {
+        cells?: unknown[];
+        recentEvents?: unknown[];
+        logTail?: string[];
+      };
+    }>;
+  } | undefined;
+  if (livePayload && size > MAX_TOOL_RESULT_BYTES) {
+    for (const ev of livePayload.activeEvals ?? []) {
+      if (ev.status?.logTail && ev.status.logTail.length > 5) {
+        ev.status.logTail = ev.status.logTail.slice(-5);
+      }
+      if (ev.status?.recentEvents && ev.status.recentEvents.length > 5) {
+        ev.status.recentEvents = ev.status.recentEvents.slice(-5);
+      }
+      if (ev.status?.cells && ev.status.cells.length > 8) {
+        ev.status.cells.length = 8;
+      }
+    }
+    refreshSize();
+    while (livePayload.activeEvals && livePayload.activeEvals.length > 1 && size > MAX_TOOL_RESULT_BYTES) {
+      livePayload.activeEvals.length = Math.max(1, Math.floor(livePayload.activeEvals.length * 0.7));
+      refreshSize();
+    }
+  }
+
+  const liveDetail = trimmed.liveDetail as {
+    stages?: Array<{ works?: unknown[] }>;
+    activeWorks?: unknown[];
+    checks?: Array<{ outputTail?: string }>;
+    artifacts?: unknown[];
+    recentEvents?: unknown[];
+    logTail?: string[];
+  } | undefined;
+  if (liveDetail && size > MAX_TOOL_RESULT_BYTES) {
+    for (const s of liveDetail.stages ?? []) {
+      if (s.works && s.works.length > 10) s.works.length = 10;
+    }
+    for (const ch of liveDetail.checks ?? []) {
+      if (ch.outputTail && ch.outputTail.length > 160) ch.outputTail = ch.outputTail.slice(0, 160);
+    }
+    if (liveDetail.activeWorks && liveDetail.activeWorks.length > 8) liveDetail.activeWorks.length = 8;
+    if (liveDetail.artifacts && liveDetail.artifacts.length > 15) liveDetail.artifacts.length = 15;
+    if (liveDetail.recentEvents && liveDetail.recentEvents.length > 10) liveDetail.recentEvents.length = 10;
+    if (liveDetail.logTail && liveDetail.logTail.length > 30) {
+      liveDetail.logTail = liveDetail.logTail.slice(-30);
+    }
+    refreshSize();
+    if (size > MAX_TOOL_RESULT_BYTES) {
+      for (const s of liveDetail.stages ?? []) {
+        if (s.works) s.works = [];
+      }
+      if (liveDetail.artifacts) liveDetail.artifacts = [];
+      if (liveDetail.logTail) liveDetail.logTail = liveDetail.logTail.slice(-10);
+      if (liveDetail.recentEvents) liveDetail.recentEvents = liveDetail.recentEvents.slice(-5);
+      refreshSize();
+    }
+    while (liveDetail.stages && liveDetail.stages.length > 5 && size > MAX_TOOL_RESULT_BYTES) {
+      liveDetail.stages.length = Math.max(5, Math.floor(liveDetail.stages.length * 0.7));
       refreshSize();
     }
   }
@@ -422,16 +488,130 @@ function compactLivePayload(live: LiveSnapshotResponse): Record<string, unknown>
       evalId: ev.evalId,
       evalDir: ev.evalDir,
       pids: ev.pids.slice(0, 8),
+      command: ev.command ?? null,
+      startedAt: ev.startedAt ?? null,
+      elapsedSec: ev.elapsedSec ?? null,
       status: {
         evalStatus: ev.status.evalStatus,
         caseId: ev.status.caseId,
         expectedCells: ev.status.expectedCells,
         completedCells: ev.status.completedCells,
-        cells: ev.status.cells.slice(0, 12),
+        cells: ev.status.cells.slice(0, 12).map((c) => ({
+          ...c,
+          activeWorkSlugs: c.activeWorkSlugs?.slice(0, 6),
+          ...(c.error ? { error: truncateText(c.error, 200) } : {}),
+        })),
         judging: ev.status.judging.slice(0, 8),
+        recentEvents: ev.status.recentEvents.slice(-10).map((e) => ({
+          timestamp: e.timestamp,
+          evalId: e.evalId,
+          type: e.type,
+          ...(e.cellId ? { cellId: e.cellId } : {}),
+          ...(e.label ? { label: e.label } : {}),
+          ...(e.judge ? { judge: e.judge } : {}),
+          ...(e.message ? { message: truncateText(e.message, 180) } : {}),
+          ...(e.error ? { error: truncateText(e.error, 180) } : {}),
+        })),
         logTail: ev.status.logTail.slice(-10).map((l) => truncateText(l, 200)),
       },
     })),
+  };
+}
+
+function compactLiveDetailPayload(detail: LiveCellDetailResponse): Record<string, unknown> {
+  return {
+    updatedAt: detail.updatedAt,
+    evalId: detail.evalId,
+    evalDir: detail.evalDir,
+    command: detail.command,
+    evalStatus: detail.evalStatus,
+    caseId: detail.caseId,
+    tier: detail.tier,
+    pids: detail.pids.slice(0, 8),
+    startedAt: detail.startedAt,
+    elapsedSec: detail.elapsedSec,
+    expectedCells: detail.expectedCells,
+    completedCells: detail.completedCells,
+    cellId: detail.cellId,
+    cell: detail.cell
+      ? {
+          ...detail.cell,
+          ...(detail.cell.error ? { error: truncateText(detail.cell.error, 240) } : {}),
+        }
+      : null,
+    allCells: detail.allCells.slice(0, 20).map((c) => ({
+      ...c,
+      activeWorkSlugs: c.activeWorkSlugs?.slice(0, 6),
+      ...(c.error ? { error: truncateText(c.error, 200) } : {}),
+    })),
+    stages: detail.stages.map((s) => {
+      // Keep active/running works first, then most recent works up to 40
+      const active = s.works.filter((w) => w.status === "running" || w.status === "waiting_children");
+      const rest = s.works.filter((w) => w.status !== "running" && w.status !== "waiting_children");
+      const picked = [...active, ...rest.slice(-Math.max(0, 40 - active.length))].sort((a, b) => a.seq - b.seq);
+      return {
+        stageId: s.stageId,
+        visits: s.visits,
+        durationMs: s.durationMs,
+        workCount: s.workCount,
+        worksDone: s.worksDone,
+        worksFailed: s.worksFailed,
+        repairRounds: s.repairRounds,
+        models: s.models,
+        harnesses: s.harnesses,
+        tokensTotal: s.tokensTotal,
+        tokensUncached: s.tokensUncached,
+        tokensCached: s.tokensCached,
+        cacheHitPct: s.cacheHitPct,
+        works: picked.slice(0, 40).map((w) => ({
+          seq: w.seq,
+          slug: w.slug,
+          stageId: w.stageId,
+          status: w.status,
+          outcome: w.outcome,
+          repairRound: w.repairRound,
+          model: w.model,
+          effort: w.effort,
+          durationMs: w.durationMs,
+          tokensUncached: w.tokensUncached,
+          error: w.error ? truncateText(w.error, 200) : null,
+        })),
+      };
+    }),
+    activeWorks: detail.activeWorks.slice(0, 12).map((w) => ({
+      seq: w.seq,
+      slug: w.slug,
+      stageId: w.stageId,
+      status: w.status,
+      repairRound: w.repairRound,
+      model: w.model,
+      effort: w.effort,
+      durationMs: w.durationMs,
+      tokensUncached: w.tokensUncached,
+    })),
+    ...(detail.activeWorks.length > 12 ? { activeWorksTotal: detail.activeWorks.length } : {}),
+    checks: detail.checks.slice(0, 20).map((ch) => ({
+      name: ch.name,
+      command: truncateText(ch.command, 160),
+      ok: ch.ok,
+      exitCode: ch.exitCode,
+      durationMs: ch.durationMs,
+      outputTail: truncateText(ch.outputTail, 600),
+    })),
+    judging: detail.judging.slice(0, 12),
+    recentEvents: detail.recentEvents.slice(-25).map((e) => ({
+      timestamp: e.timestamp,
+      evalId: e.evalId,
+      type: e.type,
+      ...(e.cellId ? { cellId: e.cellId } : {}),
+      ...(e.label ? { label: e.label } : {}),
+      ...(e.judge ? { judge: e.judge } : {}),
+      ...(e.message ? { message: truncateText(e.message, 200) } : {}),
+      ...(e.error ? { error: truncateText(e.error, 200) } : {}),
+    })),
+    artifacts: detail.artifacts.slice(0, 50),
+    logTail: detail.logTail.slice(-80).map((l) => truncateText(l, 240)),
+    warnings: detail.warnings.slice(0, 8).map((w) => truncateText(w, 200)),
   };
 }
 
@@ -969,6 +1149,63 @@ export function createDdEvalMcpServer(opts?: CreateDdEvalMcpServerOptions): DdEv
     },
   );
 
+  // 5d. App-only live eval detail inspector
+  server.registerTool(
+    "dd_eval_ui_live_detail",
+    {
+      title: "Inspect Live dd-eval Run (App)",
+      description: "App-only read-only endpoint returning live stage/work breakdown, active works, events, checks, judging progress, and artifacts for a running or recent eval.",
+      annotations: { readOnlyHint: true, openWorldHint: false },
+      inputSchema: z.object({
+        evalDir: z.string().min(1),
+        cellId: z.string().min(1).optional(),
+      }),
+      _meta: appOnlyMeta,
+    },
+    async (args) => {
+      try {
+        const liveDetail = explorer.getLiveEvalDetail(args.evalDir, args.cellId);
+        const text = `Live eval ${liveDetail.evalId ?? liveDetail.evalDir} (${liveDetail.evalStatus}${liveDetail.cell?.stage ? `, stage ${liveDetail.cell.stage}` : ""}) — ${liveDetail.completedCells}/${liveDetail.expectedCells} cells complete`;
+        return {
+          content: [{ type: "text", text }],
+          structuredContent: enforceToolPayloadCap({
+            liveDetail: compactLiveDetailPayload(liveDetail),
+            browserUrl: browserServer?.url ?? null,
+          }),
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  // 5e. App-only live artifact preview (strictly contained, 64 KiB cap)
+  server.registerTool(
+    "dd_eval_ui_read_live_artifact",
+    {
+      title: "Read Live dd-eval Artifact (App)",
+      description: "App-only read-only endpoint returning a contained UTF-8 artifact preview (up to 64 KiB) from a live or recent eval directory.",
+      annotations: { readOnlyHint: true, openWorldHint: false },
+      inputSchema: z.object({
+        evalDir: z.string().min(1),
+        relPath: z.string().min(1),
+        cellId: z.string().min(1).optional(),
+      }),
+      _meta: appOnlyMeta,
+    },
+    async (args) => {
+      try {
+        const art = explorer.readLiveArtifact(args.evalDir, args.relPath, args.cellId, 64 * 1024);
+        return {
+          content: [{ type: "text", text: truncateText(art.content, 2000) }],
+          structuredContent: art as unknown as Record<string, unknown>,
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
   // 6. App-only lazy full-browser launcher
   server.registerTool(
     "dd_eval_ui_open_browser",
@@ -979,6 +1216,8 @@ export function createDdEvalMcpServer(opts?: CreateDdEvalMcpServerOptions): DdEv
       inputSchema: z.object({
         cellKeys: z.array(z.string().min(1)).max(6).optional(),
         tab: z.string().min(1).optional(),
+        liveEval: z.string().min(1).optional(),
+        liveCell: z.string().min(1).optional(),
       }),
       _meta: appOnlyMeta,
     },
@@ -989,6 +1228,8 @@ export function createDdEvalMcpServer(opts?: CreateDdEvalMcpServerOptions): DdEv
         const tab = args.tab && VALID_BROWSER_TABS.has(args.tab) ? args.tab : "overview";
         params.set("tab", tab);
         for (const k of args.cellKeys ?? []) params.append("id", k);
+        if (args.liveEval) params.set("liveEval", args.liveEval);
+        if (args.liveCell) params.set("liveCell", args.liveCell);
         const url = `${handle.url}/#${params.toString()}`;
         return {
           content: [{ type: "text", text: `Full dd-eval browser running at ${url}` }],
