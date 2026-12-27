@@ -696,6 +696,11 @@ async function resumeSubjectCell(
       existingRun.status === "completed"
         ? { run: existingRun, hitlError: undefined }
         : await (async () => {
+            try {
+              await engine.syncStageTimeouts(runId);
+            } catch {
+              // Preserve existing work timeout when flow definition is unavailable or moved
+            }
             const driven = await engine.driveRun(runId);
             return driveRunHitlLoop(
               engine,

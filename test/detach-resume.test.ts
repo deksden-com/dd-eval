@@ -248,14 +248,16 @@ describe("dd-eval --detach, incremental checkpoints, status, and resume", () => 
     expect(savedBeforeResume.expectedCells).toHaveLength(2);
     expect(savedBeforeResume.artifacts).toHaveLength(2);
 
-    // Force cell B's SQLite work updated_at back 1 hour to prove resume resets stale pickup timestamps
+    // Force cell B's SQLite work updated_at back 1 hour and shrink execution_timeout_ms to prove resume
+    // resets stale pickup timestamps AND upgrades stale timeouts from flow.yaml
     const cellBDb = path.join(outDir, "cells", cells[1]!.id, "flow-home", "coordinator.sqlite");
     const db = new DatabaseSync(cellBDb);
     const staleIso = new Date(Date.now() - 3_600_000).toISOString();
+    db.prepare("UPDATE works SET updated_at = ?, execution_timeout_ms = 60000 WHERE status = 'failed'").run(staleIso);
     db.prepare("UPDATE works SET updated_at = ?").run(staleIso);
     db.close();
 
-    // Resume: cell A MUST NOT re-run; cell B resets stale work and finishes cleanly!
+    // Resume: cell A MUST NOT re-run; cell B resets stale work, syncs raised timeout, and finishes cleanly!
     allowCellBToPass = true;
     const callsABeforeResume = specifyCallsA;
     const resumed = await resumeMatrixEval({
@@ -265,6 +267,16 @@ describe("dd-eval --detach, incremental checkpoints, status, and resume", () => 
       skipGrandJudge: true,
       adapters: { mock: adapter },
     });
+    const dbAfter = new DatabaseSync(cellBDb, { readOnly: true });
+    const specifyTimeoutAfter = (
+      dbAfter
+        .prepare("SELECT execution_timeout_ms FROM works WHERE stage_id = 'specify' ORDER BY seq DESC LIMIT 1")
+        .get() as {
+        execution_timeout_ms: number;
+      }
+    ).execution_timeout_ms;
+    dbAfter.close();
+    expect(specifyTimeoutAfter).toBe(3_600_000);
     expect(specifyCallsA).toBe(callsABeforeResume);
     expect(resumed.report.cells.every((c) => c.flowMetrics.runStatus === "completed"), JSON.stringify(resumed.report.cells, null, 2)).toBe(true);
 
