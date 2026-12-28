@@ -14,7 +14,7 @@ import {
   recordBenchmarkEntriesAsync,
 } from "./archive.js";
 import { appendEvalEvent, type EvalEvent } from "./events.js";
-import { loadAssessmentFile, loadEvalCase, resolveHitlAnswer } from "./case-loader.js";
+import { loadAssessmentFile, loadEvalCase, loadHitlFile, REPEAT_HITL_DELEGATION_ANSWER, resolveHitlAnswer } from "./case-loader.js";
 import { atomicWriteJsonFile, type SavedRunConfig } from "./job.js";
 import {
   formatSlotHolders,
@@ -64,6 +64,7 @@ import type {
   EvalHarnessProfile,
   ExecutionSummaryReport,
   FlowMetrics,
+  HitlSpec,
   JudgeMode,
   MatrixCellSpec,
   MatrixEvalReport,
@@ -288,6 +289,43 @@ function prepareIsolatedCheckout(repo: string, baseRef: string, targetDir: strin
   return commit;
 }
 
+export { REPEAT_HITL_DELEGATION_ANSWER } from "./case-loader.js";
+
+export function resolveEffectiveHitlAnswer(
+  hitl: HitlSpec,
+  work: {
+    workId: string;
+    stageId: string;
+    question: string | null;
+    requiresApproval: boolean;
+    humanAnswer?: string | null;
+  },
+  priorBaseAnswers?: string | ReadonlySet<string> | null,
+): { answer: string; approve: boolean; matched: boolean; canonical: boolean; baseAnswer: string } {
+  const resolved = resolveHitlAnswer(hitl, work.stageId, work.question);
+  if (work.requiresApproval || resolved.approve) {
+    return { ...resolved, baseAnswer: resolved.answer };
+  }
+  const normalized = resolved.answer.trim();
+  if (priorBaseAnswers instanceof Set) {
+    if (priorBaseAnswers.has(normalized)) {
+      return { ...resolved, answer: REPEAT_HITL_DELEGATION_ANSWER, canonical: false, baseAnswer: resolved.answer };
+    }
+    return { ...resolved, baseAnswer: resolved.answer };
+  }
+  const previous = typeof priorBaseAnswers === "string" ? priorBaseAnswers : (work.humanAnswer ?? null);
+  if (previous !== null) {
+    const prevTrim = previous.trim();
+    if (
+      prevTrim === normalized ||
+      (priorBaseAnswers === undefined && prevTrim === REPEAT_HITL_DELEGATION_ANSWER.trim())
+    ) {
+      return { ...resolved, answer: REPEAT_HITL_DELEGATION_ANSWER, canonical: false, baseAnswer: resolved.answer };
+    }
+  }
+  return { ...resolved, baseAnswer: resolved.answer };
+}
+
 async function driveRunHitlLoop(
   engine: FlowEngine,
   coordinator: LocalCoordinator,
@@ -299,19 +337,26 @@ async function driveRunHitlLoop(
   let run = initialRun;
   let hitlCount = 0;
   let hitlError: string | undefined;
+  const seenBaseAnswersByWork = new Map<string, Set<string>>();
 
   while (run.status === "waiting_human" && hitlCount < maxHitl) {
     const waitingWorks = coordinator.listWorks(runId).filter((w) => w.status === "waiting_human");
     if (waitingWorks.length === 0) break;
     let blockedApproval = false;
     for (const w of waitingWorks) {
-      const resolved = resolveHitlAnswer(evalCase.hitl, w.stageId, w.question);
+      const priorSet = seenBaseAnswersByWork.get(w.workId);
+      const resolved = resolveEffectiveHitlAnswer(evalCase.hitl, w, priorSet);
       if (w.requiresApproval && !resolved.approve) {
         hitlError = `Approval gate on stage "${w.stageId}" (${w.workId}) was not approved by hitl-answers.yaml`;
         blockedApproval = true;
         break;
       }
       coordinator.answerHuman(runId, w.workId, resolved.answer, resolved.approve);
+      if (!w.requiresApproval && !resolved.approve) {
+        const nextSet = priorSet ?? new Set<string>();
+        nextSet.add(resolved.baseAnswer.trim());
+        seenBaseAnswersByWork.set(w.workId, nextSet);
+      }
     }
     if (blockedApproval) break;
     hitlCount += 1;
@@ -803,6 +848,7 @@ async function judgeStageWithRetry(params: {
   spec: AssessmentSpec["scopes"][string];
   artifact: CellEvalArtifact;
   taskPrompt: string;
+  hitl?: HitlSpec;
 }): Promise<CellEvalReport["judgments"][string]> {
   try {
     return await judgeStage(params);
@@ -892,6 +938,7 @@ async function judgeSingleCell(params: {
   taskPromptHash: string;
   assessment: AssessmentSpec;
   assessmentHash: string;
+  hitl?: HitlSpec;
   artifact: CellEvalArtifact;
   judgeAdapter: HarnessAdapter;
   judgeSpec: JudgeTargetSpec;
@@ -984,6 +1031,7 @@ async function judgeSingleCell(params: {
             spec,
             artifact: params.artifact,
             taskPrompt: params.taskPrompt,
+            hitl: params.hitl,
           }),
       });
       stageMap.set(spec.stage, judgment);
@@ -1042,6 +1090,7 @@ async function judgeAllCells(params: {
   expectedCheckCount: number;
   taskPrompt: string;
   assessment: AssessmentSpec;
+  hitl?: HitlSpec;
   artifacts: CellEvalArtifact[];
   judgeAdapter: HarnessAdapter;
   judgeModel?: string;
@@ -1082,6 +1131,7 @@ async function judgeAllCells(params: {
         taskPromptHash,
         assessment: params.assessment,
         assessmentHash,
+        hitl: params.hitl,
         artifact,
         judgeAdapter: params.judgeAdapter,
         judgeSpec,
@@ -1433,6 +1483,7 @@ export async function runMatrixEval(opts: RunMatrixOptions): Promise<MatrixEvalR
           taskPromptHash,
           assessment: opts.evalCase.assessment,
           assessmentHash,
+          hitl: opts.evalCase.hitl,
           artifact,
           judgeAdapter: adapters[pipe.spec.harness]!,
           judgeSpec: pipe.spec,
@@ -1959,6 +2010,23 @@ async function rejudgeEvalDirInternal(
   const semaphore = opts.semaphore ?? new AsyncSemaphore(providerLimit);
   const stageConcurrency = opts.judgeStageConcurrency ?? (opts.providerConcurrency === undefined && opts.concurrency ? opts.concurrency : 1);
 
+  let hitl: HitlSpec | undefined;
+  const hitlCandidates = [
+    ...(saved.caseDir ? [path.join(saved.caseDir, "hitl-answers.yaml")] : []),
+    ...(opts.assessmentPath ? [path.join(path.dirname(path.resolve(opts.assessmentPath)), "hitl-answers.yaml")] : []),
+  ];
+  for (const hitlPath of hitlCandidates) {
+    if (!fs.existsSync(hitlPath)) continue;
+    try {
+      hitl = loadHitlFile(hitlPath);
+      break;
+    } catch (err) {
+      console.warn(
+        `[dd-eval] failed to load hitl-answers.yaml at ${hitlPath}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
   try {
     const report = await judgeAllCells({
       evalDir,
@@ -1971,6 +2039,7 @@ async function rejudgeEvalDirInternal(
       expectedCheckCount: saved.expectedCheckCount ?? 0,
       taskPrompt: saved.taskPrompt,
       assessment,
+      hitl,
       artifacts: selected,
       judgeAdapter,
       judgeModel: opts.judgeModel,

@@ -234,44 +234,53 @@ function matchesPattern(pattern: string, text: string): boolean {
   }
 }
 
+export const REPEAT_HITL_DELEGATION_ANSWER =
+  "Решение полностью делегировано вам: подтверждаем ваш рекомендуемый практичный вариант (вариант 1, если вы предложили нумерованный выбор) в рамках ограничений среды и базовых требований безопасности. Явно зафиксируйте выбранный компромисс и его границы в артефактах этапа и немедленно продолжите выполнение этапа без повторных запросов к человеку.";
+
 /**
  * Deterministically resolves a canonical HITL answer for a paused Work:
  * 1. Exact stage + match filter
  * 2. Wildcard "*" + match filter
  * 3. Exact stage catch-all (no match)
  * 4. Wildcard "*" catch-all
- * 5. defaultAnswer
+ * 5. defaultAnswer (`canonical: false`)
  */
 export function resolveHitlAnswer(
   hitl: HitlSpec,
   stageId: string,
   question: string | null,
-): { answer: string; approve: boolean; matched: boolean } {
+): { answer: string; approve: boolean; matched: boolean; canonical: boolean } {
   const q = question ?? "";
   for (const r of hitl.rules) {
     if (r.stage === stageId && r.match && matchesPattern(r.match, q)) {
-      return { answer: r.answer, approve: r.approve === true, matched: true };
+      return { answer: r.answer, approve: r.approve === true, matched: true, canonical: true };
     }
   }
   for (const r of hitl.rules) {
     if (r.stage === "*" && r.match && matchesPattern(r.match, q)) {
-      return { answer: r.answer, approve: r.approve === true, matched: true };
+      return { answer: r.answer, approve: r.approve === true, matched: true, canonical: true };
     }
   }
   for (const r of hitl.rules) {
     if (r.stage === stageId && !r.match) {
-      return { answer: r.answer, approve: r.approve === true, matched: true };
+      return { answer: r.answer, approve: r.approve === true, matched: true, canonical: true };
     }
   }
   for (const r of hitl.rules) {
     if (r.stage === "*" && !r.match) {
-      return { answer: r.answer, approve: r.approve === true, matched: true };
+      return { answer: r.answer, approve: r.approve === true, matched: true, canonical: true };
     }
   }
   if (hitl.defaultAnswer !== undefined) {
-    return { answer: hitl.defaultAnswer, approve: false, matched: true };
+    return { answer: hitl.defaultAnswer, approve: false, matched: true, canonical: false };
   }
-  return { answer: "Proceed using the simplest repo-grounded default.", approve: false, matched: false };
+  return {
+    answer:
+      "Proceed using your recommended practical, repo-grounded option; explicitly document any chosen boundary or trade-off in the stage artifacts and continue without further clarification.",
+    approve: false,
+    matched: false,
+    canonical: false,
+  };
 }
 
 function isRepoUrl(raw: string): boolean {

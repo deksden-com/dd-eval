@@ -13,4 +13,4 @@ answers:
   - stage: merge
     approve: true
     answer: "Approved for eval branch completion."
-default_answer: "Следуйте каноническому пакету уточнений и существующим инвариантам репозитория dd-tasks (existing priority values low|medium|high)."
+default_answer: "Примите собственный рекомендуемый практичный вариант в рамках канонического пакета уточнений и инвариантов репозитория dd-tasks (existing priority values low|medium|high), явно зафиксируйте решение в артефактах этапа и продолжайте выполнение без дополнительных уточнений."

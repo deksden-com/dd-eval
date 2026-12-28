@@ -15,8 +15,10 @@ import {
   formatJudgeSlug,
   parseJudgeSpec,
   parseJudgesSpec,
+  REPEAT_HITL_DELEGATION_ANSWER,
   rejudgeBatch,
   rejudgeMatrixEval,
+  resolveEffectiveHitlAnswer,
   runMatrixEval,
 } from "../src/matrix-runner.js";
 import { renderMarkdownReport } from "../src/report.js";
@@ -1769,5 +1771,180 @@ scopes:
     } finally {
       unpacked.cleanup();
     }
+  });
+
+  it("loads all 5 cases with practical non-committal HITL defaults and preserves specify/merge rules", () => {
+    const caseIds = [
+      "task-priority",
+      "task-priority-filter-v3",
+      "workspace-invitations-v3",
+      "workspace-roles-and-members-v3",
+      "workspace-webhooks-outbox-v3",
+    ];
+    for (const id of caseIds) {
+      const c = loadEvalCase(path.join(EVAL_ROOT, "cases", id));
+      for (const stage of ["plan", "plan-review", "code"]) {
+        const res = resolveHitlAnswer(c.hitl, stage, "Which boundary should we pick?");
+        expect(res.matched, `${id}/${stage}`).toBe(true);
+        expect(res.canonical, `${id}/${stage}`).toBe(false);
+        expect(res.approve, `${id}/${stage}`).toBe(false);
+        expect(res.answer, `${id}/${stage}`).toContain("рекомендуемый практичный вариант");
+        expect(res.answer, `${id}/${stage}`).toContain("продолжайте выполнение без дополнительных уточнений");
+      }
+      const merge = resolveHitlAnswer(c.hitl, "merge", "Approve merge?");
+      expect(merge.approve, `${id}/merge`).toBe(true);
+      expect(merge.canonical, `${id}/merge`).toBe(true);
+      const spec = resolveHitlAnswer(c.hitl, "specify", "Clarify scope?");
+      expect(spec.matched, `${id}/specify`).toBe(true);
+      expect(spec.canonical, `${id}/specify`).toBe(true);
+      expect(spec.answer, `${id}/specify`).not.toContain("рекомендуемый практичный вариант");
+    }
+
+    const customRule = resolveHitlAnswer(
+      { rules: [{ stage: "design", answer: "Use relational schema" }] },
+      "design",
+      "Schema question?",
+    );
+    expect(customRule.canonical).toBe(true);
+
+    const noDefault = resolveHitlAnswer({ rules: [] }, "plan", "Need decision");
+    expect(noDefault.matched).toBe(false);
+    expect(noDefault.canonical).toBe(false);
+    expect(noDefault.approve).toBe(false);
+    expect(noDefault.answer).toContain("recommended practical, repo-grounded option");
+  });
+
+  it("escalates repeated identical HITL answers to delegation without overriding match rules or approvals", () => {
+    const webhooksCase = loadEvalCase(path.join(EVAL_ROOT, "cases", "workspace-webhooks-outbox-v3"));
+    const firstPlan = resolveEffectiveHitlAnswer(webhooksCase.hitl, {
+      workId: "0015-plan",
+      stageId: "plan",
+      question: "Option 1 or 2?",
+      requiresApproval: false,
+      humanAnswer: null,
+    });
+    expect(firstPlan.answer).toBe(webhooksCase.hitl.defaultAnswer);
+
+    // Repeat on plan via priorBaseAnswer map
+    const secondPlan = resolveEffectiveHitlAnswer(
+      webhooksCase.hitl,
+      {
+        workId: "0015-plan",
+        stageId: "plan",
+        question: "Still Option 1 or 2?",
+        requiresApproval: false,
+        humanAnswer: null,
+      },
+      firstPlan.baseAnswer,
+    );
+    expect(secondPlan.answer).toBe(REPEAT_HITL_DELEGATION_ANSWER);
+    expect(secondPlan.canonical).toBe(false);
+    expect(secondPlan.baseAnswer).toBe(webhooksCase.hitl.defaultAnswer);
+    expect(secondPlan.approve).toBe(false);
+
+    // Round 3+ must NOT oscillate back to defaultAnswer
+    const thirdPlan = resolveEffectiveHitlAnswer(
+      webhooksCase.hitl,
+      {
+        workId: "0015-plan",
+        stageId: "plan",
+        question: "Third time asking Option 1 or 2?",
+        requiresApproval: false,
+        humanAnswer: REPEAT_HITL_DELEGATION_ANSWER,
+      },
+      secondPlan.baseAnswer,
+    );
+    expect(thirdPlan.answer).toBe(REPEAT_HITL_DELEGATION_ANSWER);
+
+    // Resume re-entry (no in-memory priorBaseAnswer, persisted humanAnswer === delegation) stays delegated
+    const resumedPlan = resolveEffectiveHitlAnswer(webhooksCase.hitl, {
+      workId: "0015-plan",
+      stageId: "plan",
+      question: "Asking again after resume?",
+      requiresApproval: false,
+      humanAnswer: REPEAT_HITL_DELEGATION_ANSWER,
+    });
+    expect(resumedPlan.answer).toBe(REPEAT_HITL_DELEGATION_ANSWER);
+
+    // Repeat on specify via persisted work.humanAnswer
+    const firstSpec = resolveEffectiveHitlAnswer(webhooksCase.hitl, {
+      workId: "0001-specify",
+      stageId: "specify",
+      question: "Product questions?",
+      requiresApproval: false,
+      humanAnswer: null,
+    });
+    const secondSpec = resolveEffectiveHitlAnswer(webhooksCase.hitl, {
+      workId: "0001-specify",
+      stageId: "specify",
+      question: "Follow-up on same specify work?",
+      requiresApproval: false,
+      humanAnswer: firstSpec.answer,
+    });
+    expect(secondSpec.answer).toBe(REPEAT_HITL_DELEGATION_ANSWER);
+
+    // Distinct match rule on same work must NOT escalate
+    const hitlWithMatch = {
+      rules: [
+        { stage: "plan", match: "schema", answer: "Use additive migration" },
+        { stage: "plan", match: "lease", answer: "Use lease with DB fencing" },
+      ],
+    };
+    const distinctRule = resolveEffectiveHitlAnswer(
+      hitlWithMatch,
+      {
+        workId: "0015-plan",
+        stageId: "plan",
+        question: "What lease policy?",
+        requiresApproval: false,
+        humanAnswer: "Use additive migration",
+      },
+      "Use additive migration",
+    );
+    expect(distinctRule.answer).toBe("Use lease with DB fencing");
+
+    // Non-consecutive A -> B -> A repeat escalates when priorBaseAnswers Set is passed
+    const nonConsecutive = resolveEffectiveHitlAnswer(
+      hitlWithMatch,
+      {
+        workId: "0015-plan",
+        stageId: "plan",
+        question: "What schema again?",
+        requiresApproval: false,
+        humanAnswer: "Use lease with DB fencing",
+      },
+      new Set(["Use additive migration", "Use lease with DB fencing"]),
+    );
+    expect(nonConsecutive.answer).toBe(REPEAT_HITL_DELEGATION_ANSWER);
+    expect(nonConsecutive.canonical).toBe(false);
+
+    // Approval gate must NEVER be overridden even if priorBaseAnswer matches (both requiresApproval and approve:true merge escalations)
+    const blockedGate = resolveEffectiveHitlAnswer(
+      { rules: [{ stage: "plan", answer: "Not approved", approve: false }] },
+      {
+        workId: "0099-gate",
+        stageId: "plan",
+        question: "Approve?",
+        requiresApproval: true,
+        humanAnswer: "Not approved",
+      },
+      "Not approved",
+    );
+    expect(blockedGate.answer).toBe("Not approved");
+    expect(blockedGate.approve).toBe(false);
+
+    const mergeRepeat = resolveEffectiveHitlAnswer(
+      webhooksCase.hitl,
+      {
+        workId: "0100-merge",
+        stageId: "merge",
+        question: "Merge conflict escalated again",
+        requiresApproval: false,
+        humanAnswer: "Approved for eval branch completion.",
+      },
+      "Approved for eval branch completion.",
+    );
+    expect(mergeRepeat.answer).toBe("Approved for eval branch completion.");
+    expect(mergeRepeat.approve).toBe(true);
   });
 });

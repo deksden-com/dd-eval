@@ -29,4 +29,4 @@ answers:
   - stage: merge
     approve: true
     answer: "Approved for eval branch completion."
-default_answer: "Следуйте каноническому пакету уточнений для workspace-invitations-v3 и существующим инвариантам репозитория dd-tasks."
+default_answer: "Примите собственный рекомендуемый практичный вариант в рамках канонического пакета уточнений workspace-invitations-v3 и инвариантов репозитория dd-tasks, явно зафиксируйте принятое решение и его границы в артефактах этапа и продолжайте выполнение без дополнительных уточнений."

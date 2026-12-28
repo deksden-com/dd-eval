@@ -10,6 +10,7 @@ import {
   type HarnessProfile,
 } from "@deksden-com/dd-harness";
 import { createWorktree, removeWorktree } from "@deksden-com/dd-flow-cli";
+import { REPEAT_HITL_DELEGATION_ANSWER, resolveHitlAnswer } from "./case-loader.js";
 import { withFileLock } from "./file-lock.js";
 import { getEffectiveFindingSeverity } from "./risk-catalog.js";
 import { scoreAxis } from "./scoring.js";
@@ -23,6 +24,7 @@ import type {
   DefectAttribution,
   GoldenCandidate,
   GoldenCoverageItem,
+  HitlSpec,
   RiskCheckItem,
   StageAssessmentSpec,
   StageJudgment,
@@ -127,7 +129,12 @@ function matchesStageDirName(dirName: string, stage: string): boolean {
   return false;
 }
 
-function readCoordinatorLifecycleEvidence(runHomeDir: string, runId: string): string[] {
+function readCoordinatorLifecycleEvidence(
+  runHomeDir: string,
+  runId: string,
+  currentStage?: string,
+  hitl?: HitlSpec,
+): string[] {
   const dbPath = path.join(runHomeDir, "coordinator.sqlite");
   if (!fs.existsSync(dbPath)) return [];
   let db: DatabaseSync | null = null;
@@ -136,9 +143,11 @@ function readCoordinatorLifecycleEvidence(runHomeDir: string, runId: string): st
     const sections: string[] = [];
 
     const workFinalStatus = new Map<string, string>();
+    const workStageById = new Map<string, string>();
+    const workHumanAnswerById = new Map<string, string | null>();
     const workRows = db
       .prepare(
-        "SELECT seq, work_id, stage_id, slug, status, attempt, repair_round, outcome, error FROM works WHERE run_id = ? ORDER BY seq ASC",
+        "SELECT seq, work_id, stage_id, slug, status, attempt, repair_round, outcome, error, human_answer FROM works WHERE run_id = ? ORDER BY seq ASC",
       )
       .all(runId) as Array<Record<string, unknown>>;
 
@@ -149,11 +158,16 @@ function readCoordinatorLifecycleEvidence(runHomeDir: string, runId: string): st
       ];
       for (const w of workRows) {
         const workId = String(w.work_id ?? "");
+        const stageId = String(w.stage_id ?? "");
         const status = String(w.status ?? "");
         workFinalStatus.set(workId, status);
+        if (workId) {
+          workStageById.set(workId, stageId);
+          workHumanAnswerById.set(workId, typeof w.human_answer === "string" ? w.human_answer : null);
+        }
         const err = w.error ? String(w.error).replace(/[\r\n|]+/g, " ").slice(0, 180) : "";
         tableLines.push(
-          `| ${String(w.seq ?? "")} | ${workId} | ${String(w.stage_id ?? "")} | ${status} | ${String(w.attempt ?? "")} | ${String(w.repair_round ?? "")} | ${String(w.outcome ?? "")} | ${err} |`,
+          `| ${String(w.seq ?? "")} | ${workId} | ${stageId} | ${status} | ${String(w.attempt ?? "")} | ${String(w.repair_round ?? "")} | ${String(w.outcome ?? "")} | ${err} |`,
         );
       }
       sections.push(`## Coordinator Final Work States (\`works\` table)\n${tableLines.join("\n")}`);
@@ -217,6 +231,186 @@ function readCoordinatorLifecycleEvidence(runHomeDir: string, runId: string): st
       sections.push(`## Coordinator HITL & Lifecycle Events\n\`\`\`\n${eventLines.join("\n")}${omittedNote}\n\`\`\``);
     }
 
+    const rawInteractions: Array<{
+      workId: string;
+      kind: string;
+      status: string;
+      prompt: string;
+      answer: string;
+      createdAt: string;
+    }> = [];
+    const interactionsByWork = new Set<string>();
+    try {
+      const intRows = db
+        .prepare(
+          "SELECT work_id, kind, status, prompt, answer, created_at FROM interactions WHERE run_id = ? ORDER BY rowid ASC",
+        )
+        .all(runId) as Array<Record<string, unknown>>;
+      for (const row of intRows) {
+        const workId = String(row.work_id ?? "");
+        if (workId) interactionsByWork.add(workId);
+        rawInteractions.push({
+          workId,
+          kind: String(row.kind ?? "question"),
+          status: String(row.status ?? "unknown"),
+          prompt: typeof row.prompt === "string" ? row.prompt : "",
+          answer: typeof row.answer === "string" ? row.answer : "",
+          createdAt: String(row.created_at ?? ""),
+        });
+      }
+    } catch {
+      // Minimal or legacy SQLite schemas may omit the interactions table; fall back to events below.
+    }
+
+    const fallbackEventsByWork = new Map<string, Array<{ prompt: string; createdAt: string }>>();
+    for (const r of eventRows) {
+      const evType = String(r.type ?? "");
+      if (evType !== "work.waiting_human" && evType !== "work.lease_expired_human") continue;
+      const workId = String(r.work_id ?? "");
+      if (workId && interactionsByWork.has(workId)) continue;
+      let question = "";
+      try {
+        const parsed = JSON.parse(String(r.payload_json ?? "{}")) as Record<string, unknown>;
+        question =
+          typeof parsed.question === "string"
+            ? parsed.question
+            : typeof parsed.reason === "string"
+              ? parsed.reason
+              : typeof parsed.error === "string"
+                ? parsed.error
+                : "";
+      } catch {
+        question = String(r.payload_json ?? "");
+      }
+      const list = fallbackEventsByWork.get(workId) ?? [];
+      list.push({ prompt: question, createdAt: String(r.created_at ?? "") });
+      fallbackEventsByWork.set(workId, list);
+    }
+
+    let addedFallback = false;
+    for (const [workId, evList] of fallbackEventsByWork.entries()) {
+      const storedAnswer = workHumanAnswerById.get(workId) ?? "";
+      const finalWorkStatus = workFinalStatus.get(workId) ?? "unknown";
+      evList.forEach((ev, idx) => {
+        const isLast = idx === evList.length - 1;
+        let status: string;
+        let answer: string;
+        if (isLast && finalWorkStatus === "waiting_human") {
+          status = "open";
+          answer = "";
+        } else if (isLast) {
+          status = storedAnswer ? "resolved" : finalWorkStatus;
+          answer = storedAnswer;
+        } else {
+          status = "resolved";
+          answer = "(earlier round answer not stored in events)";
+        }
+        rawInteractions.push({
+          workId,
+          kind: "question",
+          status,
+          prompt: ev.prompt,
+          answer,
+          createdAt: ev.createdAt,
+        });
+        addedFallback = true;
+      });
+    }
+
+    if (addedFallback && rawInteractions.length > 1) {
+      rawInteractions.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    }
+
+    const workRoundCounts = new Map<string, number>();
+    const stageRoundCounts = new Map<string, number>();
+    const seenCanonicalAnswersByWork = new Map<string, Set<string>>();
+    const unplannedItems: Array<{
+      index: number;
+      workId: string;
+      stageId: string;
+      status: string;
+      workRound: number;
+      stageRound: number;
+      prompt: string;
+      answer: string;
+    }> = [];
+    for (const item of rawInteractions) {
+      const workRound = (workRoundCounts.get(item.workId) ?? 0) + 1;
+      workRoundCounts.set(item.workId, workRound);
+      const knownWork = workStageById.has(item.workId);
+      const stageId = workStageById.get(item.workId) ?? "unknown";
+      const stageRound = (stageRoundCounts.get(stageId) ?? 0) + 1;
+      stageRoundCounts.set(stageId, stageRound);
+      let isUnplanned: boolean;
+      if (hitl) {
+        const resolved = resolveHitlAnswer(hitl, stageId, item.prompt);
+        const isDelegatedRepeat = item.answer.trim() === REPEAT_HITL_DELEGATION_ANSWER.trim();
+        const isMergeQuestion = knownWork && stageId === "merge" && item.kind === "question";
+        const seen = seenCanonicalAnswersByWork.get(item.workId) ?? new Set<string>();
+        const normalizedCanonical = resolved.answer.trim();
+        const alreadyUsedCanonicalOnWork = resolved.canonical && seen.has(normalizedCanonical);
+        if (resolved.canonical && !isMergeQuestion && !isDelegatedRepeat) {
+          seen.add(normalizedCanonical);
+          seenCanonicalAnswersByWork.set(item.workId, seen);
+        }
+        const isRepeatedSpecifyWork = stageId === "specify" && stageRound > 1 && workRound === 1;
+        isUnplanned =
+          isDelegatedRepeat ||
+          isMergeQuestion ||
+          (!resolved.canonical && (knownWork || workRound > 1)) ||
+          alreadyUsedCanonicalOnWork ||
+          isRepeatedSpecifyWork;
+      } else {
+        // Only flag round-1 interactions for works present in `works` so orphan synthetic test events stay quiet.
+        isUnplanned =
+          workRound > 1 ||
+          (stageId === "specify" && stageRound > 1) ||
+          (knownWork && stageId === "merge" && item.kind === "question") ||
+          (knownWork && stageId !== "specify" && stageId !== "merge");
+      }
+      if (isUnplanned) {
+        unplannedItems.push({
+          index: unplannedItems.length,
+          workId: item.workId,
+          stageId,
+          status: item.status,
+          workRound,
+          stageRound,
+          prompt: item.prompt,
+          answer: item.answer,
+        });
+      }
+    }
+
+    if (unplannedItems.length > 0) {
+      const MAX_UNPLANNED_HITL = 12;
+      const sanitizeOneLine = (text: string, maxLen: number): string => {
+        const cleaned = text.replace(/[\r\n|]+/g, " ").replace(/`/g, "'").trim();
+        if (!cleaned) return "(none)";
+        return cleaned.length <= maxLen ? cleaned : `${cleaned.slice(0, maxLen)}...[trunc]`;
+      };
+      let kept = unplannedItems;
+      if (unplannedItems.length > MAX_UNPLANNED_HITL) {
+        const stageItems = currentStage ? unplannedItems.filter((u) => u.stageId === currentStage) : [];
+        const otherItems = currentStage ? unplannedItems.filter((u) => u.stageId !== currentStage) : unplannedItems;
+        const pickedStage = stageItems.slice(0, MAX_UNPLANNED_HITL);
+        const remaining = Math.max(0, MAX_UNPLANNED_HITL - pickedStage.length);
+        kept = [...pickedStage, ...otherItems.slice(0, remaining)].sort((a, b) => a.index - b.index);
+      }
+      const lines = kept.map((u) => {
+        const roundLabel =
+          u.stageId === "specify" && u.stageRound > 1 && u.workRound === 1
+            ? `stage-round ${u.stageRound}, work-round ${u.workRound}`
+            : `round ${u.workRound}`;
+        return `- [${roundLabel}] work=${u.workId} (stage=${u.stageId}, status=${u.status}) | Q: ${sanitizeOneLine(u.prompt, 600)} | A: ${sanitizeOneLine(u.answer, 400)}`;
+      });
+      const omitted = unplannedItems.length - kept.length;
+      if (omitted > 0) {
+        lines.push(`- ... omitted ${omitted} additional unplanned HITL interaction(s)`);
+      }
+      sections.push(`## Unplanned HITL Interactions (Evaluate Justification)\n${lines.join("\n")}`);
+    }
+
     return sections;
   } catch {
     return [];
@@ -252,7 +446,12 @@ function collectFilesList(dir: string, runDir: string, maxFiles = 60): string[] 
  * from a completed dd-flow run directory, including historical `_attempts/<nnn>/output.json` & `context-pack.md`,
  * coordinator HITL events, `git diff --stat`, and exact paths to full diff/artifacts for investigative tools.
  */
-export function collectStageEvidence(artifact: CellEvalArtifact, stage: string, worktreeCwd?: string): string {
+export function collectStageEvidence(
+  artifact: CellEvalArtifact,
+  stage: string,
+  worktreeCwd?: string,
+  hitl?: HitlSpec,
+): string {
   const runDir = path.join(artifact.runHomeDir, "runs", artifact.runId);
   const parts: string[] = [
     "## Run & Flow Metrics",
@@ -271,7 +470,7 @@ export function collectStageEvidence(artifact: CellEvalArtifact, stage: string, 
     parts.push(formatRiskAuditForJudgeEvidence(artifact.riskAudit));
   }
 
-  const lifecycleSections = readCoordinatorLifecycleEvidence(artifact.runHomeDir, artifact.runId);
+  const lifecycleSections = readCoordinatorLifecycleEvidence(artifact.runHomeDir, artifact.runId, stage, hitl);
   if (lifecycleSections.length > 0) {
     parts.push(...lifecycleSections);
   }
@@ -427,6 +626,7 @@ export function buildStageJudgePrompt(
     `You are in a disposable read-only git worktree at the candidate's HEAD commit (when code/repo applies). You MAY use read-only inspection tools (\`Read\`, \`Grep\`, \`Glob\`, \`git diff\`, \`git show\`, \`git log\`, \`ls\`, \`cat\`) to inspect source files, migrations, tests, \`diff.patch\`, and \`<runDir>\` artifacts whenever inline previews are incomplete or whenever you need line-by-line proof.`,
     `STRICT SAFETY RULE: NEVER create, modify, edit, or delete any file, never run mutating commands, and never alter git state or external databases. Do NOT penalize valid \`accepted_alternatives\`.`,
     `REVIEW-CYCLE FAIRNESS: Evaluate \`plan\` and \`code\` outcome criteria on the final accepted artifact (\`shared/plan/plan.json\` / \`HEAD\` commit). A normal 1-2 round \`plan-review\` or \`code-review\` cycle that catches and cleanly resolves issues before downstream execution is healthy workflow operation — do NOT retrospectively penalize \`specify\` or \`plan:evidence\` for deep/subtle review findings resolved in that cycle unless a \`required_outcomes\` (\`GOLD-*\`) or \`known_risks\` (\`RISK-*\`) item was genuinely missed; penalize \`plan\`/\`code\` Flow only for actual repair thrash, bypassed reviews, or unaddressed defects escaping to code (and \`specify\` Flow only for HITL or stage-integrity failures).`,
+    `UNPLANNED HITL EVALUATION: Expected (planned) HITL in evals are questions covered by an explicit canonical answer in the case's \`hitl-answers.yaml\` (typically one product-clarification round on \`specify\` plus a \`merge\` approval gate when configured). Whenever \`## Unplanned HITL Interactions\` or \`work.waiting_human\` events show any unplanned HITL for stage \`${spec.stage}\` (questions with no canonical answer in \`hitl-answers.yaml\`, answered via default delegation, or repeated rounds after already receiving a canonical answer), explicitly evaluate whether the question was genuinely justified (a real unresolvable contradiction in requirements or missing external product policy) versus unnecessary, overly pedantic, self-inflicted, or looping after delegation. Do NOT unfairly penalize a genuinely warranted single-turn clarification that resolved cleanly; DO penalize unnecessary, pedantic, or repeated/looping HITL in \`flow_scores\` (and record it in \`critical_defects\` if it caused significant thrash or stalled the run), citing the exact \`work_id\` and HITL evidence.`,
     ...(hasRiskAudit
       ? [
           `DOMAIN RISK AUDIT VERIFICATION: The Candidate Evidence includes a \`Domain Risk Audit Report\` pre-checked across the case risk catalog. Do NOT redundantly re-audit items already marked \`mitigated\` or \`not_applicable\` unless contradictory evidence appears in your inspection. For EVERY item marked \`triggered\` relevant to stage \`${spec.stage}\` (note: \`severity: strong\` entries are advisory hardening bonuses, NOT penalties; when a triggered entry reports a calibrated effective severity such as \`material (card:critical)\`, evaluate it at that calibrated effective severity unless direct file inspection proves the card-level \`critical\` failure actually persists in \`HEAD\`), verify its cited \`evidence\` directly with read-only tools: if confirmed for \`critical\`/\`material\`, reflect it in \`outcome_scores\` and \`critical_defects\`; if the auditor was wrong or missed a valid mitigation/alternative, do NOT penalize and instead report the false positive in \`audit_disputes\` (\`{"id": "...", "reason": "...", "evidence": "exact file/line disproof"}\`).`,
@@ -884,11 +1084,17 @@ export async function judgeStage(params: {
   spec: StageAssessmentSpec;
   artifact: CellEvalArtifact;
   taskPrompt: string;
+  hitl?: HitlSpec;
   timeoutMs?: number;
 }): Promise<StageJudgment> {
   const ws = await prepareJudgeWorkspace(params.artifact);
   try {
-    const evidence = collectStageEvidence(params.artifact, params.spec.stage, ws.isGitWorktree ? ws.cwd : undefined);
+    const evidence = collectStageEvidence(
+      params.artifact,
+      params.spec.stage,
+      ws.isGitWorktree ? ws.cwd : undefined,
+      params.hitl,
+    );
     const prompt = buildStageJudgePrompt(params.spec, evidence, params.taskPrompt, {
       hasRiskAudit: Boolean(params.artifact.riskAudit),
     });
