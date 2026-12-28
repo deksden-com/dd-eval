@@ -344,5 +344,11 @@
     "model": "opencode-go/kimi-k3.2-flash",
     "effort": "max",
     "runtimeEnvMode": "inherit"
+  },
+  "opencode-go-muse-ember-11-max": {
+    "harness": "opencode",
+    "model": "opencode-go/muse-ember-1.1",
+    "effort": "max",
+    "runtimeEnvMode": "inherit"
   }
 }
