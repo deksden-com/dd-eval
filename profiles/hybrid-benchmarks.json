@@ -100,6 +100,29 @@
       }
     }
   },
+  "codex-luna-only-max": {
+    "harness": "codex",
+    "model": "gpt-6-luna",
+    "effort": "max",
+    "runtimeEnvMode": "inherit",
+    "stages": {
+      "plan-review": {
+        "model": "gpt-6-luna",
+        "effort": "max",
+        "prime": { "mode": "shared-fork", "effort": "low" }
+      },
+      "code-review": {
+        "model": "gpt-6-luna",
+        "effort": "max",
+        "prime": { "mode": "shared-fork", "effort": "low" }
+      },
+      "code": {
+        "model": "gpt-6-luna",
+        "effort": "max",
+        "prime": { "mode": "shared-fork", "effort": "low" }
+      }
+    }
+  },
   "agy-neon-only": {
     "harness": "agy",
     "model": "gemini-4-neon-high",
