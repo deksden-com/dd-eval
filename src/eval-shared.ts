@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import type { EffortLevel, HarnessAdapter } from "@deksden-com/dd-harness";
+import type { EffortLevel, HarnessAdapter, HarnessProfile } from "@deksden-com/dd-harness";
 import { parse as parseYaml } from "yaml";
 import { loadEvalCase } from "./case-loader.js";
 import type { HostSlotCoordinator, ProviderConcurrencyConfig } from "./host-slots.js";
@@ -142,6 +142,8 @@ export interface JudgeTargetSpec {
   harness: string;
   model?: string;
   effort?: EffortLevel;
+  profileName?: string;
+  profile?: HarnessProfile;
 }
 
 export interface MinimalSavedState {
@@ -209,7 +211,11 @@ export function normalizeProviderConcurrency(
   };
 }
 
-export function parseJudgeSpec(raw: string, fallbackEffort?: EffortLevel): JudgeTargetSpec {
+export function parseJudgeSpec(
+  raw: string,
+  fallbackEffort?: EffortLevel,
+  profiles?: Record<string, HarnessProfile>,
+): JudgeTargetSpec {
   const trimmed = raw.trim();
   if (!trimmed) {
     throw new Error("Judge spec cannot be empty");
@@ -224,6 +230,33 @@ export function parseJudgeSpec(raw: string, fallbackEffort?: EffortLevel): Judge
       throw new Error(`Invalid judge effort "${effortRaw}" in "${raw}": expected low | medium | high | xhigh | max`);
     }
     effort = effortRaw as EffortLevel;
+  }
+  if (base.toLowerCase().startsWith("profile:")) {
+    const profileName = base.slice("profile:".length).trim();
+    if (!profileName) {
+      throw new Error(`Invalid judge spec "${raw}": missing profile name after "profile:"`);
+    }
+    if (!profiles) {
+      return {
+        harness: "profile",
+        model: profileName,
+        ...(effort ? { effort } : {}),
+        profileName,
+      };
+    }
+    const prof = profiles[profileName];
+    if (!prof) {
+      const avail = Object.keys(profiles).sort().join(", ") || "(none)";
+      throw new Error(`Unknown judge/auditor profile "${profileName}" in "${raw}". Available: ${avail}`);
+    }
+    const resolvedEffort = effort ?? prof.effort;
+    return {
+      harness: prof.harness,
+      ...(prof.model ? { model: prof.model } : {}),
+      ...(resolvedEffort ? { effort: resolvedEffort } : {}),
+      profileName,
+      profile: prof,
+    };
   }
   const colonIdx = base.indexOf(":");
   if (colonIdx === -1) {
@@ -242,7 +275,11 @@ export function parseJudgeSpec(raw: string, fallbackEffort?: EffortLevel): Judge
   };
 }
 
-export function parseJudgesSpec(raw: string, fallbackEffort?: EffortLevel): JudgeTargetSpec[] {
+export function parseJudgesSpec(
+  raw: string,
+  fallbackEffort?: EffortLevel,
+  profiles?: Record<string, HarnessProfile>,
+): JudgeTargetSpec[] {
   const trimmed = raw.trim();
   if (!trimmed) {
     throw new Error("Flag --judges requires at least one judge spec");
@@ -253,7 +290,7 @@ export function parseJudgesSpec(raw: string, fallbackEffort?: EffortLevel): Judg
     if (!part.trim()) {
       throw new Error(`Empty judge entry in --judges "${raw}"`);
     }
-    const spec = parseJudgeSpec(part, fallbackEffort);
+    const spec = parseJudgeSpec(part, fallbackEffort, profiles);
     const key = `${spec.harness}::${spec.model ?? ""}::${spec.effort ?? ""}`;
     if (seen.has(key)) {
       throw new Error(`Duplicate judge spec in --judges: "${part.trim()}"`);
@@ -265,6 +302,12 @@ export function parseJudgesSpec(raw: string, fallbackEffort?: EffortLevel): Judg
 }
 
 export function formatJudgeSlug(spec: JudgeTargetSpec): string {
+  if (spec.profileName && spec.harness === "profile") {
+    return ["profile", spec.profileName, spec.effort]
+      .filter((v): v is string => Boolean(v && v.trim()))
+      .join("-")
+      .replace(/[^a-zA-Z0-9._-]+/g, "_");
+  }
   return [spec.harness, spec.model, spec.effort]
     .filter((v): v is string => Boolean(v && v.trim()))
     .join("_")

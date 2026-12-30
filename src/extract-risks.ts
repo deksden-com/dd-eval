@@ -11,7 +11,8 @@ import {
   type HarnessProfile,
 } from "@deksden-com/dd-harness";
 import { extractEvalArchive, isEvalArchivePath } from "./archive.js";
-import { executeWithAccountPool } from "./account-pool.js";
+import { executeWithAccountPool, resolveDefaultDdFlowHome } from "./account-pool.js";
+import { mergeReadOnlyProfile } from "./judge.js";
 import {
   assertJudgePreflightAuth,
   normalizeProviderConcurrency,
@@ -1039,6 +1040,7 @@ export interface ExtractRisksOptions {
   noWaitHost?: boolean;
   hostSlotsFile?: string;
   adapters?: Record<string, HarnessAdapter>;
+  accountHomeDir?: string;
   timeoutMs?: number;
 }
 
@@ -1134,17 +1136,18 @@ export async function extractRisksFromTargets(opts: ExtractRisksOptions): Promis
         label: `extract-risks:${catalog.caseId}`,
       });
       try {
+        const effectiveProfile = mergeReadOnlyProfile(extractorSpec.profile, readOnlyProfile);
         const res = await executeWithAccountPool({
-          homeDir: path.join(os.homedir(), ".dd-flow"),
+          homeDir: resolveDefaultDdFlowHome(opts.accountHomeDir),
           adapter,
-          profile: readOnlyProfile,
+          profile: effectiveProfile,
           workId: `extract-risks:${catalog.caseId}`,
           req: {
             prompt,
             cwd: scratchDir,
             model: extractorSpec.model,
             effort: extractorSpec.effort,
-            profile: readOnlyProfile,
+            profile: effectiveProfile,
             ...(codexEnv ? { env: codexEnv } : {}),
             timeoutMs: opts.timeoutMs ?? 480_000,
             idleTimeoutMs: opts.timeoutMs ?? 480_000,

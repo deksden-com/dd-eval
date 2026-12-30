@@ -1,3 +1,4 @@
+import type { AccountPublicView } from "@deksden-com/dd-harness";
 import type { EvalEvent } from "../events.js";
 import type { HostSlotSnapshot } from "../host-slots.js";
 import type { CellLiveStatus, EvalStatusSummary, JudgeProgressStatus } from "../job.js";
@@ -211,6 +212,13 @@ export interface LiveEvalItem {
   status: EvalStatusSummary;
 }
 
+export interface CellAccountTelemetry {
+  accountsUsed: string[];
+  accountSwitches: number;
+  quotaWaitCount: number;
+  quotaWaitSec: number;
+}
+
 export interface LiveCellDetailSummary {
   cellId: string;
   label: string;
@@ -226,6 +234,9 @@ export interface LiveCellDetailSummary {
   worksRunning: number;
   worksPending: number;
   worksFailed: number;
+  worksWaitingQuota?: number;
+  quotaResumeAfter?: string | null;
+  accountTelemetry?: CellAccountTelemetry | null;
   repairRounds: number;
   checksPassed: number;
   checksTotal: number;
@@ -268,6 +279,7 @@ export interface LiveCellDetailResponse {
 export interface LiveSnapshotResponse {
   updatedAt: string;
   hostSlots: HostSlotSnapshot;
+  accounts?: AccountPublicView[];
   activeEvals: LiveEvalItem[];
   warnings: string[];
 }
@@ -285,6 +297,8 @@ export interface WorkStageDetail {
   harness: string | null;
   model: string | null;
   effort: string | null;
+  accountId?: string | null;
+  resumeAfter?: string | null;
   durationMs: number;
   tokensTotal: number | null;
   tokensInput: number | null;
@@ -330,6 +344,7 @@ export interface DeepCellComparison {
   riskAudit: CellRiskAuditReport | null;
   checks: CheckResult[];
   artifacts: ArtifactEntry[];
+  accountTelemetry?: CellAccountTelemetry | null;
   warnings: string[];
 }
 

@@ -22,8 +22,9 @@ import {
   type MinimalSavedState,
 } from "./eval-shared.js";
 import { atomicWriteJsonFile } from "./fs-utils.js";
+import { executeWithAccountPool, resolveDefaultDdFlowHome } from "./account-pool.js";
 import { HostSlotCoordinator, getProviderConcurrencyLimit, type ProviderConcurrencyConfig } from "./host-slots.js";
-import { buildReadOnlyJudgeProfile, extractJsonObject, prepareJudgeWorkspace } from "./judge.js";
+import { buildReadOnlyJudgeProfile, extractJsonObject, mergeReadOnlyProfile, prepareJudgeWorkspace } from "./judge.js";
 import {
   SEVERITY_RANK,
   VALID_SEVERITIES,
@@ -331,6 +332,7 @@ async function runSingleDomainAudit(params: {
   codexHomeBaseDir: string;
   hostSlots?: HostSlotCoordinator;
   providerSemaphore?: AsyncSemaphore;
+  accountHomeDir?: string;
   timeoutMs: number;
 }): Promise<DomainAuditResult> {
   const t0 = Date.now();
@@ -357,6 +359,7 @@ async function runSingleDomainAudit(params: {
           })()
         : undefined;
 
+    const effectiveProfile = mergeReadOnlyProfile(params.auditorSpec.profile, profile);
     const res = await runWithHostAndProviderGates({
       harness: params.auditorSpec.harness,
       cellId: params.artifact.cell.id,
@@ -364,15 +367,22 @@ async function runSingleDomainAudit(params: {
       providerSemaphore: params.providerSemaphore,
       hostSlots: params.hostSlots,
       fn: () =>
-        params.adapter.start({
-          prompt,
-          cwd: params.cwd,
-          model: params.auditorSpec.model,
-          effort: params.auditorSpec.effort,
-          profile,
-          ...(codexIsolationEnv ? { env: codexIsolationEnv } : {}),
-          timeoutMs: params.timeoutMs,
-          idleTimeoutMs: params.timeoutMs,
+        executeWithAccountPool({
+          homeDir: resolveDefaultDdFlowHome(params.accountHomeDir),
+          adapter: params.adapter,
+          profile: effectiveProfile,
+          runId: params.artifact.runId,
+          workId: `audit:${params.domain.id}`,
+          req: {
+            prompt,
+            cwd: params.cwd,
+            model: params.auditorSpec.model,
+            effort: params.auditorSpec.effort,
+            profile: effectiveProfile,
+            ...(codexIsolationEnv ? { env: codexIsolationEnv } : {}),
+            timeoutMs: params.timeoutMs,
+            idleTimeoutMs: params.timeoutMs,
+          },
         }),
     });
 
@@ -472,6 +482,7 @@ export async function auditCellRisks(params: {
   domainConcurrency?: number;
   providerSemaphore?: AsyncSemaphore;
   hostSlots?: HostSlotCoordinator;
+  accountHomeDir?: string;
   timeoutMs?: number;
 }): Promise<CellRiskAuditReport> {
   const t0 = Date.now();
@@ -526,6 +537,7 @@ export async function auditCellRisks(params: {
           codexHomeBaseDir: ws.codexHomeDir,
           hostSlots: params.hostSlots,
           providerSemaphore: params.providerSemaphore,
+          accountHomeDir: params.accountHomeDir,
           timeoutMs: params.timeoutMs ?? 480_000,
         });
       }
@@ -669,6 +681,7 @@ export interface AuditTargetOptions {
   noWaitHost?: boolean;
   hostSlotsFile?: string;
   adapters?: Record<string, HarnessAdapter>;
+  accountHomeDir?: string;
   timeoutMs?: number;
 }
 
@@ -848,6 +861,7 @@ export async function auditEvalTarget(opts: AuditTargetOptions): Promise<{
               domainConcurrency: Math.min(targetDomains.length, providerLimit),
               providerSemaphore,
               hostSlots,
+              accountHomeDir: opts.accountHomeDir,
               timeoutMs: opts.timeoutMs,
             });
             report =

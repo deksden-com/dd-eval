@@ -120,6 +120,8 @@ export interface RunMatrixOptions {
   judgeHarness?: string;
   judgeModel?: string;
   judgeEffort?: EffortLevel;
+  judgeProfile?: EvalHarnessProfile;
+  judgeProfileName?: string;
   additionalJudges?: JudgeTargetSpec[];
   judgeMode?: JudgeMode;
   onAdditionalJudgeResult?: (item: BatchRejudgeItemResult) => void;
@@ -149,10 +151,13 @@ export interface RunMatrixOptions {
 export interface ResumeMatrixOptions {
   evalDir: string;
   profiles?: Record<string, EvalHarnessProfile>;
+  profilesPath?: string;
   adapters?: Record<string, HarnessAdapter>;
   judgeHarness?: string;
   judgeModel?: string;
   judgeEffort?: EffortLevel;
+  judgeProfile?: EvalHarnessProfile;
+  judgeProfileName?: string;
   additionalJudges?: JudgeTargetSpec[];
   judgeMode?: JudgeMode;
   onAdditionalJudgeResult?: (item: BatchRejudgeItemResult) => void;
@@ -198,6 +203,8 @@ export interface RejudgeOptions {
   judgeHarness: string;
   judgeModel?: string;
   effort?: EffortLevel;
+  judgeProfile?: EvalHarnessProfile;
+  judgeProfileName?: string;
   concurrency?: number;
   providerConcurrency?: number | ProviderConcurrencyConfig;
   judgeStageConcurrency?: number;
@@ -845,6 +852,7 @@ async function judgeStageWithRetry(params: {
   adapter: HarnessAdapter;
   model?: string;
   effort?: EffortLevel;
+  profile?: EvalHarnessProfile;
   spec: AssessmentSpec["scopes"][string];
   artifact: CellEvalArtifact;
   taskPrompt: string;
@@ -1028,6 +1036,7 @@ async function judgeSingleCell(params: {
             adapter: params.judgeAdapter,
             model: params.judgeSpec.model,
             effort: params.judgeSpec.effort,
+            profile: params.judgeSpec.profile,
             spec,
             artifact: params.artifact,
             taskPrompt: params.taskPrompt,
@@ -1095,6 +1104,8 @@ async function judgeAllCells(params: {
   judgeAdapter: HarnessAdapter;
   judgeModel?: string;
   judgeEffort?: EffortLevel;
+  judgeProfile?: EvalHarnessProfile;
+  judgeProfileName?: string;
   concurrency?: number;
   stageConcurrency?: number;
   semaphore?: AsyncSemaphore;
@@ -1108,6 +1119,8 @@ async function judgeAllCells(params: {
     harness: params.judgeAdapter.name,
     model: params.judgeModel,
     effort: params.judgeEffort,
+    ...(params.judgeProfileName ? { profileName: params.judgeProfileName } : {}),
+    ...(params.judgeProfile ? { profile: params.judgeProfile } : {}),
   };
   const judgeSlug = formatJudgeSlug(judgeSpec);
   const assessmentHash = computeAssessmentHash(params.assessment);
@@ -1160,6 +1173,7 @@ async function judgeAllCells(params: {
             adapter: params.judgeAdapter,
             model: params.judgeModel,
             effort: params.judgeEffort,
+            profile: params.judgeProfile,
             caseId: params.caseId,
             cells: cellReports,
           }),
@@ -1206,7 +1220,16 @@ function resolveRunJudgesAndMode(opts: RunMatrixOptions): {
   const additional = opts.additionalJudges ?? [];
   const hasPrimary = Boolean(opts.judgeHarness);
   const allJudgeSpecs: JudgeTargetSpec[] = hasPrimary
-    ? [{ harness: opts.judgeHarness!, model: opts.judgeModel, effort: opts.judgeEffort }, ...additional]
+    ? [
+        {
+          harness: opts.judgeHarness!,
+          model: opts.judgeModel,
+          effort: opts.judgeEffort,
+          ...(opts.judgeProfileName ? { profileName: opts.judgeProfileName } : {}),
+          ...(opts.judgeProfile ? { profile: opts.judgeProfile } : {}),
+        },
+        ...additional,
+      ]
     : [...additional];
 
   if (opts.judgeMode === "none") {
@@ -1751,6 +1774,7 @@ export async function runMatrixEval(opts: RunMatrixOptions): Promise<MatrixEvalR
                 adapter: adapters[pipe.spec.harness]!,
                 model: pipe.spec.model,
                 effort: pipe.spec.effort,
+                profile: pipe.spec.profile,
                 caseId: opts.evalCase.id,
                 cells: cellReports,
               }),
@@ -1851,23 +1875,35 @@ export async function resumeMatrixEval(opts: ResumeMatrixOptions): Promise<{
   let judgeHarness = opts.judgeHarness;
   let judgeModel = opts.judgeModel;
   let judgeEffort = opts.judgeEffort;
+  let judgeProfile = opts.judgeProfile;
+  let judgeProfileName = opts.judgeProfileName;
   let additionalJudges = opts.additionalJudges;
   const judgeMode = opts.judgeMode ?? savedCfg?.judgeMode;
 
   if (judgeMode !== "none") {
     if (!judgeHarness && savedCfg?.judgesSpec) {
-      const parsed = parseJudgesSpec(savedCfg.judgesSpec);
+      if (!opts.profiles && /(?:^|,)\s*profile:/i.test(savedCfg.judgesSpec)) {
+        throw new Error(`Saved judgesSpec "${savedCfg.judgesSpec}" uses profile:<name>, but no profiles were loaded.`);
+      }
+      const parsed = parseJudgesSpec(savedCfg.judgesSpec, undefined, opts.profiles);
       judgeHarness = parsed[0]!.harness;
       judgeModel = parsed[0]!.model;
       judgeEffort = parsed[0]!.effort;
+      judgeProfile = parsed[0]!.profile;
+      judgeProfileName = parsed[0]!.profileName;
       if (!additionalJudges && parsed.length > 1) {
         additionalJudges = parsed.slice(1);
       }
     } else if (!judgeHarness && savedCfg?.judgeSpec) {
-      const parsed = parseJudgeSpec(savedCfg.judgeSpec);
+      if (!opts.profiles && /^\s*profile:/i.test(savedCfg.judgeSpec)) {
+        throw new Error(`Saved judgeSpec "${savedCfg.judgeSpec}" uses profile:<name>, but no profiles were loaded.`);
+      }
+      const parsed = parseJudgeSpec(savedCfg.judgeSpec, undefined, opts.profiles);
       judgeHarness = parsed.harness;
       judgeModel = parsed.model;
       judgeEffort = parsed.effort;
+      judgeProfile = parsed.profile;
+      judgeProfileName = parsed.profileName;
     }
   }
 
@@ -1879,6 +1915,9 @@ export async function resumeMatrixEval(opts: ResumeMatrixOptions): Promise<{
       : undefined);
 
   const nextRunConfig: SavedRunConfig = { ...savedCfg };
+  if (opts.profilesPath) {
+    nextRunConfig.profilesPath = path.resolve(opts.profilesPath);
+  }
   if (judgeMode === "none") {
     delete nextRunConfig.judgeSpec;
     delete nextRunConfig.judgesSpec;
@@ -1888,9 +1927,13 @@ export async function resumeMatrixEval(opts: ResumeMatrixOptions): Promise<{
     if (opts.judgeMode) nextRunConfig.judgeMode = opts.judgeMode;
     if (opts.judgeHarness) {
       const specs = [
-        { harness: opts.judgeHarness, model: opts.judgeModel, effort: opts.judgeEffort },
+        { harness: opts.judgeHarness, model: opts.judgeModel, effort: opts.judgeEffort, profileName: opts.judgeProfileName },
         ...(opts.additionalJudges ?? []),
-      ].map((s) => `${s.harness}${s.model ? `:${s.model}` : ""}${s.effort ? `@${s.effort}` : ""}`);
+      ].map((s) =>
+        s.profileName
+          ? `profile:${s.profileName}${s.effort ? `@${s.effort}` : ""}`
+          : `${s.harness}${s.model ? `:${s.model}` : ""}${s.effort ? `@${s.effort}` : ""}`,
+      );
       if (specs.length > 1) {
         delete nextRunConfig.judgeSpec;
         nextRunConfig.judgesSpec = specs.join(",");
@@ -1917,7 +1960,7 @@ export async function resumeMatrixEval(opts: ResumeMatrixOptions): Promise<{
     existingArtifacts: saved.artifacts,
     resumeInterrupted: true,
     libraryDir: opts.libraryDir ?? savedCfg?.libraryDir ?? path.resolve(evalDir),
-    ...(judgeMode !== "none" && judgeHarness ? { judgeHarness, judgeModel, judgeEffort, additionalJudges } : {}),
+    ...(judgeMode !== "none" && judgeHarness ? { judgeHarness, judgeModel, judgeEffort, judgeProfile, judgeProfileName, additionalJudges } : {}),
     judgeMode,
     onAdditionalJudgeResult: opts.onAdditionalJudgeResult,
     onEvent: opts.onEvent,
@@ -2044,6 +2087,8 @@ async function rejudgeEvalDirInternal(
       judgeAdapter,
       judgeModel: opts.judgeModel,
       judgeEffort: opts.effort,
+      judgeProfile: opts.judgeProfile,
+      judgeProfileName: opts.judgeProfileName,
       concurrency: opts.concurrency ?? providerLimit,
       stageConcurrency,
       semaphore,
@@ -2054,7 +2099,13 @@ async function rejudgeEvalDirInternal(
 
     if (opts.writeDiskReport !== false) {
       const ts = new Date().toISOString().replace(/[-:T.Z]/g, "").slice(0, 14);
-      const slug = formatJudgeSlug({ harness: opts.judgeHarness, model: opts.judgeModel, effort: opts.effort });
+      const slug = formatJudgeSlug({
+        harness: opts.judgeHarness,
+        model: opts.judgeModel,
+        effort: opts.effort,
+        ...(opts.judgeProfileName ? { profileName: opts.judgeProfileName } : {}),
+        ...(opts.judgeProfile ? { profile: opts.judgeProfile } : {}),
+      });
       const reportDestDir = opts.outDir
         ? path.resolve(opts.outDir)
         : isSubset
@@ -2295,6 +2346,8 @@ export async function rejudgeBatch(opts: BatchRejudgeOptions): Promise<BatchReju
                 judgeHarness: judge.harness,
                 judgeModel: judge.model,
                 effort: judge.effort,
+                judgeProfile: judge.profile,
+                judgeProfileName: judge.profileName,
                 concurrency: opts.concurrency ?? harnessConc,
                 providerConcurrency: providerCfg,
                 judgeStageConcurrency: opts.judgeStageConcurrency,

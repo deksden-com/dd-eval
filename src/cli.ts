@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadEvalProfiles } from "./profiles.js";
+import { resolveDefaultDdFlowHome } from "./account-pool.js";
 import type { EffortLevel } from "@deksden-com/dd-harness";
 import type { EvalHarnessProfile } from "./types.js";
 import {
@@ -175,6 +175,7 @@ const ALLOWED_FLAGS_BY_CMD: Record<string, Set<string>> = {
     "judge",
     "judges",
     "effort",
+    "profiles",
     "concurrency",
     ...SHARED_HOST_FLAGS,
     "cells",
@@ -189,6 +190,7 @@ const ALLOWED_FLAGS_BY_CMD: Record<string, Set<string>> = {
   audit: new Set([
     "auditor",
     "effort",
+    "profiles",
     "out",
     "catalog",
     "domains",
@@ -205,6 +207,7 @@ const ALLOWED_FLAGS_BY_CMD: Record<string, Set<string>> = {
     "catalog",
     "auditor",
     "effort",
+    "profiles",
     "out",
     "provider-concurrency",
     "host-wait-timeout",
@@ -332,6 +335,7 @@ function parseJudgeModeFlag(flags: Record<string, string | boolean>): JudgeMode 
 function resolveRunJudgesAndMode(
   flags: Record<string, string | boolean>,
   fallbackEffort?: EffortLevel,
+  profiles?: Record<string, EvalHarnessProfile>,
 ): { judges: JudgeTargetSpec[]; judgeMode: JudgeMode | undefined; hasExplicitJudges: boolean } {
   const single = strFlag(flags, "judge");
   const multi = strFlag(flags, "judges");
@@ -351,20 +355,34 @@ function resolveRunJudgesAndMode(
     return { judges: [], judgeMode: explicitMode ?? "none", hasExplicitJudges: false };
   }
 
-  const judges = multi !== undefined ? parseJudgesSpec(multi, fallbackEffort) : [parseJudgeSpec(single!, fallbackEffort)];
+  const judges =
+    multi !== undefined
+      ? parseJudgesSpec(multi, fallbackEffort, profiles)
+      : [parseJudgeSpec(single!, fallbackEffort, profiles)];
   return { judges, judgeMode: explicitMode ?? "pipelined", hasExplicitJudges: true };
 }
 
-function resolveCliJudges(flags: Record<string, string | boolean>, fallbackEffort?: EffortLevel): JudgeTargetSpec[] {
+function resolveCliJudges(
+  flags: Record<string, string | boolean>,
+  fallbackEffort?: EffortLevel,
+  profiles?: Record<string, EvalHarnessProfile>,
+): JudgeTargetSpec[] {
   const single = strFlag(flags, "judge");
   const multi = strFlag(flags, "judges");
   if (single !== undefined && multi !== undefined) {
     throw new Error("Cannot pass both --judge and --judges simultaneously");
   }
   if (multi !== undefined) {
-    return parseJudgesSpec(multi, fallbackEffort);
+    return parseJudgesSpec(multi, fallbackEffort, profiles);
   }
-  return [parseJudgeSpec(single ?? "claude", fallbackEffort)];
+  return [parseJudgeSpec(single ?? "claude", fallbackEffort, profiles)];
+}
+
+function judgeFlagsNeedProfiles(flags: Record<string, string | boolean>): boolean {
+  const raw = [strFlag(flags, "judge"), strFlag(flags, "judges"), strFlag(flags, "auditor")]
+    .filter((v): v is string => Boolean(v))
+    .join(",");
+  return /(?:^|,)\s*profile:/i.test(raw);
 }
 
 export function resolveRejudgeTargets(positionalTargets: string[], targetsDir?: string): string[] {
@@ -446,15 +464,16 @@ function defaultProfilesFile(): string {
 }
 
 function loadMatrixProfiles(repoRoot: string, explicitProfilesPath?: string): Record<string, EvalHarnessProfile> | undefined {
+  const flowHome = resolveDefaultDdFlowHome();
   if (explicitProfilesPath) {
     const resolved = path.resolve(explicitProfilesPath);
     if (!fs.existsSync(resolved)) {
       throw new Error(`Profiles file not found: ${resolved}`);
     }
-    return loadEvalProfiles(path.join(os.homedir(), ".dd-flow"), repoRoot, [defaultProfilesFile(), resolved]);
+    return loadEvalProfiles(flowHome, repoRoot, [defaultProfilesFile(), resolved]);
   }
   const defaults = [defaultProfilesFile()].filter((p) => fs.existsSync(p));
-  return loadEvalProfiles(path.join(os.homedir(), ".dd-flow"), repoRoot, defaults);
+  return loadEvalProfiles(flowHome, repoRoot, defaults);
 }
 
 function usage(): string {
@@ -468,9 +487,9 @@ function usage(): string {
     "  dd-eval resume <evalDir> [--profiles <file>] [--judge <spec> | --judges <spec1,spec2,...> | --no-judge] [--judge-mode <pipelined|after-all|none>] [--effort <low|medium|high|xhigh|max>] [--until <stage>] [--archive-dir <dir>] [--prune-repos] [--benchmarks-file <file>] [--library-dir <dir>] [--concurrency <n>] [--judge-concurrency <n>] [--provider-concurrency <n|p:n,...>] [--judge-stage-concurrency <n>] [--host-max-concurrency <n>] [--host-wait-timeout <ms>] [--no-wait-host] [--force] [--skip-grand-judge] [--no-detach | --detach=false] [--json]  (detached by default)",
     "  dd-eval status <evalDir> [--json]",
     "  dd-eval archive <evalDir> [--out <file.tar.zst>] [--prune-repos] [--json]",
-    "  dd-eval rejudge <target1> [target2 ...] [--targets-dir <dir>] [--audit-dir <dir>] [--cells <id1,id2,...>] [--force] [--out <dir>] [--assessment <file>] [--judge <spec> | --judges <spec1,spec2,...>] [--effort <low|medium|high|xhigh|max>] [--concurrency <n>] [--provider-concurrency <n|p:n,...>] [--judge-stage-concurrency <n>] [--host-max-concurrency <n>] [--host-wait-timeout <ms>] [--no-wait-host] [--update-archive] [--benchmarks-file <file>] [--skip-grand-judge] [--no-detach | --detach=false] [--json]  (detached by default; --benchmarks-file upserts per cell including with --cells)",
-    "  dd-eval audit <evalDir|archive.tar.zst> [--auditor <harness:model@effort>] [--effort <low|medium|high|xhigh|max>] [--catalog <dir>] [--domains <d1,d2>] [--cells <c1,c2>] [--out <dir>] [--concurrency <n>] [--provider-concurrency <n|p:n,...>] [--host-max-concurrency <n>] [--host-wait-timeout <ms>] [--no-wait-host] [--force] [--no-detach | --detach=false] [--json]  (detached by default)",
-    "  dd-eval extract-risks <target1> [target2 ...] [--case <caseId>] [--catalog <dir>] [--auditor <harness:model@effort>] [--effort <low|medium|high|xhigh|max>] [--out <file.md>] [--provider-concurrency <n|p:n,...>] [--host-wait-timeout <ms>] [--no-wait-host] [--json]",
+    "  dd-eval rejudge <target1> [target2 ...] [--targets-dir <dir>] [--audit-dir <dir>] [--cells <id1,id2,...>] [--force] [--out <dir>] [--assessment <file>] [--judge <spec> | --judges <spec1,spec2,...>] [--profiles <file>] [--effort <low|medium|high|xhigh|max>] [--concurrency <n>] [--provider-concurrency <n|p:n,...>] [--judge-stage-concurrency <n>] [--host-max-concurrency <n>] [--host-wait-timeout <ms>] [--no-wait-host] [--update-archive] [--benchmarks-file <file>] [--skip-grand-judge] [--no-detach | --detach=false] [--json]  (detached by default; --benchmarks-file upserts per cell including with --cells)",
+    "  dd-eval audit <evalDir|archive.tar.zst> [--auditor <harness:model@effort|profile:<name>>] [--profiles <file>] [--effort <low|medium|high|xhigh|max>] [--catalog <dir>] [--domains <d1,d2>] [--cells <c1,c2>] [--out <dir>] [--concurrency <n>] [--provider-concurrency <n|p:n,...>] [--host-max-concurrency <n>] [--host-wait-timeout <ms>] [--no-wait-host] [--force] [--no-detach | --detach=false] [--json]  (detached by default)",
+    "  dd-eval extract-risks <target1> [target2 ...] [--case <caseId>] [--catalog <dir>] [--auditor <harness:model@effort|profile:<name>>] [--profiles <file>] [--effort <low|medium|high|xhigh|max>] [--out <file.md>] [--provider-concurrency <n|p:n,...>] [--host-wait-timeout <ms>] [--no-wait-host] [--json]",
     "  dd-eval report <evalDir|archive.tar.zst>",
     "  dd-eval ui [--port <n>] [--results-dir <dir>] [--cases-dir <dir>] [--cache-dir <dir>] [--db <file>] [--no-open] [--json]",
     "  dd-eval mcp-server [--results-dir <dir>] [--cases-dir <dir>] [--cache-dir <dir>] [--db <file>]",
@@ -755,8 +774,13 @@ async function main(): Promise<void> {
     const evalCase = loadEvalCase(caseDir);
     const cells = parseMatrixSpec(matrixRaw);
     const effort = parseEffortFlag(flags);
+    const explicitProfiles = strFlag(flags, "profiles");
+    const profiles =
+      explicitProfiles || cells.some((c) => Boolean(c.profileName)) || judgeFlagsNeedProfiles(flags)
+        ? loadMatrixProfiles(evalCase.caseDir, explicitProfiles)
+        : undefined;
     // For `run`, --effort controls candidate cells; judges stay at default effort unless explicitly specified via @effort
-    const { judges, judgeMode } = resolveRunJudgesAndMode(flags, undefined);
+    const { judges, judgeMode } = resolveRunJudgesAndMode(flags, undefined, profiles);
     const primaryJudge = judges[0];
     const additionalJudges = judges.slice(1);
     const benchmarksFile = strFlag(flags, "benchmarks-file");
@@ -777,16 +801,11 @@ async function main(): Promise<void> {
     const hostMaxConcurrency = parsePositiveIntFlag(strFlag(flags, "host-max-concurrency"), "host-max-concurrency");
     const hostWaitTimeoutMs = parseNonNegativeIntFlag(strFlag(flags, "host-wait-timeout"), "host-wait-timeout");
     const noWaitHost = flags["no-wait-host"] === true;
-    const explicitProfiles = strFlag(flags, "profiles");
     const libraryDir = path.resolve(strFlag(flags, "library-dir") ?? defaultLibraryDir());
     const archiveDir = strFlag(flags, "archive-dir");
     const pruneRepos = flags["prune-repos"] === true;
     const stopAfterStage = strFlag(flags, "until");
     const skipGrandJudge = flags["skip-grand-judge"] === true;
-    const profiles =
-      explicitProfiles || cells.some((c) => Boolean(c.profileName))
-        ? loadMatrixProfiles(evalCase.caseDir, explicitProfiles)
-        : undefined;
 
     if (await maybeHandleDetach("run", outDir, flags, argv, asJson)) {
       return;
@@ -826,6 +845,8 @@ async function main(): Promise<void> {
               judgeHarness: primaryJudge.harness,
               judgeModel: primaryJudge.model,
               judgeEffort: primaryJudge.effort,
+              judgeProfile: primaryJudge.profile,
+              judgeProfileName: primaryJudge.profileName,
             }
           : {}),
         additionalJudges,
@@ -876,7 +897,16 @@ async function main(): Promise<void> {
     if (explicitMode === "none" && hasCustomJudge) {
       throw new Error("Cannot combine --no-judge / --judge-mode none with --judge or --judges");
     }
-    const judges = hasCustomJudge ? resolveCliJudges(flags, undefined) : [];
+    const explicitProfiles = strFlag(flags, "profiles") ?? saved.runConfig?.profilesPath;
+    const cellsNeedProfiles =
+      (saved.expectedCells ?? saved.artifacts.map((a) => a.cell)).some((c) => Boolean(c.profileName));
+    const savedJudgeNeedsProfiles =
+      /(?:^|,)\s*profile:/i.test([saved.runConfig?.judgeSpec, saved.runConfig?.judgesSpec].filter(Boolean).join(","));
+    const profiles =
+      explicitProfiles || cellsNeedProfiles || judgeFlagsNeedProfiles(flags) || savedJudgeNeedsProfiles
+        ? loadMatrixProfiles(saved.caseDir, explicitProfiles)
+        : undefined;
+    const judges = hasCustomJudge ? resolveCliJudges(flags, undefined, profiles) : [];
     const primaryJudge = judges[0];
     const additionalJudges = judges.length > 1 ? judges.slice(1) : undefined;
     const effectiveMode = explicitMode ?? (hasCustomJudge ? "pipelined" : saved.runConfig?.judgeMode);
@@ -913,13 +943,6 @@ async function main(): Promise<void> {
       : saved.runConfig?.libraryDir
         ? path.resolve(saved.runConfig.libraryDir)
         : defaultLibraryDir();
-    const explicitProfiles = strFlag(flags, "profiles") ?? saved.runConfig?.profilesPath;
-    const cellsNeedProfiles =
-      (saved.expectedCells ?? saved.artifacts.map((a) => a.cell)).some((c) => Boolean(c.profileName));
-    const profiles =
-      explicitProfiles || cellsNeedProfiles
-        ? loadMatrixProfiles(saved.caseDir, explicitProfiles)
-        : undefined;
 
     if (await maybeHandleDetach("resume", evalDir, flags, argv, asJson)) {
       return;
@@ -930,7 +953,8 @@ async function main(): Promise<void> {
       const { evalCase, savedConfig, report } = await resumeMatrixEval({
         evalDir,
         profiles,
-        ...(primaryJudge ? { judgeHarness: primaryJudge.harness, judgeModel: primaryJudge.model, judgeEffort: primaryJudge.effort } : {}),
+        ...(explicitProfiles ? { profilesPath: path.resolve(explicitProfiles) } : {}),
+        ...(primaryJudge ? { judgeHarness: primaryJudge.harness, judgeModel: primaryJudge.model, judgeEffort: primaryJudge.effort, judgeProfile: primaryJudge.profile, judgeProfileName: primaryJudge.profileName } : {}),
         ...(additionalJudges ? { additionalJudges } : {}),
         ...(effectiveMode ? { judgeMode: effectiveMode } : {}),
         onAdditionalJudgeResult: (item) => additionalResults.push(item),
@@ -995,7 +1019,10 @@ async function main(): Promise<void> {
       );
     }
     const effort = parseEffortFlag(flags);
-    const judges = resolveCliJudges(flags, effort);
+    const profiles = judgeFlagsNeedProfiles(flags)
+      ? loadMatrixProfiles(process.cwd(), strFlag(flags, "profiles"))
+      : undefined;
+    const judges = resolveCliJudges(flags, effort, profiles);
     const concurrency = parsePositiveIntFlag(strFlag(flags, "concurrency"), "concurrency");
     const providerConcurrency = parseProviderConcurrencyFlag(strFlag(flags, "provider-concurrency"));
     const judgeStageConcurrency = parsePositiveIntFlag(strFlag(flags, "judge-stage-concurrency"), "judge-stage-concurrency");
@@ -1094,8 +1121,11 @@ async function main(): Promise<void> {
     }
     const effort = parseEffortFlag(flags);
     const rawAuditor = strFlag(flags, "auditor");
+    const profiles = judgeFlagsNeedProfiles(flags)
+      ? loadMatrixProfiles(process.cwd(), strFlag(flags, "profiles"))
+      : undefined;
     const auditorSpec = rawAuditor
-      ? parseJudgeSpec(rawAuditor, effort)
+      ? parseJudgeSpec(rawAuditor, effort, profiles)
       : (() => {
           const def = parseJudgeSpec(DEFAULT_AUDITOR_SPEC);
           return { ...def, effort: effort ?? def.effort };
@@ -1165,8 +1195,11 @@ async function main(): Promise<void> {
     }
     const effort = parseEffortFlag(flags);
     const rawAuditor = strFlag(flags, "auditor");
+    const profiles = judgeFlagsNeedProfiles(flags)
+      ? loadMatrixProfiles(process.cwd(), strFlag(flags, "profiles"))
+      : undefined;
     const auditorSpec = rawAuditor
-      ? parseJudgeSpec(rawAuditor, effort)
+      ? parseJudgeSpec(rawAuditor, effort, profiles)
       : (() => {
           const def = parseJudgeSpec(DEFAULT_AUDITOR_SPEC);
           return { ...def, effort: effort ?? def.effort };

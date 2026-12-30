@@ -435,6 +435,14 @@ function compactCellDetailPayload(comp: ComparisonResponse): Record<string, unkn
 
   return {
     summary: { ...cell.summary, judges: cell.summary.judges.slice(0, 8) },
+    ...(cell.accountTelemetry
+      ? {
+          accountTelemetry: {
+            ...cell.accountTelemetry,
+            accountsUsed: cell.accountTelemetry.accountsUsed.slice(0, 20),
+          },
+        }
+      : {}),
     stages: cell.stages.map((s) => ({
       stageId: s.stageId,
       visits: s.visits,
@@ -483,6 +491,19 @@ function compactLivePayload(live: LiveSnapshotResponse): Record<string, unknown>
   return {
     updatedAt: live.updatedAt,
     hostSlots: live.hostSlots,
+    accounts: (live.accounts ?? []).slice(0, 20).map((a) => ({
+      ...a,
+      label: truncateText(a.label, 80),
+      ...(a.quota
+        ? {
+            quota: {
+              ...a.quota,
+              ...(a.quota.message ? { message: truncateText(a.quota.message, 200) } : {}),
+              ...(a.quota.additionalWindows ? { additionalWindows: a.quota.additionalWindows.slice(0, 8) } : {}),
+            },
+          }
+        : {}),
+    })),
     warnings: live.warnings.slice(0, 8).map((w) => truncateText(w, 200)),
     activeEvals: live.activeEvals.slice(0, 10).map((ev) => ({
       evalId: ev.evalId,
@@ -545,9 +566,13 @@ function compactLiveDetailPayload(detail: LiveCellDetailResponse): Record<string
       ...(c.error ? { error: truncateText(c.error, 200) } : {}),
     })),
     stages: detail.stages.map((s) => {
-      // Keep active/running works first, then most recent works up to 40
-      const active = s.works.filter((w) => w.status === "running" || w.status === "waiting_children");
-      const rest = s.works.filter((w) => w.status !== "running" && w.status !== "waiting_children");
+      // Keep active/running/waiting_quota works first, then most recent works up to 40
+      const active = s.works.filter(
+        (w) => w.status === "running" || w.status === "waiting_children" || w.status === "waiting_quota",
+      );
+      const rest = s.works.filter(
+        (w) => w.status !== "running" && w.status !== "waiting_children" && w.status !== "waiting_quota",
+      );
       const picked = [...active, ...rest.slice(-Math.max(0, 40 - active.length))].sort((a, b) => a.seq - b.seq);
       return {
         stageId: s.stageId,
@@ -572,6 +597,8 @@ function compactLiveDetailPayload(detail: LiveCellDetailResponse): Record<string
           repairRound: w.repairRound,
           model: w.model,
           effort: w.effort,
+          ...(w.accountId ? { accountId: w.accountId } : {}),
+          ...(w.resumeAfter ? { resumeAfter: w.resumeAfter } : {}),
           durationMs: w.durationMs,
           tokensUncached: w.tokensUncached,
           error: w.error ? truncateText(w.error, 200) : null,
@@ -586,6 +613,8 @@ function compactLiveDetailPayload(detail: LiveCellDetailResponse): Record<string
       repairRound: w.repairRound,
       model: w.model,
       effort: w.effort,
+      ...(w.accountId ? { accountId: w.accountId } : {}),
+      ...(w.resumeAfter ? { resumeAfter: w.resumeAfter } : {}),
       durationMs: w.durationMs,
       tokensUncached: w.tokensUncached,
     })),

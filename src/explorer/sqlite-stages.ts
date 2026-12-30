@@ -2,7 +2,7 @@ import fs from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import type { UsageSnapshot } from "@deksden-com/dd-harness";
 import { aggregateRunUsage, normalizeTurnUsage } from "../scoring.js";
-import type { StageBreakdown, WorkStageDetail } from "./types.js";
+import type { CellAccountTelemetry, StageBreakdown, WorkStageDetail } from "./types.js";
 
 const UNMEASURED_USAGE: UsageSnapshot = {
   inputTokens: null,
@@ -49,6 +49,8 @@ interface RawWorkRow {
   model: string | null;
   effort: string | null;
   session_id: string | null;
+  account_id: string | null;
+  resume_after: string | null;
   error: string | null;
   created_at: string;
   updated_at: string;
@@ -61,8 +63,10 @@ interface RawSessionInfo {
 }
 
 interface RawEventRow {
+  type: string;
   work_id: string | null;
   payload_json: string;
+  created_at: string | null;
 }
 
 function nonEmptyStr(v: unknown): string | null {
@@ -99,9 +103,16 @@ export function readCellStageBreakdown(
   runId: string | null;
   stages: StageBreakdown[];
   resolvedModels: string[];
+  accountTelemetry: CellAccountTelemetry;
 } {
+  const emptyTelemetry: CellAccountTelemetry = {
+    accountsUsed: [],
+    accountSwitches: 0,
+    quotaWaitCount: 0,
+    quotaWaitSec: 0,
+  };
   if (!fs.existsSync(dbPath)) {
-    return { runId: null, stages: [], resolvedModels: [] };
+    return { runId: null, stages: [], resolvedModels: [], accountTelemetry: emptyTelemetry };
   }
 
   let db: DatabaseSync | null = null;
@@ -116,7 +127,7 @@ export function readCellStageBreakdown(
       .prepare("SELECT run_id FROM runs ORDER BY created_at DESC LIMIT 1")
       .get() as { run_id?: string } | undefined;
     if (!run?.run_id) {
-      return { runId: null, stages: [], resolvedModels: [] };
+      return { runId: null, stages: [], resolvedModels: [], accountTelemetry: emptyTelemetry };
     }
     const runId = String(run.run_id);
 
@@ -127,10 +138,13 @@ export function readCellStageBreakdown(
     );
     const effortExpr = workCols.has("effort") ? "effort" : "NULL AS effort";
     const sessionIdExpr = workCols.has("session_id") ? "session_id" : "NULL AS session_id";
+    const accountIdExpr = workCols.has("account_id") ? "account_id" : "NULL AS account_id";
+    const resumeAfterExpr = workCols.has("resume_after") ? "resume_after" : "NULL AS resume_after";
     const works = db
       .prepare(
         `SELECT work_id, seq, slug, stage_id, stage_seq, parent_work_id, status, outcome, repair_round,
-                harness, model, ${effortExpr}, ${sessionIdExpr}, error, created_at, updated_at
+                harness, model, ${effortExpr}, ${sessionIdExpr}, ${accountIdExpr}, ${resumeAfterExpr},
+                error, created_at, updated_at
          FROM works
          WHERE run_id = ?
          ORDER BY stage_seq ASC, seq ASC`,
@@ -183,10 +197,21 @@ export function readCellStageBreakdown(
       }
     }
 
+    let evCreatedAtExpr = "NULL AS created_at";
+    if (tables.has("events")) {
+      const evCols = new Set(
+        (db.prepare("PRAGMA table_info(events)").all() as Array<{ name?: string }>)
+          .map((c) => c.name)
+          .filter((n): n is string => Boolean(n)),
+      );
+      if (evCols.has("created_at")) evCreatedAtExpr = "created_at";
+    }
     const events = tables.has("events")
       ? (db
           .prepare(
-            "SELECT work_id, payload_json FROM events WHERE run_id = ? AND type = 'work.agent_turn' ORDER BY rowid ASC",
+            `SELECT type, work_id, payload_json, ${evCreatedAtExpr} FROM events
+             WHERE run_id = ? AND type IN ('work.agent_turn', 'work.account_switched', 'work.waiting_quota', 'work.quota_resumed')
+             ORDER BY rowid ASC`,
           )
           .all(runId) as unknown as RawEventRow[])
       : [];
@@ -203,8 +228,54 @@ export function readCellStageBreakdown(
       Array<{ sessionId: string | null; resolvedModel: string | null; fallbackModel: string | null }>
     >();
     const runResolvedModels = new Set<string>();
+    const accountsUsedSet = new Set<string>();
+    let accountSwitches = 0;
+    let quotaWaitCount = 0;
+    let quotaWaitMsTotal = 0;
+    const quotaWaitStartByWork = new Map<string, number>();
+
+    for (const w of works) {
+      const acct = nonEmptyStr(w.account_id);
+      if (acct) accountsUsedSet.add(acct);
+    }
 
     for (const ev of events) {
+      if (ev.type === "work.account_switched") {
+        accountSwitches += 1;
+        try {
+          const obj = JSON.parse(ev.payload_json) as Record<string, unknown>;
+          const fromId = nonEmptyStr(obj?.fromAccountId);
+          const toId = nonEmptyStr(obj?.toAccountId);
+          if (fromId) accountsUsedSet.add(fromId);
+          if (toId) accountsUsedSet.add(toId);
+        } catch {
+          // ignore malformed event payload
+        }
+        continue;
+      }
+      if (ev.type === "work.waiting_quota") {
+        const ts = parseTimestampMs(ev.created_at);
+        if (ev.work_id) {
+          if (!quotaWaitStartByWork.has(ev.work_id)) {
+            quotaWaitCount += 1;
+            if (ts !== null) quotaWaitStartByWork.set(ev.work_id, ts);
+          }
+        } else {
+          quotaWaitCount += 1;
+        }
+        continue;
+      }
+      if (ev.type === "work.quota_resumed") {
+        const ts = parseTimestampMs(ev.created_at);
+        if (ev.work_id && ts !== null) {
+          const start = quotaWaitStartByWork.get(ev.work_id);
+          if (start !== undefined) {
+            quotaWaitMsTotal += Math.max(0, ts - start);
+            quotaWaitStartByWork.delete(ev.work_id);
+          }
+        }
+        continue;
+      }
       if (!ev.work_id) continue;
       let parsed: Record<string, unknown> | null = null;
       try {
@@ -215,6 +286,8 @@ export function readCellStageBreakdown(
       } catch {
         parsed = null;
       }
+      const turnAcct = nonEmptyStr(parsed?.accountId);
+      if (turnAcct) accountsUsedSet.add(turnAcct);
 
       const turnSessionId = nonEmptyStr(parsed?.sessionId);
       if (turnSessionId) {
@@ -357,6 +430,8 @@ export function readCellStageBreakdown(
         harness: workHarness,
         model: workModel,
         effort: workEffort,
+        accountId: nonEmptyStr(w.account_id),
+        resumeAfter: nonEmptyStr(w.resume_after),
         durationMs,
         tokensTotal: workAgg?.totalTokens ?? null,
         tokensInput: workAgg?.inputTokens ?? null,
@@ -460,7 +535,19 @@ export function readCellStageBreakdown(
       });
     }
 
-    return { runId, stages, resolvedModels: Array.from(runResolvedModels).sort() };
+    if (opts?.liveNowMs !== undefined) {
+      for (const start of quotaWaitStartByWork.values()) {
+        quotaWaitMsTotal += Math.max(0, opts.liveNowMs - start);
+      }
+    }
+    const accountTelemetry: CellAccountTelemetry = {
+      accountsUsed: Array.from(accountsUsedSet).sort(),
+      accountSwitches,
+      quotaWaitCount,
+      quotaWaitSec: Math.round(quotaWaitMsTotal / 100) / 10,
+    };
+
+    return { runId, stages, resolvedModels: Array.from(runResolvedModels).sort(), accountTelemetry };
   } finally {
     try {
       db?.close();

@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { loadPublicAccountsReadOnly } from "../account-pool.js";
 import { deriveCellJudgingScheme } from "../archive.js";
 import { loadAssessmentFile } from "../case-loader.js";
 import { readRecentEvalEvents } from "../events.js";
@@ -683,10 +684,14 @@ export function createEvalExplorerService(opts?: ExplorerServiceOptions): EvalEx
       }
     }
 
+    let accountTelemetry: DeepCellComparison["accountTelemetry"] = null;
     if (hasCellDir && cellDir) {
-      if (stages.length === 0) {
+      const dbPath = path.join(cellDir, "flow-home", "coordinator.sqlite");
+      if (fs.existsSync(dbPath)) {
         try {
-          stages = readCellStageBreakdown(path.join(cellDir, "flow-home", "coordinator.sqlite")).stages;
+          const parsed = readCellStageBreakdown(dbPath);
+          if (stages.length === 0) stages = parsed.stages;
+          accountTelemetry = parsed.accountTelemetry;
         } catch (err) {
           warnings.push(
             `Failed reading coordinator.sqlite for ${entry.summary.cellId}: ${err instanceof Error ? err.message : String(err)}`,
@@ -749,6 +754,7 @@ export function createEvalExplorerService(opts?: ExplorerServiceOptions): EvalEx
         hasRiskAudit: Boolean(riskAudit),
         riskSummary: riskAudit?.summary ?? entry.summary.riskSummary,
       },
+      ...(accountTelemetry ? { accountTelemetry } : {}),
       stages,
       stageJudgments,
       riskAudit,
@@ -856,6 +862,7 @@ export function createEvalExplorerService(opts?: ExplorerServiceOptions): EvalEx
       return {
         updatedAt: new Date(nowMs).toISOString(),
         hostSlots,
+        accounts: loadPublicAccountsReadOnly(),
         activeEvals,
         warnings,
       };
@@ -926,6 +933,7 @@ export function createEvalExplorerService(opts?: ExplorerServiceOptions): EvalEx
         }
       }
 
+      let liveAccountTelemetry: LiveCellDetailSummary["accountTelemetry"] = null;
       if (selectedCellMeta && selectedCellId) {
         assertSafeSingleSegment(selectedCellId, "cellId");
         const cellDir = path.join(target, "cells", selectedCellId);
@@ -936,11 +944,15 @@ export function createEvalExplorerService(opts?: ExplorerServiceOptions): EvalEx
           const dbPath = path.join(flowHomeDir, "coordinator.sqlite");
           if (isContainedRealDir(cellDir, flowHomeDir) && isContainedRealFile(cellDir, dbPath)) {
             try {
-              const isCellRunning = status.evalStatus === "running" && selectedCellMeta.runStatus === "running";
-              stages = readCellStageBreakdown(dbPath, isCellRunning ? { liveNowMs: nowMs } : undefined).stages;
+              const isCellRunning =
+                status.evalStatus === "running" &&
+                (selectedCellMeta.runStatus === "running" || selectedCellMeta.runStatus === "waiting_quota");
+              const parsed = readCellStageBreakdown(dbPath, isCellRunning ? { liveNowMs: nowMs } : undefined);
+              stages = parsed.stages;
+              liveAccountTelemetry = parsed.accountTelemetry;
               activeWorks = stages
                 .flatMap((s) => s.works)
-                .filter((w) => w.status === "running" || w.status === "waiting_children")
+                .filter((w) => w.status === "running" || w.status === "waiting_children" || w.status === "waiting_quota")
                 .sort((a, b) => a.seq - b.seq);
             } catch (err) {
               warnings.push(
@@ -993,6 +1005,9 @@ export function createEvalExplorerService(opts?: ExplorerServiceOptions): EvalEx
           worksRunning: selectedCellMeta.worksRunning,
           worksPending: selectedCellMeta.worksPending,
           worksFailed: selectedCellMeta.worksFailed,
+          ...(selectedCellMeta.worksWaitingQuota ? { worksWaitingQuota: selectedCellMeta.worksWaitingQuota } : {}),
+          ...(selectedCellMeta.quotaResumeAfter ? { quotaResumeAfter: selectedCellMeta.quotaResumeAfter } : {}),
+          ...(liveAccountTelemetry ? { accountTelemetry: liveAccountTelemetry } : {}),
           repairRounds,
           checksPassed: selectedCellMeta.checksPassed,
           checksTotal: selectedCellMeta.checksTotal,

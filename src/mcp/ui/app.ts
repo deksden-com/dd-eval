@@ -20,6 +20,34 @@ interface JudgeProgressItem {
   reportReady: boolean;
 }
 
+interface AccountWindowItem {
+  usedPercent: number;
+  resetAt: string | null;
+}
+
+interface AccountPublicItem {
+  id: string;
+  adapter: string;
+  label: string;
+  enabled: boolean;
+  cooldownUntil: string | null;
+  overageDetected: boolean;
+  quota: {
+    status: string;
+    primaryWindow?: AccountWindowItem | null;
+    secondaryWindow?: AccountWindowItem | null;
+    monthlyWindow?: AccountWindowItem | null;
+    message?: string;
+  } | null;
+}
+
+interface CellAccountTelemetryItem {
+  accountsUsed: string[];
+  accountSwitches: number;
+  quotaWaitCount: number;
+  quotaWaitSec: number;
+}
+
 interface LiveCellItem {
   cellId: string;
   label: string;
@@ -35,6 +63,10 @@ interface LiveCellItem {
   worksRunning: number;
   worksPending: number;
   worksFailed: number;
+  worksWaitingQuota?: number;
+  quotaResumeAfter?: string | null;
+  activeAccounts?: string[];
+  accountSwitches?: number;
   activeWorkSlugs?: string[];
   checksPassed: number;
   checksTotal: number;
@@ -44,6 +76,7 @@ interface LiveCellItem {
 interface LivePayload {
   updatedAt: string;
   hostSlots: { activeCellSlots: number; activeJudgeSlots: number };
+  accounts?: AccountPublicItem[];
   activeEvals: Array<{
     evalId: string;
     evalDir: string;
@@ -80,6 +113,9 @@ interface LiveCellDetailSummary {
   worksRunning: number;
   worksPending: number;
   worksFailed: number;
+  worksWaitingQuota?: number;
+  quotaResumeAfter?: string | null;
+  accountTelemetry?: CellAccountTelemetryItem | null;
   repairRounds: number;
   checksPassed: number;
   checksTotal: number;
@@ -255,6 +291,7 @@ interface ArtifactEntry {
 
 interface CellDetailPayload {
   summary: CatalogCell;
+  accountTelemetry?: CellAccountTelemetryItem | null;
   stages: StageItem[];
   criticalDefects: DetailDefect[];
   stageSummaries: Array<{ stage: string; judge: string; summary: string }>;
@@ -862,6 +899,53 @@ function formatLiveCellModel(c: { profileName?: string | null; model?: string | 
   return parts.join(" · ");
 }
 
+function formatAccountWin(label: string, win?: AccountWindowItem | null): string | null {
+  if (!win || typeof win.usedPercent !== "number" || !Number.isFinite(win.usedPercent)) return null;
+  return `${label} ${Math.max(0, Math.min(100, Math.round(win.usedPercent)))}%`;
+}
+
+function renderQuotaStrip(accounts: AccountPublicItem[] | undefined): HTMLElement | null {
+  if (!accounts || accounts.length === 0) return null;
+  return el(
+    "div",
+    { className: "card" },
+    el(
+      "div",
+      { className: "card-head" },
+      el("span", { text: `Quotas (${accounts.length}, read-only)` }),
+      el("span", { className: "muted mono", text: "~/.dd-flow" }),
+    ),
+    el(
+      "div",
+      { className: "row", style: "gap: 6px; flex-wrap: wrap;" },
+      ...accounts.map((a) => {
+        const st = a.enabled ? (a.quota?.status ?? "unknown") : "disabled";
+        const cls = !a.enabled
+          ? ""
+          : a.overageDetected || st === "exhausted" || st === "auth_error" || st === "overage_blocked"
+            ? "bad"
+            : st === "soft_limited"
+              ? "warn"
+              : st === "ok"
+                ? "ok"
+                : "";
+        const wins = [
+          formatAccountWin("5h", a.quota?.primaryWindow),
+          formatAccountWin("wk", a.quota?.secondaryWindow),
+          formatAccountWin("mo", a.quota?.monthlyWindow),
+        ]
+          .filter(Boolean)
+          .join(" · ");
+        return el(
+          "span",
+          { className: `pill ${cls}`, title: a.cooldownUntil ? `cooldown until ${a.cooldownUntil}` : (a.quota?.message ?? a.adapter) },
+          `${a.label}: ${st}${a.overageDetected ? " OVERAGE" : ""}${wins ? ` · ${wins}` : ""}${a.cooldownUntil ? ` · cd ${fmtTimeSafe(a.cooldownUntil)}` : ""}`,
+        );
+      }),
+    ),
+  );
+}
+
 function renderLive(): HTMLElement {
   const live = state.live;
   if (!live) return el("div", { className: "card empty", text: "Waiting for host slot snapshot…" });
@@ -883,6 +967,8 @@ function renderLive(): HTMLElement {
       ),
     ),
   ];
+  const quotaStrip = renderQuotaStrip(live.accounts);
+  if (quotaStrip) nodes.push(quotaStrip);
   for (const w of live.warnings) nodes.push(el("div", { className: "banner", text: w }));
   if (live.activeEvals.length === 0) {
     nodes.push(el("div", { className: "card empty", text: "No active dd-eval runs right now. Switch to Results to browse completed evals." }));
@@ -944,6 +1030,20 @@ function renderLive(): HTMLElement {
                             runStatusPill(c.runStatus),
                           ),
                           modelLine ? el("div", { className: "muted mono", text: modelLine }) : null,
+                          c.worksWaitingQuota || c.quotaResumeAfter || c.accountSwitches
+                            ? el("div", {
+                                className: "muted mono",
+                                style: "font-size: 10px;",
+                                text: [
+                                  c.worksWaitingQuota ? `waiting_quota: ${c.worksWaitingQuota}` : null,
+                                  c.quotaResumeAfter ? `until ${fmtTimeSafe(c.quotaResumeAfter)}` : null,
+                                  c.accountSwitches ? `${c.accountSwitches} switch(es)` : null,
+                                  c.activeAccounts?.length ? `acct: ${c.activeAccounts.join(",")}` : null,
+                                ]
+                                  .filter(Boolean)
+                                  .join(" · "),
+                              })
+                            : null,
                           c.activeWorkSlugs && c.activeWorkSlugs.length > 0
                             ? el("div", { className: "muted mono", style: "font-size: 10px;", text: `▶ ${c.activeWorkSlugs.join(", ")}` })
                             : null,
@@ -1157,6 +1257,26 @@ function renderLiveDetail(): HTMLElement {
         ),
       ),
     );
+
+    if (c?.worksWaitingQuota || c?.quotaResumeAfter || (c?.accountTelemetry && (c.accountTelemetry.accountsUsed.length > 0 || c.accountTelemetry.accountSwitches > 0 || c.accountTelemetry.quotaWaitCount > 0))) {
+      const tel = c.accountTelemetry;
+      nodes.push(
+        el(
+          "div",
+          { className: "card" },
+          el(
+            "div",
+            { className: "row", style: "gap: 6px; flex-wrap: wrap;" },
+            c.worksWaitingQuota
+              ? el("span", { className: "pill warn", text: `waiting_quota: ${c.worksWaitingQuota}${c.quotaResumeAfter ? ` · until ${fmtTimeSafe(c.quotaResumeAfter)}` : ""}` })
+              : null,
+            tel && tel.accountsUsed.length > 0 ? el("span", { className: "pill info", text: `accts: ${tel.accountsUsed.join(", ")}` }) : null,
+            tel && tel.accountSwitches > 0 ? el("span", { className: "pill warn", text: `switches: ${tel.accountSwitches}` }) : null,
+            tel && tel.quotaWaitCount > 0 ? el("span", { className: "pill warn", text: `quota waits: ${tel.quotaWaitCount} (${fmtDur(tel.quotaWaitSec)})` }) : null,
+          ),
+        ),
+      );
+    }
 
     if (d.activeWorks.length > 0) {
       nodes.push(
@@ -1681,6 +1801,23 @@ function renderDetail(): HTMLElement {
     );
 
     const stageModels = d.stages.filter((st) => st.models && st.models.length > 0);
+    if (d.accountTelemetry && (d.accountTelemetry.accountsUsed.length > 0 || d.accountTelemetry.accountSwitches > 0 || d.accountTelemetry.quotaWaitCount > 0)) {
+      const tel = d.accountTelemetry;
+      nodes.push(
+        el(
+          "div",
+          { className: "card" },
+          el("div", { className: "card-head" }, el("span", { text: "Accounts & Quota Telemetry" })),
+          el(
+            "div",
+            { className: "row", style: "gap: 6px; flex-wrap: wrap;" },
+            tel.accountsUsed.length > 0 ? el("span", { className: "pill info", text: `accts: ${tel.accountsUsed.join(", ")}` }) : null,
+            el("span", { className: "pill", text: `switches: ${tel.accountSwitches}` }),
+            tel.quotaWaitCount > 0 ? el("span", { className: "pill warn", text: `quota waits: ${tel.quotaWaitCount} (${fmtDur(tel.quotaWaitSec)})` }) : null,
+          ),
+        ),
+      );
+    }
     if (stageModels.length > 0) {
       nodes.push(
         el(

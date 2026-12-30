@@ -10,7 +10,7 @@ import {
   type HarnessProfile,
 } from "@deksden-com/dd-harness";
 import { createWorktree, removeWorktree } from "@deksden-com/dd-flow-cli";
-import { executeWithAccountPool } from "./account-pool.js";
+import { executeWithAccountPool, resolveDefaultDdFlowHome } from "./account-pool.js";
 import { REPEAT_HITL_DELEGATION_ANSWER, resolveHitlAnswer } from "./case-loader.js";
 import { withFileLock } from "./file-lock.js";
 import { getEffectiveFindingSeverity } from "./risk-catalog.js";
@@ -1078,10 +1078,131 @@ export function buildReadOnlyJudgeProfile(
   };
 }
 
+const DANGEROUS_ENV_KEYS = new Set([
+  "PATH",
+  "LD_PRELOAD",
+  "LD_LIBRARY_PATH",
+  "DYLD_INSERT_LIBRARIES",
+  "DYLD_LIBRARY_PATH",
+  "NODE_OPTIONS",
+  "PYTHONPATH",
+]);
+
+const SANDBOX_CONFIG_RE = /^(?:sandbox_mode|approval_policy|sandbox_permissions|permissions)\s*=/i;
+
+const VALUE_STRIP_FLAGS = new Set([
+  "-s",
+  "--sandbox",
+  "-a",
+  "--ask-for-approval",
+  "--permission-mode",
+  "--add-dir",
+  "--allowedtools",
+  "--allowed-tools",
+  "--mcp-config",
+  "--settings",
+  "--model",
+  "-m",
+  "--json-schema",
+]);
+
+function stripDangerousArgsFromProfile(args: string[] | undefined): string[] {
+  if (!args || args.length === 0) return [];
+  const out: string[] = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const tok = args[i]!;
+    const low = tok.toLowerCase();
+    if (
+      low.startsWith("--dangerously-") ||
+      low === "--yolo" ||
+      low === "--no-sandbox" ||
+      low === "--full-auto"
+    ) {
+      continue;
+    }
+    if (VALUE_STRIP_FLAGS.has(low)) {
+      i += 1;
+      continue;
+    }
+    if (
+      (low.startsWith("-s") && tok.length > 2) ||
+      (low.startsWith("-a") && tok.length > 2) ||
+      low.startsWith("--sandbox=") ||
+      low.startsWith("--ask-for-approval=") ||
+      low.startsWith("--permission-mode=") ||
+      low.startsWith("--add-dir=") ||
+      low.startsWith("--allowedtools=") ||
+      low.startsWith("--allowed-tools=") ||
+      low.startsWith("--mcp-config=") ||
+      low.startsWith("--settings=") ||
+      low.startsWith("--model=") ||
+      low.startsWith("--json-schema=")
+    ) {
+      continue;
+    }
+    if (low === "-c" || low === "--config") {
+      const next = args[i + 1];
+      if (typeof next === "string" && SANDBOX_CONFIG_RE.test(next.trim())) {
+        i += 1;
+        continue;
+      }
+    }
+    if (low.startsWith("--config=")) {
+      if (SANDBOX_CONFIG_RE.test(tok.slice("--config=".length).trim())) continue;
+    }
+    if (low.startsWith("-c=") && SANDBOX_CONFIG_RE.test(tok.slice(3).trim())) {
+      continue;
+    }
+    if (low.startsWith("-c") && tok.length > 2 && SANDBOX_CONFIG_RE.test(tok.slice(2).trim())) {
+      continue;
+    }
+    if (SANDBOX_CONFIG_RE.test(tok.trim())) {
+      continue;
+    }
+    out.push(tok);
+  }
+  return out;
+}
+
+/**
+ * Combines a user-supplied profile (preserving account/accountPool/env/isolation fields)
+ * with read-only judge/auditor/extractor args while stripping sandbox-bypass, dir-expansion,
+ * model-override, and dangerous loader-env overrides.
+ */
+export function mergeReadOnlyProfile(
+  baseProfile?: HarnessProfile,
+  readOnlyProfile?: HarnessProfile,
+): HarnessProfile | undefined {
+  if (!baseProfile && !readOnlyProfile) return undefined;
+  if (!baseProfile) {
+    return readOnlyProfile
+      ? { ...readOnlyProfile, ...(readOnlyProfile.extraArgs ? { extraArgs: [...readOnlyProfile.extraArgs] } : {}) }
+      : undefined;
+  }
+  const safeBaseArgs = stripDangerousArgsFromProfile(baseProfile.extraArgs);
+  const roArgs = readOnlyProfile?.extraArgs ? [...readOnlyProfile.extraArgs] : [];
+  const mergedArgs = [...safeBaseArgs, ...roArgs];
+  const { binary: _dropBinary, ...safeBase } = baseProfile;
+  void _dropBinary;
+  let safeEnv: Record<string, string> | undefined;
+  if (baseProfile.env) {
+    safeEnv = { ...baseProfile.env };
+    for (const k of DANGEROUS_ENV_KEYS) delete safeEnv[k];
+  }
+  return {
+    ...safeBase,
+    ...(safeEnv ? { env: safeEnv } : {}),
+    ...(baseProfile.stripEnvPrefixes ? { stripEnvPrefixes: [...baseProfile.stripEnvPrefixes] } : {}),
+    ...(mergedArgs.length > 0 ? { extraArgs: mergedArgs } : {}),
+  };
+}
+
 export async function judgeStage(params: {
   adapter: HarnessAdapter;
   model?: string;
   effort?: EffortLevel;
+  profile?: HarnessProfile;
+  accountHomeDir?: string;
   spec: StageAssessmentSpec;
   artifact: CellEvalArtifact;
   taskPrompt: string;
@@ -1113,10 +1234,11 @@ export async function judgeStage(params: {
           })()
         : undefined;
 
+    const effectiveProfile = mergeReadOnlyProfile(params.profile, readOnlyProfile);
     const res = await executeWithAccountPool({
-      homeDir: params.artifact.runHomeDir,
+      homeDir: resolveDefaultDdFlowHome(params.accountHomeDir),
       adapter: params.adapter,
-      profile: readOnlyProfile,
+      profile: effectiveProfile,
       runId: params.artifact.runId,
       workId: `judge:${params.spec.stage}`,
       req: {
@@ -1124,7 +1246,7 @@ export async function judgeStage(params: {
         cwd: ws.cwd,
         model: params.model,
         effort: params.effort,
-        profile: readOnlyProfile,
+        profile: effectiveProfile,
         ...(codexIsolationEnv ? { env: codexIsolationEnv } : {}),
         timeoutMs: params.timeoutMs ?? 900_000,
         idleTimeoutMs: params.timeoutMs ?? 600_000,
@@ -1320,6 +1442,8 @@ export async function runGrandJudge(params: {
   adapter: HarnessAdapter;
   model?: string;
   effort?: EffortLevel;
+  profile?: HarnessProfile;
+  accountHomeDir?: string;
   caseId: string;
   cells: CellEvalReport[];
   timeoutMs?: number;
@@ -1376,14 +1500,17 @@ export async function runGrandJudge(params: {
             return iso.isolated ? { CODEX_HOME: iso.codexHome } : undefined;
           })()
         : undefined;
+    const effectiveProfile = mergeReadOnlyProfile(params.profile, undefined);
     const res = await executeWithAccountPool({
-      homeDir: path.join(os.homedir(), ".dd-flow"),
+      homeDir: resolveDefaultDdFlowHome(params.accountHomeDir),
       adapter: params.adapter,
+      profile: effectiveProfile,
       req: {
         prompt,
         cwd: scratchDir,
         model: params.model,
         effort: params.effort,
+        ...(effectiveProfile ? { profile: effectiveProfile } : {}),
         ...(grandCodexEnv ? { env: grandCodexEnv } : {}),
         timeoutMs: params.timeoutMs ?? 240_000,
         idleTimeoutMs: params.timeoutMs ?? 240_000,

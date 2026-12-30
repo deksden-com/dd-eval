@@ -258,8 +258,37 @@ interface ArtifactEntry {
   sizeBytes: number;
 }
 
+interface AccountWindowItem {
+  usedPercent: number;
+  resetAt: string | null;
+}
+
+interface AccountPublicItem {
+  id: string;
+  adapter: string;
+  label: string;
+  enabled: boolean;
+  cooldownUntil: string | null;
+  overageDetected: boolean;
+  quota: {
+    status: string;
+    primaryWindow?: AccountWindowItem | null;
+    secondaryWindow?: AccountWindowItem | null;
+    monthlyWindow?: AccountWindowItem | null;
+    message?: string;
+  } | null;
+}
+
+interface CellAccountTelemetryItem {
+  accountsUsed: string[];
+  accountSwitches: number;
+  quotaWaitCount: number;
+  quotaWaitSec: number;
+}
+
 interface DeepCellComparison {
   summary: CatalogCellSummary;
+  accountTelemetry?: CellAccountTelemetryItem | null;
   stages: StageBreakdown[];
   stageJudgments: Record<string, Record<string, StageJudgment>>;
   checks: CheckResult[];
@@ -342,6 +371,10 @@ interface LiveCellItem {
   worksRunning: number;
   worksPending: number;
   worksFailed: number;
+  worksWaitingQuota?: number;
+  quotaResumeAfter?: string | null;
+  activeAccounts?: string[];
+  accountSwitches?: number;
   activeWorkSlugs?: string[];
   checksPassed: number;
   checksTotal: number;
@@ -365,6 +398,7 @@ interface LiveJudgeItem {
 
 interface LiveSnapshotResponse {
   updatedAt: string;
+  accounts?: AccountPublicItem[];
   hostSlots: {
     activeCellSlots: number;
     activeJudgeSlots: number;
@@ -427,6 +461,9 @@ interface LiveCellDetailResponse {
     worksRunning: number;
     worksPending: number;
     worksFailed: number;
+    worksWaitingQuota?: number;
+    quotaResumeAfter?: string | null;
+    accountTelemetry?: CellAccountTelemetryItem | null;
     repairRounds: number;
     checksPassed: number;
     checksTotal: number;
@@ -1447,6 +1484,21 @@ function renderOverviewTab(comp: ComparisonResponse): HTMLElement {
         ),
     },
     {
+      label: "Accounts / Quota Wait",
+      render: (cell) => {
+        const tel = cell.accountTelemetry;
+        if (!tel || (tel.accountsUsed.length === 0 && tel.accountSwitches === 0 && tel.quotaWaitCount === 0)) {
+          return el("span", { className: "muted", text: "—" });
+        }
+        const parts = [
+          tel.accountsUsed.length > 0 ? tel.accountsUsed.join(", ") : null,
+          tel.accountSwitches > 0 ? `${tel.accountSwitches} sw` : null,
+          tel.quotaWaitCount > 0 ? `wait ${tel.quotaWaitCount} (${fmtDurationSec(tel.quotaWaitSec)})` : null,
+        ].filter(Boolean);
+        return el("span", { className: "mono small", text: parts.join(" · ") });
+      },
+    },
+    {
       label: "Risks (Crit / Mat / Strong)",
       render: (_cell, c) =>
         c.riskSummary
@@ -2368,6 +2420,25 @@ function renderLiveDetailPanel(): HTMLElement {
         el("div", { className: "detail-card" }, el("div", { className: "small muted", text: "Elapsed" }), el("div", { className: "num", style: "font-size:16px;font-weight:700;", text: fmtDurationSec(c?.durationSec ?? d.elapsedSec) }), el("div", { className: "small muted", text: c && c.checksTotal > 0 ? `checks ${c.checksPassed}/${c.checksTotal}` : d.evalStatus })),
       ),
     );
+    if (c?.worksWaitingQuota || c?.quotaResumeAfter || (c?.accountTelemetry && (c.accountTelemetry.accountsUsed.length > 0 || c.accountTelemetry.accountSwitches > 0 || c.accountTelemetry.quotaWaitCount > 0))) {
+      const tel = c.accountTelemetry;
+      body.appendChild(
+        el(
+          "div",
+          { className: "detail-card" },
+          el(
+            "div",
+            { style: "display:flex;gap:6px;flex-wrap:wrap;" },
+            c.worksWaitingQuota
+              ? el("span", { className: "pill warn", text: `waiting_quota: ${c.worksWaitingQuota}${c.quotaResumeAfter ? ` · until ${fmtTimeSafe(c.quotaResumeAfter)}` : ""}` })
+              : null,
+            tel && tel.accountsUsed.length > 0 ? el("span", { className: "pill info", text: `accts: ${tel.accountsUsed.join(", ")}` }) : null,
+            tel && tel.accountSwitches > 0 ? el("span", { className: "pill warn", text: `switches: ${tel.accountSwitches}` }) : null,
+            tel && tel.quotaWaitCount > 0 ? el("span", { className: "pill warn", text: `quota waits: ${tel.quotaWaitCount} (${fmtDurationSec(tel.quotaWaitSec)})` }) : null,
+          ),
+        ),
+      );
+    }
     if (d.activeWorks.length > 0) {
       body.appendChild(
         el(
@@ -2527,6 +2598,48 @@ function renderLiveDetailPanel(): HTMLElement {
   return panel;
 }
 
+function renderBrowserQuotaStrip(accounts: AccountPublicItem[] | undefined): HTMLElement | null {
+  if (!accounts || accounts.length === 0) return null;
+  const fmtWin = (lbl: string, win?: AccountWindowItem | null): string | null => {
+    if (!win || typeof win.usedPercent !== "number" || !Number.isFinite(win.usedPercent)) return null;
+    return `${lbl} ${Math.max(0, Math.min(100, Math.round(win.usedPercent)))}%`;
+  };
+  return el(
+    "section",
+    { className: "panel" },
+    el(
+      "div",
+      { className: "panel-header" },
+      el("div", { className: "panel-title", text: `Quotas (${accounts.length}, read-only)` }),
+      el("span", { className: "small muted mono", text: "~/.dd-flow" }),
+    ),
+    el(
+      "div",
+      { className: "panel-body", style: "display:flex;gap:6px;flex-wrap:wrap;" },
+      ...accounts.map((a) => {
+        const st = a.enabled ? (a.quota?.status ?? "unknown") : "disabled";
+        const cls = !a.enabled
+          ? ""
+          : a.overageDetected || st === "exhausted" || st === "auth_error" || st === "overage_blocked"
+            ? "bad"
+            : st === "soft_limited"
+              ? "warn"
+              : st === "ok"
+                ? "ok"
+                : "";
+        const wins = [fmtWin("5h", a.quota?.primaryWindow), fmtWin("wk", a.quota?.secondaryWindow), fmtWin("mo", a.quota?.monthlyWindow)]
+          .filter(Boolean)
+          .join(" · ");
+        return el(
+          "span",
+          { className: `pill ${cls}`, title: a.cooldownUntil ? `cooldown until ${a.cooldownUntil}` : (a.quota?.message ?? a.adapter) },
+          `${a.label}: ${st}${a.overageDetected ? " OVERAGE" : ""}${wins ? ` · ${wins}` : ""}`,
+        );
+      }),
+    ),
+  );
+}
+
 function renderLiveTab(): HTMLElement {
   const wrap = el("div", { style: "display: flex; flex-direction: column; gap: 12px;" });
   if (state.liveError) wrap.appendChild(el("div", { className: "warning-banner", text: state.liveError }));
@@ -2535,6 +2648,8 @@ function renderLiveTab(): HTMLElement {
     wrap.appendChild(el("div", { className: "panel empty", text: "Loading live host slots…" }));
     return wrap;
   }
+  const quotaStrip = renderBrowserQuotaStrip(live.accounts);
+  if (quotaStrip) wrap.appendChild(quotaStrip);
   const hs = live.hostSlots;
   wrap.appendChild(
     el(
@@ -2590,11 +2705,24 @@ function renderLiveTab(): HTMLElement {
                               "td",
                               { className: "mono small" },
                               el("div", { text: c.label }),
+                              c.worksWaitingQuota || c.quotaResumeAfter || c.accountSwitches
+                                ? el("div", {
+                                    className: "muted",
+                                    style: "font-size:11px;",
+                                    text: [
+                                      c.worksWaitingQuota ? `waiting_quota: ${c.worksWaitingQuota}` : null,
+                                      c.quotaResumeAfter ? `until ${fmtTimeSafe(c.quotaResumeAfter)}` : null,
+                                      c.accountSwitches ? `${c.accountSwitches} switch(es)` : null,
+                                    ]
+                                      .filter(Boolean)
+                                      .join(" · "),
+                                  })
+                                : null,
                               c.activeWorkSlugs && c.activeWorkSlugs.length > 0
                                 ? el("div", { className: "muted", style: "font-size:11px;", text: `▶ ${c.activeWorkSlugs.join(", ")}` })
                                 : null,
                             ),
-                            el("td", {}, el("span", { className: `pill ${c.runStatus === "completed" ? "ok" : c.runStatus === "running" ? "info" : c.runStatus === "failed" ? "bad" : ""}`, text: c.runStatus })),
+                            el("td", {}, el("span", { className: `pill ${c.runStatus === "completed" ? "ok" : c.runStatus === "running" ? "info" : c.runStatus === "failed" ? "bad" : c.runStatus === "waiting_quota" || c.runStatus === "waiting_human" ? "warn" : ""}`, text: c.runStatus })),
                             el("td", { className: "mono small", text: c.stage ?? "—" }),
                             el("td", { className: "num small", text: `${c.worksDone}/${c.worksRunning}/${c.worksPending}/${c.worksFailed}` }),
                             el("td", { className: "num small", text: c.checksTotal > 0 ? `${c.checksPassed}/${c.checksTotal}` : "—" }),

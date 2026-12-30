@@ -64,6 +64,10 @@ export interface CellLiveStatus {
   worksRunning: number;
   worksPending: number;
   worksFailed: number;
+  worksWaitingQuota?: number;
+  quotaResumeAfter?: string | null;
+  activeAccounts?: string[];
+  accountSwitches?: number;
   activeWorkSlugs?: string[];
   checksPassed: number;
   checksTotal: number;
@@ -418,6 +422,10 @@ function readLiveSqliteStatus(flowHome: string): {
   running: number;
   pending: number;
   failed: number;
+  waitingQuota: number;
+  quotaResumeAfter: string | null;
+  activeAccounts: string[];
+  accountSwitches: number;
   activeWorkSlugs: string[];
 } | null {
   const dbPath = path.join(flowHome, "coordinator.sqlite");
@@ -442,6 +450,13 @@ function readLiveSqliteStatus(flowHome: string): {
       .prepare(`SELECT run_id, status, ${selectStage} FROM runs ORDER BY created_at DESC LIMIT 1`)
       .get() as { run_id?: string; status?: string; current_stage?: string | null } | undefined;
     if (!run?.run_id) return null;
+    const workCols = new Set(
+      (db.prepare("PRAGMA table_info(works)").all() as Array<{ name?: string }>)
+        .map((c) => c.name)
+        .filter((n): n is string => Boolean(n)),
+    );
+    const hasAccountId = workCols.has("account_id");
+    const hasResumeAfter = workCols.has("resume_after");
     const counts = db
       .prepare("SELECT status, count(*) AS cnt FROM works WHERE run_id = ? GROUP BY status")
       .all(run.run_id) as Array<{ status: string; cnt: number }>;
@@ -449,21 +464,55 @@ function readLiveSqliteStatus(flowHome: string): {
     let running = 0;
     let pending = 0;
     let failed = 0;
+    let waitingQuota = 0;
     for (const row of counts) {
       const n = Number(row.cnt ?? 0);
       if (row.status === "done") done += n;
       else if (row.status === "running" || row.status === "waiting_children") running += n;
+      else if (row.status === "waiting_quota") waitingQuota += n;
       else if (row.status === "pending" || row.status === "ready") pending += n;
       else if (row.status === "failed") failed += n;
     }
     const activeRows = db
       .prepare(
-        "SELECT seq, slug, stage_id FROM works WHERE run_id = ? AND status IN ('running', 'waiting_children') ORDER BY seq ASC LIMIT 6",
+        `SELECT seq, slug, stage_id${hasAccountId ? ", account_id" : ""} FROM works WHERE run_id = ? AND status IN ('running', 'waiting_children', 'waiting_quota') ORDER BY seq ASC LIMIT 6`,
       )
-      .all(run.run_id) as Array<{ seq?: number; slug?: string; stage_id?: string }>;
+      .all(run.run_id) as Array<{ seq?: number; slug?: string; stage_id?: string; account_id?: string | null }>;
     const activeWorkSlugs = activeRows
       .filter((r) => typeof r.slug === "string" && r.slug.length > 0)
       .map((r) => `#${Number(r.seq ?? 0)} ${r.slug}`);
+    const activeAccountsSet = new Set<string>();
+    for (const r of activeRows) {
+      if (typeof r.account_id === "string" && r.account_id.trim()) {
+        activeAccountsSet.add(r.account_id.trim());
+      }
+    }
+    let quotaResumeAfter: string | null = null;
+    if (hasResumeAfter && waitingQuota > 0) {
+      const resumeRows = db
+        .prepare("SELECT resume_after FROM works WHERE run_id = ? AND status = 'waiting_quota' AND resume_after IS NOT NULL")
+        .all(run.run_id) as Array<{ resume_after?: string | null }>;
+      let bestMs: number | null = null;
+      for (const rr of resumeRows) {
+        if (typeof rr.resume_after !== "string") continue;
+        const ms = Date.parse(rr.resume_after);
+        if (!Number.isFinite(ms)) continue;
+        if (bestMs === null || ms < bestMs) {
+          bestMs = ms;
+          quotaResumeAfter = rr.resume_after;
+        }
+      }
+    }
+    let accountSwitches = 0;
+    const hasEvents = Boolean(
+      db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'events'").get(),
+    );
+    if (hasEvents) {
+      const swRow = db
+        .prepare("SELECT count(*) AS cnt FROM events WHERE run_id = ? AND type = 'work.account_switched'")
+        .get(run.run_id) as { cnt?: number } | undefined;
+      accountSwitches = Number(swRow?.cnt ?? 0);
+    }
     return {
       stage: run.current_stage ? String(run.current_stage) : null,
       runStatus: run.status ? String(run.status) : null,
@@ -471,6 +520,10 @@ function readLiveSqliteStatus(flowHome: string): {
       running,
       pending,
       failed,
+      waitingQuota,
+      quotaResumeAfter,
+      activeAccounts: Array.from(activeAccountsSet).sort(),
+      accountSwitches,
       activeWorkSlugs,
     };
   } catch {
@@ -733,7 +786,7 @@ export function inspectEvalStatus(evalDir: string, opts?: { slotsFile?: string }
     const checksTotal = art?.checks?.length ?? 0;
     const checksPassed = art?.checks?.filter((ch) => ch.ok).length ?? 0;
     const isActivelyResuming =
-      live?.runStatus === "running" &&
+      (live?.runStatus === "running" || live?.runStatus === "waiting_quota") &&
       (!art || art.flowMetrics?.runStatus !== "completed") &&
       (!job || job.status === "running");
     const runStatus = isActivelyResuming
@@ -756,6 +809,10 @@ export function inspectEvalStatus(evalDir: string, opts?: { slotsFile?: string }
       worksRunning: live?.running ?? 0,
       worksPending: live?.pending ?? 0,
       worksFailed: live?.failed ?? 0,
+      ...(live?.waitingQuota ? { worksWaitingQuota: live.waitingQuota } : {}),
+      ...(live?.quotaResumeAfter ? { quotaResumeAfter: live.quotaResumeAfter } : {}),
+      ...(live?.activeAccounts && live.activeAccounts.length > 0 ? { activeAccounts: live.activeAccounts } : {}),
+      ...(live?.accountSwitches ? { accountSwitches: live.accountSwitches } : {}),
       ...(live?.activeWorkSlugs && live.activeWorkSlugs.length > 0
         ? { activeWorkSlugs: live.activeWorkSlugs }
         : {}),
