@@ -32,6 +32,20 @@ export function loadEvalProfiles(
     }
     for (const [name, p] of Object.entries(raw as Record<string, Record<string, unknown>>)) {
       if (!p || typeof p !== "object" || Array.isArray(p) || typeof p.harness !== "string") continue;
+      if (Object.prototype.hasOwnProperty.call(p, "modelFallback")) {
+        throw new Error(
+          `Eval profile "${name}" (${file}) must not specify "modelFallback"; eval runs stay strictly pinned to the target model.`,
+        );
+      }
+      if (p.stages && typeof p.stages === "object" && !Array.isArray(p.stages)) {
+        for (const [stageId, ov] of Object.entries(p.stages as Record<string, unknown>)) {
+          if (ov && typeof ov === "object" && Object.prototype.hasOwnProperty.call(ov, "modelFallback")) {
+            throw new Error(
+              `Eval profile "${name}" stages.${stageId} (${file}) must not specify "modelFallback"; eval runs stay strictly pinned to the target model.`,
+            );
+          }
+        }
+      }
       const target = result[name];
       if (!target) continue;
       if (p.modelRevision !== undefined) {

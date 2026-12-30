@@ -11,6 +11,7 @@ import {
   type HarnessProfile,
 } from "@deksden-com/dd-harness";
 import { extractEvalArchive, isEvalArchivePath } from "./archive.js";
+import { executeWithAccountPool } from "./account-pool.js";
 import {
   assertJudgePreflightAuth,
   normalizeProviderConcurrency,
@@ -1133,15 +1134,21 @@ export async function extractRisksFromTargets(opts: ExtractRisksOptions): Promis
         label: `extract-risks:${catalog.caseId}`,
       });
       try {
-        const res = await adapter.start({
-          prompt,
-          cwd: scratchDir,
-          model: extractorSpec.model,
-          effort: extractorSpec.effort,
+        const res = await executeWithAccountPool({
+          homeDir: path.join(os.homedir(), ".dd-flow"),
+          adapter,
           profile: readOnlyProfile,
-          ...(codexEnv ? { env: codexEnv } : {}),
-          timeoutMs: opts.timeoutMs ?? 480_000,
-          idleTimeoutMs: opts.timeoutMs ?? 480_000,
+          workId: `extract-risks:${catalog.caseId}`,
+          req: {
+            prompt,
+            cwd: scratchDir,
+            model: extractorSpec.model,
+            effort: extractorSpec.effort,
+            profile: readOnlyProfile,
+            ...(codexEnv ? { env: codexEnv } : {}),
+            timeoutMs: opts.timeoutMs ?? 480_000,
+            idleTimeoutMs: opts.timeoutMs ?? 480_000,
+          },
         });
         if (res.exitCode !== 0) {
           throw new Error(`Extractor (${extractorSpec.harness}) failed with exit ${res.exitCode}: ${res.error ?? res.output}`);

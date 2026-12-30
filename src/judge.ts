@@ -10,6 +10,7 @@ import {
   type HarnessProfile,
 } from "@deksden-com/dd-harness";
 import { createWorktree, removeWorktree } from "@deksden-com/dd-flow-cli";
+import { executeWithAccountPool } from "./account-pool.js";
 import { REPEAT_HITL_DELEGATION_ANSWER, resolveHitlAnswer } from "./case-loader.js";
 import { withFileLock } from "./file-lock.js";
 import { getEffectiveFindingSeverity } from "./risk-catalog.js";
@@ -1112,15 +1113,22 @@ export async function judgeStage(params: {
           })()
         : undefined;
 
-    const res = await params.adapter.start({
-      prompt,
-      cwd: ws.cwd,
-      model: params.model,
-      effort: params.effort,
+    const res = await executeWithAccountPool({
+      homeDir: params.artifact.runHomeDir,
+      adapter: params.adapter,
       profile: readOnlyProfile,
-      ...(codexIsolationEnv ? { env: codexIsolationEnv } : {}),
-      timeoutMs: params.timeoutMs ?? 900_000,
-      idleTimeoutMs: params.timeoutMs ?? 600_000,
+      runId: params.artifact.runId,
+      workId: `judge:${params.spec.stage}`,
+      req: {
+        prompt,
+        cwd: ws.cwd,
+        model: params.model,
+        effort: params.effort,
+        profile: readOnlyProfile,
+        ...(codexIsolationEnv ? { env: codexIsolationEnv } : {}),
+        timeoutMs: params.timeoutMs ?? 900_000,
+        idleTimeoutMs: params.timeoutMs ?? 600_000,
+      },
     });
     if (ws.isGitWorktree) {
       const dirty = execFileSync("git", ["status", "--porcelain"], {
@@ -1368,14 +1376,18 @@ export async function runGrandJudge(params: {
             return iso.isolated ? { CODEX_HOME: iso.codexHome } : undefined;
           })()
         : undefined;
-    const res = await params.adapter.start({
-      prompt,
-      cwd: scratchDir,
-      model: params.model,
-      effort: params.effort,
-      ...(grandCodexEnv ? { env: grandCodexEnv } : {}),
-      timeoutMs: params.timeoutMs ?? 240_000,
-      idleTimeoutMs: params.timeoutMs ?? 240_000,
+    const res = await executeWithAccountPool({
+      homeDir: path.join(os.homedir(), ".dd-flow"),
+      adapter: params.adapter,
+      req: {
+        prompt,
+        cwd: scratchDir,
+        model: params.model,
+        effort: params.effort,
+        ...(grandCodexEnv ? { env: grandCodexEnv } : {}),
+        timeoutMs: params.timeoutMs ?? 240_000,
+        idleTimeoutMs: params.timeoutMs ?? 240_000,
+      },
     });
     if (res.exitCode !== 0) {
       return `Grand Judge failed (exit ${res.exitCode}): ${res.error ?? "unknown error"}`;
