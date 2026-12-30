@@ -373,5 +373,11 @@
     "model": "opencode-go/muse-ember-1.1",
     "effort": "max",
     "runtimeEnvMode": "inherit"
+  },
+  "opencode-go-subq-savant-15-max": {
+    "harness": "opencode",
+    "model": "opencode-go/subq-savant-1.5",
+    "effort": "max",
+    "runtimeEnvMode": "inherit"
   }
 }
