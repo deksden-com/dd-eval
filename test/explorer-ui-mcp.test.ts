@@ -893,10 +893,15 @@ describe("dd-eval setup & stdio MCP server", () => {
     const browser = path.join(root, "dist/ui/dd-eval-browser.html");
     const outside = path.join(home, "outside.html");
     fs.writeFileSync(outside, "outside");
-    for (const invalid of ["missing", "directory", "outside", "oversized"]) {
+    fs.mkdirSync(path.join(home, "sub"));
+    fs.writeFileSync(path.join(home, "target.html"), "outside");
+    fs.writeFileSync(path.join(root, "dist/ui/target.html"), "inside");
+    fs.symlinkSync(path.join(home, "sub"), path.join(root, "dist/ui/pivot"));
+    for (const invalid of ["missing", "directory", "outside", "nested outside", "oversized"]) {
       fs.rmSync(browser, { recursive: true, force: true });
       if (invalid === "directory") fs.mkdirSync(browser);
       if (invalid === "outside") fs.symlinkSync(outside, browser);
+      if (invalid === "nested outside") fs.symlinkSync("pivot/../target.html", browser);
       if (invalid === "oversized") fs.writeFileSync(browser, Buffer.alloc(2 * 1024 * 1024 + 1));
       for (const args of [[], ["--dry-run"]]) {
         const result = spawnSync(process.execPath, [path.join(root, "dist/cli.js"), "setup", "--host", "chatgpt", ...args], {

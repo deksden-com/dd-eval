@@ -1322,9 +1322,9 @@ async function main(): Promise<void> {
       const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
       const app = readApp(root, "dd-eval");
       let browserHtml: string;
-      try { browserHtml = fs.realpathSync(path.join(root, "dist/ui/dd-eval-browser.html")); }
+      try { browserHtml = fs.realpathSync.native(path.join(root, "dist/ui/dd-eval-browser.html")); }
       catch { throw new Error("Missing or invalid dd-eval browser UI; run pnpm build"); }
-      const relative = path.relative(fs.realpathSync(root), browserHtml), stat = fs.statSync(browserHtml);
+      const relative = path.relative(fs.realpathSync.native(root), browserHtml), stat = fs.statSync(browserHtml);
       if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative) || !stat.isFile() || stat.size > 2 * 1024 * 1024) throw new Error("Missing or invalid dd-eval browser UI; run pnpm build");
       const record = readInstallRecord(host, app.id);
       const explicit = [strFlag(flags, "results-dir"), strFlag(flags, "cases-dir")];
