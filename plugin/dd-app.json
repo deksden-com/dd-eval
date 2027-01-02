@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "id": "dd-eval",
+  "packageFile": "package.json",
+  "title": "dd-eval Explorer",
+  "description": "Read-only live monitor, benchmark catalog, and stage/risk comparison UI for dd-eval.",
+  "icon": "plugin/assets/logo.svg",
+  "server": {
+    "entry": "dist/cli.js",
+    "args": [
+      "mcp-server"
+    ],
+    "html": "dist/mcp/ui/dd-eval-app.html"
+  },
+  "console": {
+    "tool": "dd_eval_console",
+    "resourceUri": "ui://dd-eval/console.html"
+  },
+  "antigravity": {
+    "displayName": "dd-eval Explorer",
+    "globalTitle": "dd-eval",
+    "auxTitle": "dd-eval Live",
+    "suggestedPrompts": [
+      "Open dd-eval Explorer to monitor active evals and browse recent benchmarks",
+      "Compare the latest L3 Helium vs DeepSeek runs side-by-side in dd-eval"
+    ]
+  }
+}
