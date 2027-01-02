@@ -1,4 +1,4 @@
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import vm from "node:vm";
 import { transformSync } from "esbuild";
@@ -27,6 +27,7 @@ import { inspectEvalStatus } from "../src/job.js";
 import { loadEvalProfiles } from "../src/profiles.js";
 import { extractFlowMetrics } from "../src/scoring.js";
 import { runDdEvalSetup } from "../src/setup.js";
+import { planInstall, readApp } from "@deksden/dd-mcp-apps";
 import type { LocalCoordinator } from "@deksden-com/dd-flow-cli";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -844,6 +845,70 @@ describe("dd-eval ui HTTP server & HTML hygiene", () => {
 });
 
 describe("dd-eval setup & stdio MCP server", () => {
+  it("rejects symlinked setup parents before any writes", () => {
+    for (const force of [false, true]) {
+      for (const relative of [".gemini", ".gemini/config/plugins/dd-eval", ".gemini/config/plugins/dd-eval/assets"]) {
+        const userHome = makeTmpDir("dd-eval-home-");
+        const outside = makeTmpDir("dd-eval-outside-");
+        const link = path.join(userHome, relative);
+        fs.mkdirSync(path.dirname(link), { recursive: true });
+        fs.symlinkSync(outside, link);
+        fs.writeFileSync(path.join(outside, "logo.svg"), "untouched");
+        expect(() => runDdEvalSetup({ userHome, force })).toThrow(/Unsafe setup parent/);
+        expect(fs.readdirSync(outside)).toEqual(["logo.svg"]);
+        expect(fs.readFileSync(path.join(outside, "logo.svg"), "utf8")).toBe("untouched");
+        if (relative.endsWith("assets")) expect(fs.readdirSync(path.dirname(link))).toEqual(["assets"]);
+      }
+    }
+  });
+
+  it("preserves Flow-managed setup and permits unchanged legacy setup", async () => {
+    const userHome = fs.realpathSync(makeTmpDir("dd-eval-home-"));
+    const root = fs.realpathSync(repoRoot);
+    const app = readApp(root, "dd-eval");
+    const dataArgs = ["--results-dir", path.join(userHome, "results"), "--cases-dir", path.join(userHome, "cases")];
+    const pluginDir = path.join(userHome, ".gemini/config/plugins/dd-eval");
+    const runAgy = async () => JSON.stringify(fs.existsSync(path.join(pluginDir, "plugin.json")) ? [{ name: "dd-eval", enabled: true, path: pluginDir }] : []);
+    const target = { host: "antigravity" as const, root, app, dataArgs, extras: [] };
+    expect((await (await planInstall([target], { home: userHome, runAgy })).apply())[0]?.status).toBe("ok");
+    const files = ["plugin.json", "mcp_config.json", "assets/logo.svg"].map((name) => path.join(pluginDir, name));
+    const record = path.join(userHome, ".config/dd-mcp-apps/antigravity/dd-eval.json");
+    const before = [...files, record].map((file) => fs.readFileSync(file));
+    expect(runDdEvalSetup({ userHome, resultsDir: "/different", casesDir: "/different" }).ok).toBe(true);
+    expect(() => runDdEvalSetup({ userHome, force: true, resultsDir: "/different", casesDir: "/different" })).toThrow(/dd-flow plugins install dd-eval --host antigravity/);
+    expect([...files, record].map((file) => fs.readFileSync(file))).toEqual(before);
+    expect((await (await planInstall([target], { home: userHome, runAgy })).apply())[0]?.status).toBe("unchanged");
+    fs.unlinkSync(files[2]!);
+    expect(() => runDdEvalSetup({ userHome })).toThrow(/dd-flow plugins install/);
+    expect(fs.existsSync(files[2]!)).toBe(false);
+  });
+
+  it("rejects invalid browser builds in direct ChatGPT setup", () => {
+    const root = makeTmpDir("dd-eval-build-");
+    const home = makeTmpDir("dd-eval-home-");
+    fs.cpSync(path.join(repoRoot, "dist"), path.join(root, "dist"), { recursive: true });
+    fs.cpSync(path.join(repoRoot, "plugin"), path.join(root, "plugin"), { recursive: true });
+    fs.copyFileSync(path.join(repoRoot, "package.json"), path.join(root, "package.json"));
+    fs.symlinkSync(path.join(repoRoot, "node_modules"), path.join(root, "node_modules"));
+    const browser = path.join(root, "dist/ui/dd-eval-browser.html");
+    const outside = path.join(home, "outside.html");
+    fs.writeFileSync(outside, "outside");
+    for (const invalid of ["missing", "directory", "outside", "oversized"]) {
+      fs.rmSync(browser, { recursive: true, force: true });
+      if (invalid === "directory") fs.mkdirSync(browser);
+      if (invalid === "outside") fs.symlinkSync(outside, browser);
+      if (invalid === "oversized") fs.writeFileSync(browser, Buffer.alloc(2 * 1024 * 1024 + 1));
+      for (const args of [[], ["--dry-run"]]) {
+        const result = spawnSync(process.execPath, [path.join(root, "dist/cli.js"), "setup", "--host", "chatgpt", ...args], {
+          cwd: root, env: { HOME: home, CODEX_HOME: path.join(home, ".codex"), TMPDIR: home, PATH: process.env.PATH }, encoding: "utf8",
+        });
+        expect(result.status, invalid).not.toBe(0);
+        expect(result.stderr, invalid).toContain("Missing or invalid dd-eval browser UI");
+        expect(fs.existsSync(path.join(home, ".config/dd-mcp-apps"))).toBe(false);
+      }
+    }
+  });
+
   it("supports dryRun and writes plugin manifest & mcp_config without secrets", () => {
     const userHome = makeTmpDir("dd-eval-home-");
     const dry = runDdEvalSetup({ userHome, dryRun: true });

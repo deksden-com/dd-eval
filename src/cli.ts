@@ -1321,8 +1321,11 @@ async function main(): Promise<void> {
       if (positional.length !== 1) throw new Error("Unexpected setup arguments");
       const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
       const app = readApp(root, "dd-eval");
-      const browserHtml = path.join(root, "dist/ui/dd-eval-browser.html");
-      if (!fs.existsSync(browserHtml) || fs.statSync(browserHtml).size > 2 * 1024 * 1024) throw new Error("Missing or oversized dd-eval browser UI; run pnpm build");
+      let browserHtml: string;
+      try { browserHtml = fs.realpathSync(path.join(root, "dist/ui/dd-eval-browser.html")); }
+      catch { throw new Error("Missing or invalid dd-eval browser UI; run pnpm build"); }
+      const relative = path.relative(fs.realpathSync(root), browserHtml), stat = fs.statSync(browserHtml);
+      if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative) || !stat.isFile() || stat.size > 2 * 1024 * 1024) throw new Error("Missing or invalid dd-eval browser UI; run pnpm build");
       const record = readInstallRecord(host, app.id);
       const explicit = [strFlag(flags, "results-dir"), strFlag(flags, "cases-dir")];
       const prior = record?.dataArgs ?? (explicit.every(Boolean) ? null : readAntigravityDataArgs(root, app, ["--results-dir", "--cases-dir"]));

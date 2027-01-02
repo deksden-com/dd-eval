@@ -10,7 +10,7 @@
 
 ## MCP-консоль
 
-После сборки `pnpm build` доступна установка `dd-eval setup --host chatgpt`. Перед установкой можно выполнить `dd-eval setup --host chatgpt --dry-run`; каталоги данных задаются флагами `--results-dir` и `--cases-dir`. Для ChatGPT флаг `--force` не поддерживается. Без `--host` или с `--host antigravity` прежняя команда `dd-eval setup` устанавливает плагин Antigravity и сохраняет существующие файлы до `--force`. Общие инструкции по установке и диагностике находятся в [dd-mcp-apps](https://github.com/deksden/dd-mcp-apps#readme).
+После сборки `pnpm build` доступна установка `dd-eval setup --host chatgpt`. Перед установкой можно выполнить `dd-eval setup --host chatgpt --dry-run`; каталоги данных задаются флагами `--results-dir` и `--cases-dir`. Для ChatGPT флаг `--force` не поддерживается. Без `--host` или с `--host antigravity` прежняя команда `dd-eval setup` устанавливает плагин Antigravity и сохраняет существующие файлы до `--force`. Если пакет управляется DD Flow, изменяйте его командой `dd-flow plugins install dd-eval --host antigravity`. Общие инструкции по установке и диагностике находятся в [dd-mcp-apps](https://github.com/deksden/dd-mcp-apps#readme).
 
 ## Навигация
 

@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { readApp, renderAntigravity } from "@deksden/dd-mcp-apps";
+import { readApp, readInstallRecord, renderAntigravity } from "@deksden/dd-mcp-apps";
 
 function resolveStableNodeBinary(): string {
   for (const candidate of ["/opt/homebrew/bin/node", "/usr/local/bin/node"]) {
@@ -31,8 +31,23 @@ function resolveCliEntryPath(): string {
   return path.join(defaultPackageRoot(), "dist", "cli.js");
 }
 
-function writeFileAtomic(target: string, content: string, mode = 0o644): void {
+function checkParents(home: string, target: string): void {
+  let current = home;
+  for (const part of path.relative(home, path.dirname(target)).split(path.sep)) {
+    current = path.join(current, part);
+    try {
+      if (!fs.lstatSync(current).isDirectory()) throw new Error(`Unsafe setup parent: ${current}`);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw err;
+    }
+  }
+}
+
+function writeFileAtomic(home: string, target: string, content: string, mode = 0o644): void {
+  checkParents(home, target);
   fs.mkdirSync(path.dirname(target), { recursive: true });
+  checkParents(home, target);
   const tmp = `${target}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
   let fd: number | null = null;
   try {
@@ -40,6 +55,7 @@ function writeFileAtomic(target: string, content: string, mode = 0o644): void {
     fs.writeFileSync(fd, content, "utf8");
     fs.closeSync(fd);
     fd = null;
+    checkParents(home, target);
     fs.renameSync(tmp, target);
   } catch (err) {
     if (fd !== null) {
@@ -50,6 +66,7 @@ function writeFileAtomic(target: string, content: string, mode = 0o644): void {
       }
     }
     try {
+      checkParents(home, target);
       if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
     } catch {
       // ignore
@@ -111,14 +128,14 @@ export function runDdEvalSetup(opts?: DdEvalSetupOptions): DdEvalSetupResult {
   const logo = fs.readFileSync(path.join(pkgRoot, app.icon!), "utf8");
 
   if (!dryRun) {
-    if (force || !fs.existsSync(manifestPath)) {
-      writeFileAtomic(manifestPath, rendered.manifest, 0o644);
+    const files = [[manifestPath, rendered.manifest], [mcpConfigPath, rendered.mcpConfig], [logoPath, logo]] as const;
+    for (const [target] of files) checkParents(userHome, target);
+    const writes = files.filter(([target]) => force || !fs.existsSync(target));
+    if (writes.length && fs.existsSync(userHome) && readInstallRecord("antigravity", "dd-eval", userHome)) {
+      throw new Error("Managed dd-eval package: use dd-flow plugins install dd-eval --host antigravity to change it");
     }
-    if (force || !fs.existsSync(mcpConfigPath)) {
-      writeFileAtomic(mcpConfigPath, rendered.mcpConfig, 0o644);
-    }
-    if (force || !fs.existsSync(logoPath)) {
-      writeFileAtomic(logoPath, logo, 0o644);
+    for (const [target, content] of writes) {
+      if (force || !fs.existsSync(target)) writeFileAtomic(userHome, target, content);
     }
   }
 
