@@ -496,7 +496,8 @@ function usage(): string {
     "  dd-eval ui [--port <n>] [--results-dir <dir>] [--cases-dir <dir>] [--cache-dir <dir>] [--db <file>] [--no-open] [--json]",
     "  dd-eval mcp-server [--results-dir <dir>] [--cases-dir <dir>] [--cache-dir <dir>] [--db <file>]",
     "  dd-eval index [--results-dir <dir>] [--cache-dir <dir>] [--db <file>] [--rebuild] [--json]",
-    "  dd-eval setup [--results-dir <dir>] [--cases-dir <dir>] [--dry-run] [--force] [--json]",
+    "  dd-eval setup [--host antigravity] [--results-dir <dir>] [--cases-dir <dir>] [--dry-run] [--force] [--json]",
+    "  dd-eval setup --host chatgpt [--results-dir <dir>] [--cases-dir <dir>] [--dry-run] [--json]  (--force is not supported)",
   ].join("\n");
 }
 
