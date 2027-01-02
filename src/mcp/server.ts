@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { McpServer } from "@modelcontextprotocol/server";
 import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
 import { z } from "zod";
+import { consoleMeta, readApp } from "@deksden/dd-mcp-apps";
 import { type EvalUiServerHandle, startEvalUiServer } from "../explorer/http-server.js";
 import { createEvalExplorerService, type EvalExplorerService } from "../explorer/service.js";
 import type {
@@ -16,7 +17,9 @@ import type {
   LiveSnapshotResponse,
 } from "../explorer/types.js";
 
-export const DD_EVAL_APP_URI = "ui://dd-eval/console.html";
+const productRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+const product = readApp(productRoot, "dd-eval");
+export const DD_EVAL_APP_URI = product.console.resourceUri;
 export const DD_EVAL_APP_MIME = "text/html;profile=mcp-app";
 export const DD_EVAL_CLAUDE_DOMAIN = `${crypto
   .createHash("sha256")
@@ -824,7 +827,7 @@ export function createDdEvalMcpServer(opts?: CreateDdEvalMcpServerOptions): DdEv
         ui: {
           prefersBorder: false,
           csp: {},
-          domain: DD_EVAL_CLAUDE_DOMAIN,
+          ...(process.env.DD_MCP_HOST === "chatgpt" ? {} : { domain: DD_EVAL_CLAUDE_DOMAIN }),
         },
       },
     },
@@ -838,7 +841,7 @@ export function createDdEvalMcpServer(opts?: CreateDdEvalMcpServerOptions): DdEv
             ui: {
               prefersBorder: false,
               csp: {},
-              domain: DD_EVAL_CLAUDE_DOMAIN,
+              ...(process.env.DD_MCP_HOST === "chatgpt" ? {} : { domain: DD_EVAL_CLAUDE_DOMAIN }),
             },
           },
         },
@@ -850,12 +853,7 @@ export function createDdEvalMcpServer(opts?: CreateDdEvalMcpServerOptions): DdEv
     ui: { resourceUri: DD_EVAL_APP_URI, visibility: ["model", "app"] as Array<"model" | "app"> },
     "ui/resourceUri": DD_EVAL_APP_URI,
     "openai/outputTemplate": DD_EVAL_APP_URI,
-    "com.google.antigravity/ui": {
-      entrypoints: [
-        { type: "aux_pane", title: "dd-eval Live", hideFloatingComposer: true },
-        { type: "global", title: "dd-eval" },
-      ],
-    },
+    ...consoleMeta(product),
   };
 
   const uiMetaInline = {
@@ -917,9 +915,10 @@ export function createDdEvalMcpServer(opts?: CreateDdEvalMcpServerOptions): DdEv
 
   // 1. Primary console entrypoint (ALL args optional)
   server.registerTool(
-    "dd_eval_console",
+    product.console.tool,
     {
-      title: "dd-eval Explorer",
+      title: product.title,
+      icons: [{ src: `data:image/svg+xml;base64,${fs.readFileSync(path.join(productRoot, product.icon!)).toString("base64")}`, mimeType: "image/svg+xml" }],
       description:
         "Open the dd-eval live monitor and benchmark explorer showing active runs, host slots, catalog results, and quick comparison.",
       annotations: { readOnlyHint: true, openWorldHint: false },

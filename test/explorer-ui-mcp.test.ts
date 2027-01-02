@@ -1,4 +1,7 @@
 import { execFileSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import vm from "node:vm";
+import { transformSync } from "esbuild";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -912,7 +915,13 @@ describe("dd-eval setup & stdio MCP server", () => {
       expect(init.result).toBeTruthy();
       child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`);
 
-      const toolsResp = (await send(2, "tools/list")) as { result: { tools: Array<{ name: string; _meta?: Record<string, unknown> }> } };
+      const toolsResp = (await send(2, "tools/list")) as { result: { tools: Array<{ name: string; inputSchema: unknown; annotations?: unknown; _meta?: Record<string, unknown> }> } };
+      // Baseline captured from fe6e43d before changing registration.
+      const baseline = toolsResp.result.tools.map(({ name, inputSchema, annotations, _meta }) => ({
+        name, inputSchema, annotations, ui: _meta?.ui,
+        "ui/resourceUri": _meta?.["ui/resourceUri"], "openai/outputTemplate": _meta?.["openai/outputTemplate"],
+      }));
+      expect(createHash("sha256").update(JSON.stringify(baseline)).digest("hex")).toBe("f174c613b52c01d368e16bf336a6bd2faf3775b1ee482bd266685546bd55b094");
       const names = toolsResp.result.tools.map((t) => t.name);
       expect(names).toContain("dd_eval_console");
       expect(names).toContain("dd_eval_ui_open_browser");
@@ -2308,5 +2317,74 @@ describe("dd-eval Live Eval Viewer", () => {
     const intDetail = explorer.getLiveEvalDetail(deadRunDir, "c1");
     expect(intDetail.evalStatus).toBe("interrupted");
     expect(intDetail.activeWorks.find((w) => w.slug === "code-api")?.durationMs).toBe(30_000);
+  });
+});
+
+
+describe("MCP app first snapshot", () => {
+  it("recovers a missed first result without letting late replies reset navigation", async () => {
+    const calls: Array<{ name: string; arguments: Record<string, unknown> }> = [];
+    const pending: Array<(value: unknown) => void> = [];
+    class MockApp {
+      ontoolinput?: (value: unknown) => void;
+      ontoolresult?: (value: unknown) => void;
+      connect() { return Promise.resolve(); }
+      getHostContext() { return {}; }
+      callServerTool(call: { name: string; arguments: Record<string, unknown> }) {
+        calls.push(call);
+        return new Promise((resolve) => pending.push(resolve));
+      }
+    }
+    class Element {
+      textContent = "";
+      appendChild() {}
+      replaceChildren() {}
+      setAttribute() {}
+      addEventListener() {}
+      getAttribute() { return null; }
+      querySelector() { return null; }
+    }
+    const root = new Element();
+    const timers = new Map<number, () => void>();
+    let nextTimer = 0;
+    const fakeWindow = {
+      setTimeout: (fn: () => void) => { const id = ++nextTimer; timers.set(id, fn); return id; },
+      clearTimeout: (id: number) => timers.delete(id),
+      setInterval: () => ++nextTimer,
+      clearInterval: () => {}, addEventListener: () => {},
+    };
+    const fakeDocument = {
+      hidden: false, activeElement: null,
+      createElement: () => new Element(), createTextNode: () => new Element(),
+      getElementById: () => root, addEventListener: () => {},
+    };
+    const source = fs.readFileSync(path.join(repoRoot, "src/mcp/ui/app.ts"), "utf8")
+      .replace(/import \{[\s\S]*?\} from "@modelcontextprotocol\/ext-apps";/, "")
+      + "\nglobalThis.testApp = app; globalThis.testState = state;";
+    const code = transformSync(source, { loader: "ts", format: "iife" }).code;
+    const context = vm.createContext({
+      App: MockApp, applyDocumentTheme: () => {}, applyHostStyleVariables: () => {},
+      window: fakeWindow, document: fakeDocument, HTMLInputElement: Element, HTMLButtonElement: Element,
+    });
+    vm.runInContext(code, context);
+    await Promise.resolve();
+    const app = context.testApp as MockApp;
+    const state = context.testState as { tab: string; navSeq: number; selectedKeys: string[]; filterCase: string };
+    app.ontoolinput!({ arguments: { caseId: "case-a", cellKeys: ["a", "b"] } });
+    for (const fn of timers.values()) fn();
+    expect(calls.map((c) => c.name)).toEqual(["dd_eval_ui_poll", "dd_eval_ui_compare"]);
+    expect(calls[0]!.arguments).toEqual({ caseId: "case-a" });
+    expect(calls[1]!.arguments.cellKeys).toEqual(["a", "b"]);
+    state.navSeq += 1;
+    state.tab = "results";
+    state.selectedKeys = ["chosen"];
+    app.ontoolresult!({ structuredContent: { selectedKeys: ["old"], comparison: { cellKeys: ["old"] } } });
+    pending[0]!({ structuredContent: { live: { activeEvals: [] } } });
+    pending[1]!({ structuredContent: {} });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(state.tab).toBe("results");
+    expect(state.selectedKeys).toEqual(["chosen"]);
+    expect(state.filterCase).toBe("case-a");
   });
 });

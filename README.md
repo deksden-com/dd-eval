@@ -4,9 +4,13 @@
 
 ## Адаптеры агентов
 
-Рядом с репозиторием нужен [dd-harness](https://github.com/deksden-com/dd-harness). В его каталоге выполните `pnpm install --frozen-lockfile && pnpm build`. Затем так же соберите соседний `dd-flow-cli`. После сборки зависимостей выполните `pnpm install --frozen-lockfile` здесь.
+Рядом с репозиторием нужен [dd-harness](https://github.com/deksden-com/dd-harness). В его каталоге выполните `pnpm install --frozen-lockfile && pnpm build`. Затем так же соберите соседние `dd-mcp-apps` и `dd-flow-cli`. После сборки зависимостей выполните `pnpm install --frozen-lockfile` здесь.
 
 Для двустороннего Codex App Server укажите `codex-app-server` в поле `harness` профиля. Профиль `codex` сохраняет транспорт exec. Оба используют workspace-write по умолчанию. Указывайте аргументы, совместимые с выбранным транспортом.
+
+## MCP-консоль
+
+После сборки `pnpm build` доступна установка `dd-eval setup --host chatgpt`. Перед установкой можно выполнить `dd-eval setup --host chatgpt --dry-run`; каталоги данных задаются флагами `--results-dir` и `--cases-dir`. Без `--host` прежняя команда `dd-eval setup` устанавливает плагин Antigravity и сохраняет существующие файлы до `--force`.
 
 ## Навигация
 

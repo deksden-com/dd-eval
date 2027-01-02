@@ -4,15 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-
-const DD_EVAL_VERSION = "3.0.0-alpha.1";
-
-const LOGO_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
-  <rect width="64" height="64" rx="14" fill="#1d4ed8"/>
-  <path d="M16 44L26 20L36 44H16Z" stroke="#ffffff" stroke-width="4" stroke-linejoin="round"/>
-  <path d="M39 22H50M39 32H48M39 42H50" stroke="#93c5fd" stroke-width="4" stroke-linecap="round"/>
-</svg>
-`;
+import { readApp, renderAntigravity } from "@deksden/dd-mcp-apps";
 
 function resolveStableNodeBinary(): string {
   for (const candidate of ["/opt/homebrew/bin/node", "/usr/local/bin/node"]) {
@@ -111,36 +103,22 @@ export function runDdEvalSetup(opts?: DdEvalSetupOptions): DdEvalSetupResult {
   const cliEntry = resolveCliEntryPath();
   const mcpArgs = [cliEntry, "mcp-server", "--results-dir", resultsDir, "--cases-dir", casesDir];
 
-  const pluginManifest = {
-    name: "dd-eval",
-    displayName: "dd-eval Explorer",
-    description: "Read-only live monitor, benchmark catalog, and stage/risk comparison UI for dd-eval.",
-    version: DD_EVAL_VERSION,
-    logo: "assets/logo.svg",
-    suggestedPrompts: [
-      "Open dd-eval Explorer to monitor active evals and browse recent benchmarks",
-      "Compare the latest L3 Helium vs DeepSeek runs side-by-side in dd-eval",
-    ],
-  };
-
-  const mcpConfig = {
-    mcpServers: {
-      console: {
-        command: nodeBin,
-        args: mcpArgs,
-      },
-    },
-  };
+  const app = readApp(pkgRoot, "dd-eval");
+  const rendered = renderAntigravity({
+    host: "antigravity", root: pkgRoot, app,
+    dataArgs: ["--results-dir", resultsDir, "--cases-dir", casesDir], extras: [],
+  }, { nodeBin });
+  const logo = fs.readFileSync(path.join(pkgRoot, app.icon!), "utf8");
 
   if (!dryRun) {
     if (force || !fs.existsSync(manifestPath)) {
-      writeFileAtomic(manifestPath, `${JSON.stringify(pluginManifest, null, 2)}\n`, 0o644);
+      writeFileAtomic(manifestPath, rendered.manifest, 0o644);
     }
     if (force || !fs.existsSync(mcpConfigPath)) {
-      writeFileAtomic(mcpConfigPath, `${JSON.stringify(mcpConfig, null, 2)}\n`, 0o644);
+      writeFileAtomic(mcpConfigPath, rendered.mcpConfig, 0o644);
     }
     if (force || !fs.existsSync(logoPath)) {
-      writeFileAtomic(logoPath, LOGO_SVG, 0o644);
+      writeFileAtomic(logoPath, logo, 0o644);
     }
   }
 

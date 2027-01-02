@@ -49,6 +49,7 @@ import { maybeRefreshExistingProjection, syncAnalyticsProjection } from "./explo
 import { startEvalUiServer } from "./explorer/http-server.js";
 import { runDdEvalMcpServer } from "./mcp/server.js";
 import { runDdEvalSetup } from "./setup.js";
+import { planInstall, readAntigravityDataArgs, readApp, readInstallRecord } from "@deksden/dd-mcp-apps";
 import { renderExecutionSummaryMarkdown, renderMarkdownReport } from "./report.js";
 import type { EvalCase, JudgeMode, MatrixEvalReport } from "./types.js";
 
@@ -103,6 +104,7 @@ const VALUE_FLAGS = new Set([
   "port",
   "results-dir",
   "cases-dir",
+  "host",
   "cache-dir",
   "db",
 ]);
@@ -218,7 +220,7 @@ const ALLOWED_FLAGS_BY_CMD: Record<string, Set<string>> = {
   ui: new Set(["port", "results-dir", "cases-dir", "cache-dir", "db", "no-open", "json"]),
   "mcp-server": new Set(["results-dir", "cases-dir", "cache-dir", "db"]),
   index: new Set(["results-dir", "cache-dir", "db", "rebuild", "json"]),
-  setup: new Set(["results-dir", "cases-dir", "dry-run", "force", "json"]),
+  setup: new Set(["results-dir", "cases-dir", "dry-run", "force", "json", "host"]),
 };
 
 export function validateCommandFlags(cmd: string | undefined, flags: Record<string, string | boolean>): void {
@@ -1311,6 +1313,25 @@ async function main(): Promise<void> {
   }
 
   if (cmd === "setup") {
+    const host = strFlag(flags, "host");
+    if (host !== undefined && host !== "chatgpt" && host !== "antigravity") throw new Error("Invalid --host: expected chatgpt or antigravity");
+    if (host === "chatgpt") {
+      if (flags.force === true) throw new Error("--force is not supported for ChatGPT setup");
+      if (positional.length !== 1) throw new Error("Unexpected setup arguments");
+      const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+      const app = readApp(root, "dd-eval");
+      const browserHtml = path.join(root, "dist/ui/dd-eval-browser.html");
+      if (!fs.existsSync(browserHtml) || fs.statSync(browserHtml).size > 2 * 1024 * 1024) throw new Error("Missing or oversized dd-eval browser UI; run pnpm build");
+      const record = readInstallRecord(host, app.id);
+      const explicit = [strFlag(flags, "results-dir"), strFlag(flags, "cases-dir")];
+      const prior = record?.dataArgs ?? (explicit.every(Boolean) ? null : readAntigravityDataArgs(root, app, ["--results-dir", "--cases-dir"]));
+      const dataArgs = ["--results-dir", "--cases-dir"].flatMap((flag, i) => [flag, path.resolve(explicit[i] ?? prior?.[i * 2 + 1] ?? path.join(root, i === 0 ? "results" : "cases"))]);
+      const plan = await planInstall([{ host, root, app, dataArgs, extras: [] }]);
+      const result = flags["dry-run"] === true ? plan.changes : await plan.apply();
+      console.log(JSON.stringify(result, null, 2));
+      if (result.some((item) => ("action" in item && item.action === "conflict") || ("status" in item && ["failed", "rolled-back", "pending"].includes(item.status)))) process.exitCode = 1;
+      return;
+    }
     const res = runDdEvalSetup({
       resultsDir: strFlag(flags, "results-dir"),
       casesDir: strFlag(flags, "cases-dir"),

@@ -402,6 +402,9 @@ const state = {
   searchTimer: null as number | null,
   pollTimer: null as number | null,
   connected: false,
+  initialResultReceived: false,
+  initialStarted: false,
+  initialTimer: null as number | null,
 };
 
 const app = new App({ name: "dd-eval Explorer", version: "3.0.0-alpha.1" }, {});
@@ -545,6 +548,10 @@ async function pollNow(rescan = false): Promise<void> {
     }
     if (res.structuredContent) {
       const sc = res.structuredContent as unknown as ToolSnapshot;
+      if (!state.initialTabChosen && state.navSeq === 0 && sc.live) {
+        state.initialTabChosen = true;
+        if (sc.live.activeEvals.length === 0 && state.tab === "live") state.tab = "results";
+      }
       if (sc.live) state.live = sc.live;
       if (sc.catalog) state.catalog = sc.catalog;
       if (sc.browserUrl) state.browserUrl = sc.browserUrl;
@@ -2337,16 +2344,46 @@ function render(): void {
   }
 }
 
-app.ontoolinput = () => {
+app.ontoolinput = ({ arguments: args }) => {
+  if (!args || state.navSeq !== 0) return;
+  const filters = [
+    ["caseId", "filterCase"], ["tier", "filterTier"], ["model", "filterModel"],
+    ["harness", "filterHarness"], ["flow", "filterFlow"], ["judgingScheme", "filterScheme"],
+    ["riskId", "filterRiskId"], ["search", "filterSearch"],
+  ] as const;
+  for (const [arg, key] of filters) if (typeof args[arg] === "string") state[key] = args[arg];
+  if (Array.isArray(args.cellKeys)) state.selectedKeys = args.cellKeys.filter((key): key is string => typeof key === "string").slice(0, 4);
+  if (state.connected) {
+    if (!state.initialStarted) startInitial();
+    else {
+      void pollNow(false);
+      if (state.selectedKeys.length === 1) void openCellDetail(state.selectedKeys[0]!);
+      else if (state.selectedKeys.length > 1) void runCompare();
+    }
+  }
   render();
 };
 app.ontoolresult = (result) => {
+  if (state.initialResultReceived || !result.structuredContent) return;
+  state.initialResultReceived = true;
+  if (state.navSeq !== 0) return;
+  state.pollSeq += 1;
   ingestSnapshot(result.structuredContent as unknown as ToolSnapshot | undefined);
 };
 app.onhostcontextchanged = (ctx) => {
   if (ctx.theme) applyDocumentTheme(ctx.theme);
   if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
 };
+
+function startInitial(): void {
+  if (state.initialStarted || document.hidden) return;
+  state.initialStarted = true;
+  if (state.initialTimer !== null) window.clearTimeout(state.initialTimer);
+  state.initialTimer = null;
+  if (!state.initialResultReceived) void pollNow(false);
+  if (state.navSeq === 0 && state.selectedKeys.length === 1 && !state.detail) void openCellDetail(state.selectedKeys[0]!);
+  else if (state.navSeq === 0 && state.selectedKeys.length > 1 && !state.comparison) void runCompare();
+}
 
 function stopPolling(): void {
   if (state.pollTimer !== null) {
@@ -2361,9 +2398,32 @@ function stopPolling(): void {
 
 app.onteardown = async () => {
   stopPolling();
+  if (state.initialTimer !== null) window.clearTimeout(state.initialTimer);
   return {};
 };
-window.addEventListener("pagehide", stopPolling);
+window.addEventListener("pagehide", () => {
+  stopPolling();
+  if (state.initialTimer !== null) window.clearTimeout(state.initialTimer);
+});
+for (const event of ["click", "input", "change"]) document.addEventListener(event, () => { state.navSeq += 1; }, true);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) stopPolling();
+  else if (state.connected) {
+    startPolling();
+    if (!state.initialStarted) startInitial();
+    else if (state.tab === "live-detail" && !state.livePollPaused) void fetchLiveDetail(false);
+    else void pollNow(false);
+  }
+});
+
+function startPolling(): void {
+  stopPolling();
+  if (document.hidden) return;
+  state.pollTimer = window.setInterval(() => {
+    if (state.tab === "live") void pollNow(false);
+    else if (state.tab === "live-detail" && !state.livePollPaused) void fetchLiveDetail(false);
+  }, 6000);
+}
 
 render();
 void app
@@ -2373,12 +2433,8 @@ void app
     const ctx = app.getHostContext();
     if (ctx?.theme) applyDocumentTheme(ctx.theme);
     if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
-    stopPolling();
-    state.pollTimer = window.setInterval(() => {
-      if (document.hidden) return;
-      if (state.tab === "live") void pollNow(false);
-      else if (state.tab === "live-detail" && !state.livePollPaused) void fetchLiveDetail(false);
-    }, 6000);
+    startPolling();
+    state.initialTimer = window.setTimeout(startInitial, 100);
   })
   .catch((err) => {
     state.errorMsg = `Failed connecting MCP App host: ${err instanceof Error ? err.message : String(err)}`;
