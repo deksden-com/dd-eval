@@ -2364,7 +2364,7 @@ app.ontoolinput = ({ arguments: args }) => {
   render();
 };
 app.ontoolresult = (result) => {
-  if (state.initialResultReceived) return;
+  if (state.initialResultReceived || !result.structuredContent) return;
   state.initialResultReceived = true;
   if (state.navSeq !== 0) return;
   state.pollSeq += 1;
